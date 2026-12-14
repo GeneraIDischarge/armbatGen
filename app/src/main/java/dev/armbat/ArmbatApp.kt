@@ -19,6 +19,9 @@ class ArmbatApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Before anything asks for a path: a single-game build keeps all game
+        // files in its own app storage, not in a shared folder.
+        GuestStorage.init(this)
         ArmbatLog.init(this)
 		GuestDexRuntime.initialize(this)
         installCrashHandler()

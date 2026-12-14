@@ -33,10 +33,24 @@ object GuestStorage {
     private const val FOLDER = "armbat"
 
     /** Shared storage root, e.g. /storage/emulated/0. */
-    @Suppress("DEPRECATION")
-    fun root(): File = File(Environment.getExternalStorageDirectory(), FOLDER)
+    /**
+     * Set in a single-game build: the app's own storage
+     * (Android/data/<this app>/files). It needs no permission, is not a folder
+     * the player has to know about, and is removed with the app.
+     */
+    @Volatile
+    private var appRoot: File? = null
 
-    fun isAvailable(): Boolean = Environment.isExternalStorageManager()
+    fun init(context: Context) {
+        if (GameBundle.present(context)) {
+            appRoot = (context.getExternalFilesDir(null) ?: File(context.filesDir, "storage")).also { it.mkdirs() }
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    fun root(): File = appRoot ?: File(Environment.getExternalStorageDirectory(), FOLDER)
+
+    fun isAvailable(): Boolean = appRoot != null || Environment.isExternalStorageManager()
 
     /** The guest's data tree, the stand-in for Android/data on the shared storage. */
     fun dataDir(packageName: String): File = File(root(), "android/data/$packageName")
