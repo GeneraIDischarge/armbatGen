@@ -637,6 +637,26 @@ class MainActivity : ComponentActivity() {
                 GuestStorage.request(this@MainActivity)
                 return@LaunchedEffect
             }
+            // Single-game build: unpack the bundled game once, then start it
+            // as if its tile had been tapped.
+            if (withContext(Dispatchers.IO) { GameBundle.present(context) }) {
+                val title = context.getString(R.string.app_name)
+                notice = Notice(title, "Preparing game data… 0%")
+                val result = withContext(Dispatchers.IO) {
+                    runCatching {
+                        GameBundle.install(context) { pct ->
+                            scope.launch { notice = Notice(title, "Preparing game data… $pct%") }
+                        }
+                    }
+                }
+                result.onSuccess { pkg ->
+                    notice = null
+                    launchRequest = pkg
+                }.onFailure { error ->
+                    ArmbatLog.w("Armbat", "bundle: $error")
+                    notice = Notice(title, error.message ?: error.toString())
+                }
+            }
             refresh()
         }
 

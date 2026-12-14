@@ -30,7 +30,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "dev.armbat"
+        applicationId = "com.generaidischarge.gangstarrio"
         minSdk = 31
         targetSdk = 36
         versionCode = 8

@@ -80,8 +80,8 @@
 
     <application
         android:name=".ArmbatApp"
-        android:icon="@mipmap/ic_launcher"
-        android:roundIcon="@mipmap/ic_launcher_round"
+        android:icon="@drawable/rio_icon"
+        android:roundIcon="@drawable/rio_icon"
         android:label="@string/app_name"
         android:localeConfig="@xml/locales_config"
         android:allowBackup="false"
