@@ -77,10 +77,10 @@ open class GuestService : Service() {
         // follows the guest's lifetime, not the activity's.
         if (multicast == null) {
             val wifi = applicationContext.getSystemService(WifiManager::class.java)
-            multicast = wifi?.createMulticastLock("armbat-lan")?.apply {
+            multicast = runCatching { wifi?.createMulticastLock("armbat-lan")?.apply {
                 setReferenceCounted(false)
                 acquire()
-            }
+            } }.getOrNull()
         }
         // A guest cannot be resumed after the process is gone: restarting the
         // service alone would leave a notification for an application that is
