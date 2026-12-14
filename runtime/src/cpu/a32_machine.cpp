@@ -638,6 +638,18 @@ std::vector<std::shared_ptr<MachineLink>> g_machines;
 
 }  // namespace
 
+namespace {
+std::atomic<bool> g_fast_float{false};
+}  // namespace
+
+void SetFastFloat(bool enabled) {
+    g_fast_float.store(enabled, std::memory_order_relaxed);
+}
+
+bool FastFloatEnabled() {
+    return g_fast_float.load(std::memory_order_relaxed);
+}
+
 struct A32Machine::Impl {
     // dynarmic drops its whole translation cache when less than a megabyte is
     // left, and re-translates everything the guest touches afterwards. A game
@@ -723,6 +735,17 @@ struct A32Machine::Impl {
         }
         if (!config.block_linking) {
             user_config.optimizations &= ~Dynarmic::OptimizationFlag::BlockLinking;
+        }
+        // Per-game speed-up (GameTweaks on the Java side): faster floating point
+        // at the cost of exact NaN payloads, FPSCR defaults and fused rounding.
+        // Games do not depend on those; the global monitor stays exact because
+        // guest threads do.
+        if (FastFloatEnabled()) {
+            user_config.unsafe_optimizations = true;
+            user_config.optimizations |= Dynarmic::OptimizationFlag::Unsafe_UnfuseFMA |
+                                         Dynarmic::OptimizationFlag::Unsafe_ReducedErrorFP |
+                                         Dynarmic::OptimizationFlag::Unsafe_InaccurateNaN |
+                                         Dynarmic::OptimizationFlag::Unsafe_IgnoreStandardFPCRValue;
         }
         // cp15 must be installed before the Jit is built: the coprocessor table is
         // read when blocks are compiled, and `mrc p15` appears in ordinary code.

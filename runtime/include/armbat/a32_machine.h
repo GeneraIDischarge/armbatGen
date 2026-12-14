@@ -19,6 +19,11 @@ namespace armbat {
 
 // Thin owning wrapper around dynarmic's A32 JIT. Everything 32-bit stays on the
 // guest side; the only host-visible state is the register file and the arena.
+// Per-game JIT speed-up: dynarmic's unsafe floating-point optimizations. Set
+// before the guest's first machine is built; every Jit made afterwards reads it.
+void SetFastFloat(bool enabled);
+bool FastFloatEnabled();
+
 class A32Machine {
 public:
     struct Config {

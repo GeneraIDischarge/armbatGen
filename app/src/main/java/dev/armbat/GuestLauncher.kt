@@ -1022,7 +1022,9 @@ class GuestLauncher(private val host: Activity) {
         private var virtualWidth: Int,
         private var virtualHeight: Int,
         private val guest: Activity,
+        tweaks: GameTweaks.Profile? = null,
     ) : FrameLayout(context) {
+        private val look = tweaks?.let { LookTuner(it) }
         private var factor = 1f
         private var shiftX = 0f
         private var shiftY = 0f
@@ -1175,11 +1177,17 @@ class GuestLauncher(private val host: Activity) {
                 // view tree that consumed the down is not offered the rest of it.
                 return false
             }
-            val scaled = MotionEvent.obtain(ev)
+            var scaled = MotionEvent.obtain(ev)
             val matrix = android.graphics.Matrix()
             matrix.setScale(1f / factor, 1f / factor)
             matrix.postTranslate(-shiftX / factor, -shiftY / factor)
             scaled.transform(matrix)
+            // Per-game look-around tuning (see GameTweaks): drags on the camera
+            // side are smoothed and amplified; everything else is unchanged.
+            look?.apply(scaled, virtualWidth, virtualHeight)?.let { tuned ->
+                scaled.recycle()
+                scaled = tuned
+            }
             val handled = try {
                 // A window whose activity took the input queue reads touches
                 // there and nowhere else; the platform stops dispatching such a
@@ -1844,6 +1852,9 @@ class GuestLauncher(private val host: Activity) {
         // the container, so the choice has to be in place before the kernel is
         // built, not when the first request arrives.
         GuestNatives.network(GuestNetwork.bind(host, prepared.packageName))
+        // Per-game JIT speed-ups (see GameTweaks). Read when the guest's CPU is
+        // built, so it has to be set before the archive is loaded.
+        GuestNatives.fastFloat(GameTweaks.forPackage(prepared.packageName)?.fastFloat == true)
         // How the finished frame is treated on its way to the panel. The mode
         // is read here and nowhere else: the guest's context is created later,
         // and the native side takes it before that happens. The path is where
@@ -2384,7 +2395,10 @@ class GuestLauncher(private val host: Activity) {
         // host ends instead: the window goes away while the guest keeps running
         // behind it. Registered first, the same finish() becomes the ordinary
         // "finish while creating" the queue already supports.
-        val frame = GuestFrame(host, session.virtualWidth, session.virtualHeight, activity)
+        val frame = GuestFrame(
+            host, session.virtualWidth, session.virtualHeight, activity,
+            GameTweaks.forPackage(session.prepared.packageName),
+        )
         val hosted = Hosted(hostedInfo(archive), activity, window, frame, request.requestCode)
         session.stack.addLast(hosted)
         try {

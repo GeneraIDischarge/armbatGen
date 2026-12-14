@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
@@ -1332,6 +1333,13 @@ Java_dev_armbat_GuestNatives_setProcessName(JNIEnv* env, jclass /*self*/, jstrin
 extern "C" JNIEXPORT void JNICALL
 Java_dev_armbat_GuestNatives_network(JNIEnv* /*env*/, jclass /*self*/, jboolean enabled) {
     armbat::SetGuestNetworkEnabled(enabled == JNI_TRUE);
+}
+
+// Per-game JIT speed-up, chosen by the archive's profile (GameTweaks). Read
+// when the guest's machines are built, so it is set before the archive loads.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_fastFloat(JNIEnv* /*env*/, jclass /*self*/, jboolean enabled) {
+    armbat::SetFastFloat(enabled == JNI_TRUE);
 }
 
 // The picture the guest draws passes through a sharpening pass on its way to

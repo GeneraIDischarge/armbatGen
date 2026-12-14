@@ -376,6 +376,13 @@ internal object GuestNatives {
     external fun network(enabled: Boolean)
 
     /**
+     * Faster, slightly less exact floating point in the JIT (dynarmic's unsafe
+     * FP optimizations). Only for games with a profile that asks for it; call
+     * before the guest starts.
+     */
+    external fun fastFloat(enabled: Boolean)
+
+    /**
      * How the finished frame reaches the panel: zero leaves it exactly as the
      * guest drew it, one sharpens it, two runs SMAA over it (see GuestImage).
      * Called before the guest starts, because the native side reads it when the
