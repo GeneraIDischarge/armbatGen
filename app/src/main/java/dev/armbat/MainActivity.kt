@@ -19,6 +19,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
@@ -96,6 +97,10 @@ class MainActivity : ComponentActivity() {
     /** Single-game build: no library, only a loading screen in front of the game. */
     private val bundleMode by lazy { GameBundle.present(this) }
 
+    /** The game process died last time without closing normally: offer the log first. */
+    private var crashedLastTime by mutableStateOf(false)
+    private var pendingBundleLaunch by mutableStateOf<String?>(null)
+
     /** Where the boot screen is while [GuestLauncher] prepares an archive. */
     private var launchStage by mutableStateOf(LaunchStage.PREPARE)
 
@@ -152,6 +157,11 @@ class MainActivity : ComponentActivity() {
                 request.removeExtra(EXTRA_LAUNCH)
                 request.action = null
             }
+        }
+        if (bundleMode) {
+            val marker = java.io.File(filesDir, "game_running")
+            crashedLastTime = marker.exists()
+            marker.delete()
         }
         launchRequest = intent?.getStringExtra(EXTRA_LAUNCH)
         // Only on a fresh start: after a recreation the view intent is still
@@ -658,7 +668,7 @@ class MainActivity : ComponentActivity() {
                 }
                 result.onSuccess { pkg ->
                     notice = null
-                    launchRequest = pkg
+                    if (crashedLastTime) pendingBundleLaunch = pkg else launchRequest = pkg
                 }.onFailure { error ->
                     ArmbatLog.w("Armbat", "bundle: $error")
                     notice = Notice(title, error.message ?: error.toString())
@@ -968,12 +978,25 @@ class MainActivity : ComponentActivity() {
         // before it dismisses anything underneath.
         BackHandler(enabled = dataPercent >= 0) { dataJob?.cancel() }
 
+        if (bundleMode && crashedLastTime) {
+            BundleScreen(
+                text = "Gangstar Rio closed unexpectedly last time.\n\nTap to share the log.\nLong-press to start the game.",
+                error = false,
+                onTap = { LogShare.share(this@MainActivity) },
+                onLongPress = {
+                    crashedLastTime = false
+                    pendingBundleLaunch?.let { launchRequest = it }
+                },
+            )
+            return
+        }
         if (bundleMode) {
             BundleScreen(
                 text = notice?.let { listOfNotNull(it.title, it.text).joinToString("\n\n") }
                     ?: (if (storageReady) "Loading…" else "Allow file access to start the game"),
                 error = notice?.text?.startsWith("Preparing") == false,
-                onTap = { if (!storageReady) GuestStorage.request(this@MainActivity) else if (notice?.text?.startsWith("Preparing") == false) finish() },
+                onTap = { if (notice?.text?.startsWith("Preparing") == false) LogShare.share(this@MainActivity) },
+                onLongPress = {},
             )
             return
         }
@@ -1224,16 +1247,17 @@ class MainActivity : ComponentActivity() {
     }
 
     @Composable
-    private fun BundleScreen(text: String, error: Boolean, onTap: () -> Unit) {
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    private fun BundleScreen(text: String, error: Boolean, onTap: () -> Unit, onLongPress: () -> Unit) {
         Box(
             Modifier
                 .fillMaxSize()
                 .background(androidx.compose.ui.graphics.Color.Black)
-                .clickable(onClick = onTap),
+                .combinedClickable(onClick = onTap, onLongClick = onLongPress),
             contentAlignment = androidx.compose.ui.Alignment.Center,
         ) {
             androidx.compose.material3.Text(
-                text = if (error) "$text\n\nTap to close" else text,
+                text = if (error) "$text\n\nTap to share the log" else text,
                 color = androidx.compose.ui.graphics.Color(0xFFE0C9A0),
                 textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 modifier = Modifier.padding(32.dp),

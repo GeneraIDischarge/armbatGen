@@ -3,4 +3,6 @@
      only gets a content URI: a file path would be refused on a current release. -->
 <paths>
     <cache-path name="updates" path="updates/" />
+    <external-files-path name="logs" path="logs/" />
+    <files-path name="ilogs" path="storage/logs/" />
 </paths>

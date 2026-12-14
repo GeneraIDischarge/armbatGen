@@ -85,6 +85,7 @@ class GuestActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        runCatching { java.io.File(filesDir, "game_running").writeText("1") }
         guest = GuestLauncher(this)
         // The archive has no activity left, so the task is over. A world that
         // was built never gets here: destroying it ends the process (see
@@ -257,8 +258,11 @@ class GuestActivity : ComponentActivity() {
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(inset, inset, inset, inset)
-            text = "$message\n\n${getString(R.string.tap_to_close)}"
-            setOnClickListener { finish() }
+            text = if (GameBundle.present(context)) "$message\n\nTap to share the log" else "$message\n\n${getString(R.string.tap_to_close)}"
+            setOnClickListener {
+                if (GameBundle.present(context)) LogShare.share(context)
+                finish()
+            }
         }
         setContentView(view)
     }
@@ -306,6 +310,7 @@ class GuestActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (isFinishing) runCatching { java.io.File(filesDir, "game_running").delete() }
         ArmbatLog.i(TAG, "host destroy")
         guest.destroy()
         super.onDestroy()
