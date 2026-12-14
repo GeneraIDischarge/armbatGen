@@ -24,6 +24,7 @@ object GameBundle {
     private const val GAME = PREFIX + "game.apk"
     private const val OBB = PREFIX + "obb/"
     private const val PREFS = "game_bundle"
+    private const val OBB_LIST = PREFIX + "obb.list"
 
     /** Whether this build carries a game at all. Cheap: one central-directory lookup. */
     fun present(context: Context): Boolean = runCatching {
@@ -57,8 +58,13 @@ object GameBundle {
             val total = (gameEntry.size + obbEntries.sumOf { it.size }).coerceAtLeast(1)
             var done = 0L
 
+            // A file is current only if it was written from this exact entry:
+            // the zip's CRC and size are kept per target, so an edited OBB or
+            // game of the same size is still copied out again.
+            val files = context.getSharedPreferences(PREFS + "_files", Context.MODE_PRIVATE)
             fun copy(entry: java.util.zip.ZipEntry, target: File) {
-                if (target.isFile && target.length() == entry.size) {
+                val sig = "${entry.crc}:${entry.size}"
+                if (target.isFile && target.length() == entry.size && files.getString(target.absolutePath, null) == sig) {
                     done += entry.size
                     progress((done * 100 / total).toInt())
                     return
@@ -91,6 +97,7 @@ object GameBundle {
                 }
                 target.delete()
                 if (!part.renameTo(target)) error("Cannot write ${target.name}")
+                files.edit().putString(target.absolutePath, sig).commit()
             }
 
             // The archive goes to a private staging name first, so its package
@@ -103,13 +110,11 @@ object GameBundle {
             val pkg = info.packageName
             val name = "$pkg-${info.versionName ?: "app"}".replace(Regex("[^A-Za-z0-9._-]"), "_") + ".apk"
             val apk = File(root, name)
-            if (!(apk.isFile && apk.length() == staged.length())) {
-                apk.delete()
-                if (!staged.renameTo(apk)) {
-                    staged.copyTo(apk, overwrite = true)
-                    staged.delete()
-                }
-            } else {
+            // Always take the freshly unpacked archive: an edited game can keep
+            // the same size, and only a new file makes the dex cache rebuild.
+            apk.delete()
+            if (!staged.renameTo(apk)) {
+                staged.copyTo(apk, overwrite = true)
                 staged.delete()
             }
             // Other builds of the same game would show up as a second tile.
@@ -121,6 +126,14 @@ object GameBundle {
             for (entry in obbEntries) {
                 copy(entry, File(obbDir, entry.name.substringAfterLast('/')))
             }
+            // A small build lists the expansion files the game needs instead of
+            // carrying them; they are found on the phone's storage by name and size.
+            val required = zip.getEntry(OBB_LIST)?.let { e ->
+                zip.getInputStream(e).bufferedReader().readLines()
+                    .mapNotNull { line -> line.trim().split(' ').takeIf { it.size == 2 } }
+                    .map { (n, size) -> n to size.toLong() }
+            }.orEmpty()
+            ObbFinder.ensure(obbDir, required, progress)
             progress(100)
             prefs.edit()
                 .putString("package", pkg)
