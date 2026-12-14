@@ -18,6 +18,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.clickable
+import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -90,6 +92,9 @@ class MainActivity : ComponentActivity() {
      * once the library it names is loaded.
      */
     private var launchRequest by mutableStateOf<String?>(null)
+
+    /** Single-game build: no library, only a loading screen in front of the game. */
+    private val bundleMode by lazy { GameBundle.present(this) }
 
     /** Where the boot screen is while [GuestLauncher] prepares an archive. */
     private var launchStage by mutableStateOf(LaunchStage.PREPARE)
@@ -550,6 +555,8 @@ class MainActivity : ComponentActivity() {
             // no shell of it is on screen under the guest.
             if (LaunchMode.standalone(this@MainActivity)) {
                 GuestActivity.start(this@MainActivity, app.path, app.label, app.iconPath)
+                // A single-game build has nothing to come back to: the game is the app.
+                if (bundleMode) finish()
                 return
             }
             launchError = ""
@@ -961,6 +968,16 @@ class MainActivity : ComponentActivity() {
         // before it dismisses anything underneath.
         BackHandler(enabled = dataPercent >= 0) { dataJob?.cancel() }
 
+        if (bundleMode) {
+            BundleScreen(
+                text = notice?.let { listOfNotNull(it.title, it.text).joinToString("\n\n") }
+                    ?: (if (storageReady) "Loading…" else "Allow file access to start the game"),
+                error = notice?.text?.startsWith("Preparing") == false,
+                onTap = { if (!storageReady) GuestStorage.request(this@MainActivity) else if (notice?.text?.startsWith("Preparing") == false) finish() },
+            )
+            return
+        }
+
         Box(Modifier.fillMaxSize().background(HoloBlack)) {
             Column(
                 Modifier
@@ -1204,5 +1221,23 @@ class MainActivity : ComponentActivity() {
          * through, which is the one outcome the .part file cannot hide.
          */
         private const val FREE_MARGIN = 16L * 1024 * 1024
+    }
+
+    @Composable
+    private fun BundleScreen(text: String, error: Boolean, onTap: () -> Unit) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(androidx.compose.ui.graphics.Color.Black)
+                .clickable(onClick = onTap),
+            contentAlignment = androidx.compose.ui.Alignment.Center,
+        ) {
+            androidx.compose.material3.Text(
+                text = if (error) "$text\n\nTap to close" else text,
+                color = androidx.compose.ui.graphics.Color(0xFFE0C9A0),
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                modifier = Modifier.padding(32.dp),
+            )
+        }
     }
 }
