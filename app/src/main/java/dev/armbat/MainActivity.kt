@@ -566,7 +566,7 @@ class MainActivity : ComponentActivity() {
             if (LaunchMode.standalone(this@MainActivity)) {
                 GuestActivity.start(this@MainActivity, app.path, app.label, app.iconPath)
                 // A single-game build has nothing to come back to: the game is the app.
-                if (bundleMode) finish()
+                if (bundleMode) finishAndRemoveTask()
                 return
             }
             launchError = ""
