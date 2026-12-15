@@ -326,6 +326,12 @@ internal object GuestNatives {
     /** Logs where the render thread is (RioHitch); [ms] is how overdue the frame is. */
     external fun sampleRenderThread(ms: Int)
 
+    /** Gangstar Rio on-foot heartbeat: bumped each frame the game's own stick runs. */
+    external fun rioOnFootBeat(): Int
+
+    /** The game stick's full-tilt radius in pixels, as last reported with the heartbeat. */
+    external fun rioStickRadius(): Int
+
     /**
      * Sets the guest Activity's mUiThread, which Activity.attach() normally does.
      * The platform denies this application's classes the reflection that field

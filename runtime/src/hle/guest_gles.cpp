@@ -1941,7 +1941,33 @@ void MatchUniformPrecision(unsigned int program, void (*link)(unsigned int));
 // the binary instead. Compiling a shader is deferred to the link that needs
 // it, so a cache hit compiles nothing at all. A binary the driver refuses
 // (another driver version) falls back to the guest's own compile and link.
+// -1 untested, 1 the driver takes ETC1 blocks as ETC2, 0 it refused them.
+std::atomic<int> rio_etc2{-1};
+int RioEtc2State() { return rio_etc2.load(std::memory_order_relaxed); }
+template <typename Upload>
+bool RioEtc2Upload(Upload&& upload) {
+    if (rio_etc2.load(std::memory_order_relaxed) == 1) {
+        upload();
+        return true;
+    }
+    static const auto get_error = Gl<unsigned int (*)(void)>("glGetError");
+    if (get_error == nullptr) {
+        rio_etc2.store(0, std::memory_order_relaxed);
+        return false;
+    }
+    for (int i = 0; i < 8 && get_error() != 0; ++i) {}
+    upload();
+    const unsigned int error = get_error();
+    rio_etc2.store(error == 0 ? 1 : 0, std::memory_order_relaxed);
+    ARMBAT_LOG_INFO("Armbat", "textures: ETC1 as ETC2 %s (0x%x)",
+                    error == 0 ? "accepted, no CPU decode" : "refused, decoding", error);
+    return error == 0;
+}
 std::atomic<A32Machine*> rio_render_machine{nullptr};
+std::atomic<std::uint32_t> rio_onfoot_beat{0};
+std::atomic<int> rio_stick_radius{0};
+std::uint32_t RioOnFootBeat() { return rio_onfoot_beat.load(std::memory_order_relaxed); }
+int RioStickRadius() { return rio_stick_radius.load(std::memory_order_relaxed); }
 A32Machine* RioRenderMachine() { return rio_render_machine.load(std::memory_order_relaxed); }
 
 namespace rio_shader_cache {
@@ -2696,6 +2722,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glPixelStorei", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int)>("glPixelStorei");
+        if (call.Arg(0) == 0x52490001u) {
+            // Revival signal from the patched game, not a GL call: its analog
+            // stick ran this frame (the player is on foot); the value is the
+            // stick's full-tilt radius in pixels.
+            rio_onfoot_beat.fetch_add(1, std::memory_order_relaxed);
+            rio_stick_radius.store(static_cast<int>(call.Arg(1)), std::memory_order_relaxed);
+            return;
+        }
         if (function != nullptr) {
             function(call.Arg(0), static_cast<int>(call.Arg(1)));
         }
@@ -5554,6 +5588,23 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // (or the reverse) is not something a driver has to accept. Decoding
         // every ETC1 page here is also what makes the advertised name true on a
         // GPU that has no ETC1 of its own.
+        if (call.Arg(2) == kEtc1Rgb8Oes && data.cpu() && RioEtc2State() != 0 &&
+            CurrentContextVersion() != 1) {
+            // Revival: ETC2 is a superset of ETC1, so an ES 3 driver takes the
+            // blocks as they are -- no CPU decode on the render thread, and the
+            // texture stays compressed (a sixth of the memory and upload).
+            static const auto compressed =
+                Gl<void (*)(unsigned int, int, unsigned int, int, int, int, int, const void*)>(
+                    "glCompressedTexImage2D");
+            if (compressed != nullptr && RioEtc2Upload([&] {
+                    compressed(call.Arg(0), static_cast<int>(call.Arg(1)),
+                               0x9274 /* GL_COMPRESSED_RGB8_ETC2 */,
+                               static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
+                               static_cast<int>(call.Arg(5)), size, data.bytes());
+                })) {
+                return;
+            }
+        }
         if (call.Arg(2) == kEtc1Rgb8Oes) {
             std::vector<unsigned char> staged;
             const void* source = data.bytes();
@@ -5614,6 +5665,19 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // sub-image stride is its own width because ETC1 blocks start at its
         // origin. A call that addresses a pixel unpack buffer is read back for
         // the same reason as the image call above.
+        if (call.Arg(6) == kEtc1Rgb8Oes && data.cpu() && RioEtc2State() == 1 &&
+            CurrentContextVersion() != 1) {
+            static const auto compressed_sub =
+                Gl<void (*)(unsigned int, int, int, int, int, int, unsigned int, int, const void*)>(
+                    "glCompressedTexSubImage2D");
+            if (compressed_sub != nullptr) {
+                compressed_sub(call.Arg(0), static_cast<int>(call.Arg(1)),
+                               static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
+                               static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
+                               0x9274 /* GL_COMPRESSED_RGB8_ETC2 */, size, data.bytes());
+                return;
+            }
+        }
         if (call.Arg(6) == kEtc1Rgb8Oes) {
             std::vector<unsigned char> staged;
             const void* source = data.bytes();

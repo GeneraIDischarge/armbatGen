@@ -1361,6 +1361,8 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 // presenting thread, with its context current and one swap away from the panel.
 namespace armbat {
 A32Machine* RioRenderMachine();
+std::uint32_t RioOnFootBeat();
+int RioStickRadius();
 }
 namespace {
 std::atomic<armbat::A32Machine*> g_present_machine{nullptr};
@@ -1374,6 +1376,16 @@ Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
         g_present_machine.store(machine, std::memory_order_release);
     }
     armbat::image::PresentNow();
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_rioOnFootBeat(JNIEnv* /*env*/, jobject /*self*/) {
+    return static_cast<jint>(armbat::RioOnFootBeat());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_rioStickRadius(JNIEnv* /*env*/, jobject /*self*/) {
+    return static_cast<jint>(armbat::RioStickRadius());
 }
 
 // Revival hitch profiler: called from a watchdog while a frame is overdue.

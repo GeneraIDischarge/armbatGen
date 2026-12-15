@@ -31,8 +31,8 @@ object OnFoot {
             var everBeat = false
             var reads = 0
             while (!Thread.currentThread().isInterrupted) {
-                val now = runCatching { GuestNatives.peekModule32(LIBRARY, HEARTBEAT) }.getOrDefault(0)
-                val radius = runCatching { GuestNatives.peekModule32(LIBRARY, STICK_RADIUS) }.getOrDefault(0)
+                val now = runCatching { GuestNatives.rioOnFootBeat() }.getOrDefault(0)
+                val radius = runCatching { GuestNatives.rioStickRadius() }.getOrDefault(0)
                 if (radius in 5..4000) stickRadius = radius
                 if (now != last) {
                     idle = 0
