@@ -64,7 +64,7 @@ object GuestScreen {
     val OFFERED_RATES = listOf(60, 90, 120)
 
     fun widescreen(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_WIDESCREEN, false)
+        prefs(context).getBoolean(KEY_WIDESCREEN, GameBundle.present(context))
 
     fun setWidescreen(context: Context, on: Boolean) {
         prefs(context).edit().putBoolean(KEY_WIDESCREEN, on).apply()
