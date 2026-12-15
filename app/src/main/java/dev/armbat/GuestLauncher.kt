@@ -1215,6 +1215,23 @@ class GuestLauncher(private val host: Activity) {
                 scaled.recycle()
                 scaled = tuned
             }
+            // A left-side drag that became the floating stick arrives as a
+            // lift where the finger landed and a press on the stick centre,
+            // delivered ahead of the event itself.
+            look?.takeExtras()?.forEach { extra ->
+                try {
+                    if (!(native && GuestNatives.touch(extra))) {
+                        val java = withGuestRawCoordinates(extra)
+                        try {
+                            guest.dispatchTouchEvent(java)
+                        } finally {
+                            java.recycle()
+                        }
+                    }
+                } finally {
+                    extra.recycle()
+                }
+            }
             val handled = try {
                 // A window whose activity took the input queue reads touches
                 // there and nowhere else; the platform stops dispatching such a
@@ -1948,6 +1965,7 @@ class GuestLauncher(private val host: Activity) {
             runCatching {
                 android.system.Os.setenv("ARMBAT_GL_RENDERER", if (ultra) tweak?.glRenderer ?: "" else "", true)
                 android.system.Os.setenv("ARMBAT_GL_VENDOR", if (ultra) tweak?.glVendor ?: "" else "", true)
+                android.system.Os.setenv("ARMBAT_ANISO", if (ultra) (tweak?.anisotropy ?: 0).toString() else "0", true)
             }
             ArmbatLog.i(TAG, "graphics profile override: ${if (ultra) tweak?.glRenderer else null}")
         }

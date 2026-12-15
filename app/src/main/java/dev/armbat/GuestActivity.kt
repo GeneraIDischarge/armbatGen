@@ -525,4 +525,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 15
+private const val RIO_BUILD = 16

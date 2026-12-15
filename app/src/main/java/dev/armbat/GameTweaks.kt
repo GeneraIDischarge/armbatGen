@@ -22,6 +22,8 @@ object GameTweaks {
         /** GPU name the game is told (picks its quality profile), or null for the real one. */
         val glRenderer: String? = null,
         val glVendor: String? = null,
+        /** Anisotropic filtering level forced on mipmapped textures (0 = off). */
+        val anisotropy: Int = 0,
         /**
          * Floating stick: a touch anywhere in the lower-left movement zone is
          * moved so it lands on the game's stick centre (fractions of the guest
@@ -49,6 +51,7 @@ object GameTweaks {
             // The game's top tablet tier (A_TabletAUltra) is matched by this GPU.
             glRenderer = "PowerVR SGX 544MP3",
             glVendor = "Imagination Technologies",
+            anisotropy = 16,
             stickCentreX = 0.115f,
             stickCentreY = 0.80f,
         ),
@@ -75,6 +78,69 @@ class LookTuner(private val profile: GameTweaks.Profile) {
     /** Floating-stick pointers: the offset that moves each onto the stick centre. */
     private val sticks = HashMap<Int, FloatArray>()
 
+    /** Left-side pointers that have not moved far enough to become the stick yet. */
+    private val pending = HashMap<Int, FloatArray>()
+
+    /** Events the caller delivers before the one [apply] returns (lift + re-press). */
+    private val extras = ArrayList<MotionEvent>()
+
+    fun takeExtras(): List<MotionEvent> {
+        if (extras.isEmpty()) return emptyList()
+        val out = ArrayList(extras)
+        extras.clear()
+        return out
+    }
+
+    /**
+     * Turns pending left-side pointers that have dragged past the slop into the
+     * stick: the game sees that finger lift where it landed and press again on
+     * the stick centre, then follows it with the offset applied.
+     */
+    private fun promote(ev: MotionEvent, width: Int, height: Int) {
+        if (pending.isEmpty() || ev.actionMasked != MotionEvent.ACTION_MOVE) return
+        val slop = width * 0.012f
+        val ready = ArrayList<Int>()
+        for ((id, start) in pending) {
+            val i = ev.findPointerIndex(id)
+            if (i < 0) continue
+            val dx = ev.getX(i) - start[0]
+            val dy = ev.getY(i) - start[1]
+            if (dx * dx + dy * dy >= slop * slop) ready.add(id)
+        }
+        for (id in ready) {
+            val start = pending.remove(id) ?: continue
+            val i = ev.findPointerIndex(id)
+            val count = ev.pointerCount
+            val props = Array(count) { MotionEvent.PointerProperties() }
+            val coords = Array(count) { MotionEvent.PointerCoords() }
+            for (k in 0 until count) {
+                ev.getPointerProperties(k, props[k])
+                ev.getPointerCoords(k, coords[k])
+                val off = sticks[props[k].id]
+                if (off != null) {
+                    coords[k].x = (coords[k].x + off[0]).coerceIn(0f, width - 1f)
+                    coords[k].y = (coords[k].y + off[1]).coerceIn(0f, height - 1f)
+                }
+            }
+            val single = count == 1
+            val upAction = if (single) MotionEvent.ACTION_UP
+                else MotionEvent.ACTION_POINTER_UP or (i shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            val downAction = if (single) MotionEvent.ACTION_DOWN
+                else MotionEvent.ACTION_POINTER_DOWN or (i shl MotionEvent.ACTION_POINTER_INDEX_SHIFT)
+            extras.add(MotionEvent.obtain(ev.downTime, ev.eventTime, upAction, count, props, coords,
+                ev.metaState, ev.buttonState, ev.xPrecision, ev.yPrecision, ev.deviceId, ev.edgeFlags, ev.source, ev.flags))
+            // Re-press on the stick centre; following moves keep the offset.
+            val cx = width * profile.stickCentreX
+            val cy = height * profile.stickCentreY
+            coords[i].x = cx
+            coords[i].y = cy
+            val downTime = if (single) ev.eventTime else ev.downTime
+            extras.add(MotionEvent.obtain(downTime, ev.eventTime, downAction, count, props, coords,
+                ev.metaState, ev.buttonState, ev.xPrecision, ev.yPrecision, ev.deviceId, ev.edgeFlags, ev.source, ev.flags))
+            sticks[id] = floatArrayOf(cx - start[0], cy - start[1])
+        }
+    }
+
     /**
      * Returns a new event with tuned positions, or null when nothing changed
      * (the caller then keeps using its own event). The caller recycles a
@@ -87,6 +153,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 if (action == MotionEvent.ACTION_DOWN) {
                     tracks.clear()
                     sticks.clear()
+                    pending.clear()
                 }
                 val index = ev.actionIndex
                 val x = ev.getX(index)
@@ -98,19 +165,23 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 ) {
                     // Anywhere in the lower-left zone becomes the stick: the
                     // finger lands on the stick centre and drags from there.
-                    sticks[ev.getPointerId(index)] = floatArrayOf(
-                        width * profile.stickCentreX - x,
-                        height * profile.stickCentreY - y,
-                    )
+                    // Pending until the finger drags: a tap is delivered exactly
+                    // where it landed, so menu buttons on the left still work.
+                    pending[ev.getPointerId(index)] = floatArrayOf(x, y)
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
                 tracks.clear()
                 sticks.clear()
+                pending.clear()
                 return null
             }
         }
-        if (tracks.isEmpty() && sticks.isEmpty()) return null
+        promote(ev, width, height)
+        if (tracks.isEmpty() && sticks.isEmpty()) {
+            clearEnded(ev)
+            return null
+        }
 
         val count = ev.pointerCount
         val properties = Array(count) { MotionEvent.PointerProperties() }
@@ -152,17 +223,25 @@ class LookTuner(private val profile: GameTweaks.Profile) {
         }
 
         when (action) {
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> clearEnded(ev)
+        }
+        return out
+    }
+
+    private fun clearEnded(ev: MotionEvent) {
+        when (ev.actionMasked) {
             MotionEvent.ACTION_UP -> {
                 tracks.clear()
                 sticks.clear()
+                pending.clear()
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val id = ev.getPointerId(ev.actionIndex)
                 tracks.remove(id)
                 sticks.remove(id)
+                pending.remove(id)
             }
         }
-        return out
     }
 
     private fun tune(id: Int, c: MotionEvent.PointerCoords, width: Int, height: Int) {

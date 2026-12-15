@@ -5426,8 +5426,24 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     registry.Add("glTexParameteri", [](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int)>("glTexParameteri");
+        // Per-game anisotropic filtering (ARMBAT_ANISO, e.g. "16"): applied
+        // whenever a texture gets a mipmapped minification filter, so roads
+        // and walls seen at an angle stay sharp. 0 or unset leaves it alone.
+        static const float anisotropy = [] {
+            const char* value = std::getenv("ARMBAT_ANISO");
+            return value != nullptr ? static_cast<float>(std::atof(value)) : 0.0f;
+        }();
+        static const auto parameter_f =
+            Gl<void (*)(unsigned int, unsigned int, float)>("glTexParameterf");
         if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
+            const unsigned int target = call.Arg(0);
+            const unsigned int name = call.Arg(1);
+            const int value = static_cast<int>(call.Arg(2));
+            function(target, name, value);
+            if (anisotropy > 1.0f && parameter_f != nullptr && name == 0x2801 &&
+                value >= 0x2700 && value <= 0x2703) {  // GL_TEXTURE_MIN_FILTER, *_MIPMAP_*
+                parameter_f(target, 0x84fe, anisotropy);  // GL_TEXTURE_MAX_ANISOTROPY_EXT
+            }
         }
     });
     registry.Add("glTexParameterf", [](HleCall& call) {

@@ -79,7 +79,14 @@ object GuestScreen {
         if (packageName != null) {
             resolutionOverride(context, packageName)?.let { return it }
         }
-        return Resolution.of(prefs(context).getString(KEY_RESOLUTION, null)) ?: Resolution.AUTO
+        return Resolution.of(prefs(context).getString(KEY_RESOLUTION, null)) ?: if (GameBundle.present(context) &&
+            context.getSharedPreferences("rio_dev", Context.MODE_PRIVATE).getBoolean("ultra", true)
+        ) {
+            // Bundled Rio on Ultra: 1440p (widescreen keeps the panel's shape).
+            Resolution.P1440
+        } else {
+            Resolution.AUTO
+        }
     }
 
     /** The size chosen for this package alone, or null when it follows the global one. */
