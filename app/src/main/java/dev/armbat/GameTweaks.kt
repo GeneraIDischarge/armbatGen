@@ -92,6 +92,22 @@ class LookTuner(private val profile: GameTweaks.Profile) {
     /** Left-side pointers that have not moved far enough to become the stick yet. */
     private val pending = HashMap<Int, FloatArray>()
 
+    /** Where each stick finger first landed, in guest pixels (the overlay's ring). */
+    private val stickBase = HashMap<Int, FloatArray>()
+
+    /** Stick shown at (baseX, baseY) with the finger at (x, y), guest pixels. */
+    var onStick: ((Float, Float, Float, Float) -> Unit)? = null
+
+    /** No stick finger left on the screen. */
+    var onStickEnd: (() -> Unit)? = null
+
+    private fun stickEnded() {
+        if (sticks.isEmpty()) {
+            stickBase.clear()
+            onStickEnd?.invoke()
+        }
+    }
+
     /** Events the caller delivers before the one [apply] returns (lift + re-press). */
     private val extras = ArrayList<MotionEvent>()
 
@@ -149,6 +165,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
             extras.add(MotionEvent.obtain(downTime, ev.eventTime, downAction, count, props, coords,
                 ev.metaState, ev.buttonState, ev.xPrecision, ev.yPrecision, ev.deviceId, ev.edgeFlags, ev.source, ev.flags))
             sticks[id] = floatArrayOf(cx - start[0], cy - start[1])
+            stickBase[id] = start
         }
     }
 
@@ -185,6 +202,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 tracks.clear()
                 sticks.clear()
                 pending.clear()
+                stickEnded()
                 return null
             }
         }
@@ -245,12 +263,15 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 tracks.clear()
                 sticks.clear()
                 pending.clear()
+                stickEnded()
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 val id = ev.getPointerId(ev.actionIndex)
                 tracks.remove(id)
                 sticks.remove(id)
                 pending.remove(id)
+                stickBase.remove(id)
+                stickEnded()
             }
         }
     }
@@ -258,6 +279,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
     private fun tune(id: Int, c: MotionEvent.PointerCoords, width: Int, height: Int) {
         val stick = sticks[id]
         if (stick != null) {
+            stickBase[id]?.let { base -> onStick?.invoke(base[0], base[1], c.x, c.y) }
             c.x = (c.x + stick[0]).coerceIn(0f, width - 1f)
             c.y = (c.y + stick[1]).coerceIn(0f, height - 1f)
             return

@@ -1026,7 +1026,14 @@ class GuestLauncher(private val host: Activity) {
         private val guest: Activity,
         tweaks: GameTweaks.Profile? = null,
     ) : FrameLayout(context) {
-        private val look = tweaks?.let { LookTuner(it) }
+        private val look = tweaks?.let { LookTuner(it) }?.also { tuner ->
+            // The floating stick's ring and knob, drawn over the game in screen
+            // pixels: guest pixels scaled by the frame's factor plus its shift.
+            tuner.onStick = { bx, by, x, y ->
+                StickOverlay.update(bx * factor + shiftX, by * factor + shiftY, x * factor + shiftX, y * factor + shiftY)
+            }
+            tuner.onStickEnd = { StickOverlay.hide() }
+        }
         private var factor = 1f
         private var shiftX = 0f
         private var shiftY = 0f
