@@ -82,6 +82,8 @@ import kotlin.math.min
  * class are non-SDK interfaces, and Android only lets a debuggable process reach
  * them.
  */
+@Volatile var devAlign = true
+
 class GuestLauncher(private val host: Activity) {
 
     /**
@@ -1100,6 +1102,7 @@ class GuestLauncher(private val host: Activity) {
          * the call repeats before every frame.
          */
         private fun alignLayers() {
+            if (!devAlign) return
             val surfaces = ArrayList<SurfaceView>(1)
             collectSurfaces(this, surfaces)
             var placed = 0
@@ -1369,6 +1372,66 @@ class GuestLauncher(private val host: Activity) {
     )
 
     private var session: Session? = null
+
+    // ---- Dev panel hooks (bundled Rio build) ----
+    private fun devSurfaces(): List<SurfaceView> {
+        val out = ArrayList<SurfaceView>()
+        fun walk(v: View) {
+            if (v is SurfaceView) out.add(v)
+            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i))
+        }
+        session?.stack?.forEach { walk(it.frame) }
+        return out
+    }
+
+    fun devInfo() {
+        val list = devSurfaces()
+        ArmbatLog.i("DevPanel", "surfaces: ${list.size} align=$devAlign")
+        for (sv in list) {
+            val loc = IntArray(2)
+            sv.getLocationOnScreen(loc)
+            ArmbatLog.i(
+                "DevPanel",
+                "surface view#${Integer.toHexString(System.identityHashCode(sv))} ${sv.javaClass.name} " +
+                    "attached=${sv.isAttachedToWindow} shown=${sv.isShown} size=${sv.width}x${sv.height} " +
+                    "screen=${loc[0]},${loc[1]} root=${sv.rootView.javaClass.name} " +
+                    "token=${Integer.toHexString(System.identityHashCode(sv.windowToken))} " +
+                    "hostToken=${Integer.toHexString(System.identityHashCode(host.window.decorView.windowToken))} " +
+                    "valid=${sv.holder.surface?.isValid} sc=${sv.surfaceControl?.isValid}",
+            )
+        }
+    }
+
+    fun devZOrder(top: Boolean) {
+        for (sv in devSurfaces()) {
+            runCatching {
+                sv.setZOrderOnTop(top)
+                if (!top) sv.setZOrderMediaOverlay(false)
+                sv.visibility = View.INVISIBLE
+                sv.post { sv.visibility = View.VISIBLE }
+            }.onFailure { ArmbatLog.w("DevPanel", "zorder: $it") }
+        }
+        ArmbatLog.i("DevPanel", "z-order on top=$top")
+    }
+
+    fun devToggleAlign(): Boolean {
+        devAlign = !devAlign
+        ArmbatLog.i("DevPanel", "layer alignment=$devAlign")
+        return devAlign
+    }
+
+    fun devReattach() {
+        session?.stack?.lastOrNull()?.let { hosted ->
+            runCatching {
+                val decor = hosted.window.decorView
+                val frame = hosted.frame
+                val lp = decor.layoutParams
+                frame.removeView(decor)
+                frame.post { frame.addView(decor, lp) }
+            }.onFailure { ArmbatLog.w("DevPanel", "reattach: $it") }
+        }
+        ArmbatLog.i("DevPanel", "re-attached the game view")
+    }
     private var hosted: Hosted? = null
 
     /**

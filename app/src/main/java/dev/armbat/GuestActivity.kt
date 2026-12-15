@@ -353,16 +353,34 @@ class GuestActivity : ComponentActivity() {
         }.onFailure { ArmbatLog.w("DevPanel", "button: $it") }
     }
 
+    private fun toast(text: String) {
+        android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
     private fun showDevPanel() {
         ArmbatLog.i("DevPanel", "opened")
-        val items = arrayOf("Share full log", "Restart game", "Close")
+        val items = arrayOf(
+            "Share full log",
+            "Test A: game picture on top",
+            "Test B: game picture behind (normal)",
+            "Test C: turn layer alignment on/off",
+            "Test D: re-attach game view",
+            "Log surface info",
+            "Restart game",
+            "Close",
+        )
         runCatching {
             android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("Gangstar Rio dev panel")
                 .setItems(items) { _, which ->
                     when (which) {
-                        0 -> LogShare.share(this)
-                        1 -> {
+                        0 -> { guest.devInfo(); LogShare.share(this) }
+                        1 -> { guest.devZOrder(true); toast("Test A applied") }
+                        2 -> { guest.devZOrder(false); toast("Test B applied") }
+                        3 -> { val on = guest.devToggleAlign(); toast("Alignment " + (if (on) "ON" else "OFF")) }
+                        4 -> { guest.devReattach(); toast("Test D applied") }
+                        5 -> { guest.devInfo(); toast("Logged") }
+                        6 -> {
                             runCatching { java.io.File(filesDir, "game_running").delete() }
                             val again = packageManager.getLaunchIntentForPackage(packageName)
                             if (again != null) {
@@ -480,4 +498,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 12
+private const val RIO_BUILD = 13
