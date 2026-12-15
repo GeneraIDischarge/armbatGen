@@ -28,16 +28,24 @@ object OnFoot {
         thread = Thread({
             var last = 0
             var idle = 0
+            var everBeat = false
+            var reads = 0
             while (!Thread.currentThread().isInterrupted) {
                 val now = runCatching { GuestNatives.peekModule32(LIBRARY, HEARTBEAT) }.getOrDefault(0)
                 val radius = runCatching { GuestNatives.peekModule32(LIBRARY, STICK_RADIUS) }.getOrDefault(0)
                 if (radius in 5..4000) stickRadius = radius
                 if (now != last) {
                     idle = 0
+                    everBeat = true
                     active = true
                 } else if (++idle >= 3) {
                     // ~150 ms without a beat: the stick is hidden (vehicle, menu).
-                    active = false
+                    // A heartbeat that never moved means it cannot be read at all:
+                    // then the floating stick stays on rather than never engaging.
+                    active = !everBeat
+                }
+                if (++reads % 100 == 0) {
+                    ArmbatLog.i("RioStick", "onfoot=$active beat=$now radius=$stickRadius everBeat=$everBeat")
                 }
                 last = now
                 try {

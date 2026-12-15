@@ -99,6 +99,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
 
     /** Where each stick finger first landed, in guest pixels (the overlay's ring). */
     private val stickBase = HashMap<Int, FloatArray>()
+    private var downLogs = 0
 
     /** Stick shown at (baseX, baseY) with the finger at (x, y), guest pixels. */
     var onStick: ((Float, Float, Float, Float) -> Unit)? = null
@@ -192,6 +193,18 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 val index = ev.actionIndex
                 val x = ev.getX(index)
                 val y = ev.getY(index)
+                if (x < width * profile.lookZoneStart && downLogs < 60) {
+                    downLogs++
+                    val why = when {
+                        profile.stickCentreX < 0f -> "no-stick-profile"
+                        !stickGate() -> "gated(not on foot)"
+                        y < height * profile.stickZoneTop -> "above-zone"
+                        x < width * profile.stickExcludeW && y < height * profile.stickExcludeH -> "excluded"
+                        else -> "stick"
+                    }
+                    ArmbatLog.i("RioStick", String.format(java.util.Locale.US,
+                        "down %.0f,%.0f of %dx%d -> %s (gameRadius=%d)", x, y, width, height, why, OnFoot.stickRadius))
+                }
                 if (x >= width * profile.lookZoneStart) {
                     if (profile.lookTuning) tracks[ev.getPointerId(index)] = Track(x, y, x, y)
                 } else if (profile.stickCentreX >= 0f && stickGate() && y >= height * profile.stickZoneTop &&
