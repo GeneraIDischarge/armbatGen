@@ -116,6 +116,11 @@ class GuestActivity : ComponentActivity() {
         // through its own window, which the platform never sees: the flag is
         // held by the activity the window really belongs to.
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (GameBundle.present(this)) {
+            ArmbatLog.i("DevPanel", "build $RIO_BUILD")
+            android.widget.Toast.makeText(this, "Gangstar Rio build $RIO_BUILD", android.widget.Toast.LENGTH_LONG).show()
+            window.decorView.postDelayed({ showDevButton() }, 1500)
+        }
         // A close request that reaches this activity is delivered to the host
         // of the running world (see GuestService): closing from the shade is
         // closing the application, and the library is what the next start shows.
@@ -317,6 +322,37 @@ class GuestActivity : ComponentActivity() {
         return false
     }
 
+    private var devButton: android.widget.PopupWindow? = null
+
+    /**
+     * A small DEV button in its own window, so it stays above the game's
+     * surface (which is ordered on top of this activity's window).
+     */
+    private fun showDevButton() {
+        if (isFinishing || devButton != null) return
+        runCatching {
+            val label = TextView(this).apply {
+                text = "DEV"
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(24, 12, 24, 12)
+                setBackgroundColor(0x66000000)
+                setOnClickListener { showDevPanel() }
+            }
+            val popup = android.widget.PopupWindow(
+                label,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                false,
+            )
+            popup.isTouchable = true
+            popup.isOutsideTouchable = false
+            popup.showAtLocation(window.decorView, Gravity.TOP or Gravity.START, 8, 8)
+            devButton = popup
+        }.onFailure { ArmbatLog.w("DevPanel", "button: $it") }
+    }
+
     private fun showDevPanel() {
         ArmbatLog.i("DevPanel", "opened")
         val items = arrayOf("Share full log", "Restart game", "Close")
@@ -359,6 +395,8 @@ class GuestActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { devButton?.dismiss() }
+        devButton = null
         if (isFinishing) runCatching { java.io.File(filesDir, "game_running").delete() }
         ArmbatLog.i(TAG, "host destroy")
         guest.destroy()
@@ -441,3 +479,5 @@ class GuestActivity : ComponentActivity() {
         }
     }
 }
+
+private const val RIO_BUILD = 9
