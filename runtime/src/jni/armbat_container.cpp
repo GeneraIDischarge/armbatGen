@@ -1484,7 +1484,11 @@ Java_dev_armbat_GuestNatives_peekModule32(JNIEnv* env, jobject /*self*/, jstring
         cached_end.store(end, std::memory_order_relaxed);
     }
     const std::uint64_t address = static_cast<std::uint64_t>(base) + static_cast<std::uint32_t>(offset);
-    if (address + 4 > end) {
+    // The module's file-backed segments end before its .bss, and the revival
+    // counters live there: ask the arena whether the word is mapped instead.
+    (void)end;
+    if (address + 4 > 0xffffffffull ||
+        !container->Arena().IsMapped(static_cast<std::uint32_t>(address), 4)) {
         return 0;
     }
     std::uint32_t value = 0;
