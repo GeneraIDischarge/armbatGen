@@ -2726,6 +2726,26 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glPixelStorei", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int)>("glPixelStorei");
+        if (call.Arg(0) == 0x52490003u) {
+            // Revival: the game's performance profile (gPhonePerf). Logged once,
+            // every word as int and float, to identify its settings exactly.
+            static std::atomic<bool> dumped{false};
+            const std::uint32_t perf = call.Arg(1);
+            if (perf != 0 && !dumped.exchange(true)) {
+                const std::byte* raw = call.Mapped(perf, 0x140);
+                if (raw != nullptr) {
+                    for (std::uint32_t off = 0; off < 0x140; off += 4) {
+                        std::int32_t iv = 0;
+                        float fv = 0.0f;
+                        std::memcpy(&iv, raw + off, 4);
+                        std::memcpy(&fv, raw + off, 4);
+                        ARMBAT_LOG_INFO("RioPerf", "+0x%03x int=%d float=%g", off, iv,
+                                        static_cast<double>(fv));
+                    }
+                }
+            }
+            return;
+        }
         if (call.Arg(0) == 0x52490002u) {
             // Revival signal: sent from the game's HUD update every frame with the
             // player's current vehicle (0 = on foot).
