@@ -1129,6 +1129,7 @@ class GuestLauncher(private val host: Activity) {
                 layers.setScale(control, scaleX, scaleY)
                 placed++
             }
+            reportLayers(surfaces, placed)
             if (placed == 0) {
                 return
             }
@@ -1136,6 +1137,29 @@ class GuestLauncher(private val host: Activity) {
                 layers.apply()
             } catch (error: RuntimeException) {
                 ArmbatLog.i(TAG, "guest layer apply failed: $error")
+            }
+        }
+
+        private var lastLayerReport = ""
+
+        /** Diagnostics: one line whenever the placement of the guest's surfaces changes. */
+        private fun reportLayers(surfaces: List<SurfaceView>, placed: Int) {
+            val text = buildString {
+                append("layers: ${surfaces.size} surfaces, $placed placed, frame ${width}x$height")
+                for (surface in surfaces) {
+                    val location = IntArray(2)
+                    surface.getLocationInWindow(location)
+                    val buffer = surface.holder.surfaceFrame
+                    append(" | view ${surface.width}x${surface.height} at ${location[0]},${location[1]}")
+                    append(" buffer ${buffer.width()}x${buffer.height()}")
+                    append(" vis=${surface.visibility} shown=${surface.isShown}")
+                    append(" valid=${surface.surfaceControl?.isValid} alpha=${surface.alpha}")
+                    append(" holderValid=${surface.holder.surface?.isValid}")
+                }
+            }
+            if (text != lastLayerReport) {
+                lastLayerReport = text
+                ArmbatLog.i(TAG, text)
             }
         }
 

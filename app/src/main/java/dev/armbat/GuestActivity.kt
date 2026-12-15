@@ -294,7 +294,56 @@ class GuestActivity : ComponentActivity() {
         guest.onConfigurationChanged(newConfig)
     }
 
+    private val devPresses = LongArray(3)
+    private var devIndex = 0
+
+    /**
+     * Dev panel: volume-down three times within two seconds. Only in the
+     * bundled build, where there is no library screen to reach the log from.
+     */
+    private fun devPanelKey(event: KeyEvent): Boolean {
+        if (!GameBundle.present(this) || event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN ||
+            event.action != KeyEvent.ACTION_DOWN || event.repeatCount != 0
+        ) {
+            return false
+        }
+        val now = android.os.SystemClock.uptimeMillis()
+        devPresses[devIndex % 3] = now
+        devIndex++
+        if (devIndex >= 3 && now - devPresses[devIndex % 3] < 2000) {
+            devIndex = 0
+            showDevPanel()
+        }
+        return false
+    }
+
+    private fun showDevPanel() {
+        ArmbatLog.i("DevPanel", "opened")
+        val items = arrayOf("Share full log", "Restart game", "Close")
+        runCatching {
+            android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Gangstar Rio dev panel")
+                .setItems(items) { _, which ->
+                    when (which) {
+                        0 -> LogShare.share(this)
+                        1 -> {
+                            runCatching { java.io.File(filesDir, "game_running").delete() }
+                            val again = packageManager.getLaunchIntentForPackage(packageName)
+                            if (again != null) {
+                                again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                                startActivity(again)
+                            }
+                            finishAndRemoveTask()
+                            android.os.Process.killProcess(android.os.Process.myPid())
+                        }
+                    }
+                }
+                .show()
+        }.onFailure { ArmbatLog.w("DevPanel", "dialog: $it"); LogShare.share(this) }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        devPanelKey(event)
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 backKeyDelivered = guest.pressBack()
