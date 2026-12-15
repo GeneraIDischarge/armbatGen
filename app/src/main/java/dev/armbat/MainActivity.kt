@@ -16,6 +16,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.clickable
@@ -1256,12 +1257,22 @@ class MainActivity : ComponentActivity() {
                 .combinedClickable(onClick = onTap, onLongClick = onLongPress),
             contentAlignment = androidx.compose.ui.Alignment.Center,
         ) {
-            androidx.compose.material3.Text(
-                text = if (error) "$text\n\nTap to share the log" else text,
-                color = androidx.compose.ui.graphics.Color(0xFFE0C9A0),
-                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                modifier = Modifier.padding(32.dp),
-            )
+            androidx.compose.foundation.layout.Column(
+                horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
+            ) {
+                // The game's icon while it starts, instead of a bare black screen.
+                androidx.compose.foundation.Image(
+                    painter = androidx.compose.ui.res.painterResource(R.drawable.rio_icon),
+                    contentDescription = null,
+                    modifier = Modifier.padding(16.dp).size(128.dp),
+                )
+                androidx.compose.material3.Text(
+                    text = if (error) "$text\n\nTap to share the log" else text.ifEmpty { "Loading…" },
+                    color = androidx.compose.ui.graphics.Color(0xFFE0C9A0),
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                    modifier = Modifier.padding(32.dp),
+                )
+            }
         }
     }
 }
