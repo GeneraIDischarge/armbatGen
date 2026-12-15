@@ -23,6 +23,7 @@
 #include <functional>
 #include <optional>
 #include <vector>
+#include <string>
 
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
@@ -402,8 +403,23 @@ public:
             ++recent_count_;
         }
         if (jit_ != nullptr && TakeGuestSample()) {
-            ARMBAT_LOG_INFO("Armbat", "sample: pc=0x%08x lr=0x%08x sp=0x%08x",
-                                jit_->Regs()[15], jit_->Regs()[14], jit_->Regs()[13]);
+            // Symbolized, with the call chain: a thread stuck in one loop is
+            // found from the sample alone.
+            const std::uint32_t pc = jit_->Regs()[15];
+            const std::uint32_t lr = jit_->Regs()[14];
+            const std::uint32_t sp = jit_->Regs()[13];
+            std::string chain;
+            if (machine != nullptr) {
+                for (std::uint32_t address : machine->GuestReturnAddresses(sp, 0x4000)) {
+                    chain += " " + DescribeGuestAddress(address);
+                    if (chain.size() > 700) {
+                        break;
+                    }
+                }
+            }
+            ARMBAT_LOG_INFO("Armbat", "sample: pc=%s lr=%s sp=0x%08x chain:%s",
+                                DescribeGuestAddress(pc).c_str(), DescribeGuestAddress(lr).c_str(),
+                                sp, chain.c_str());
         }
     }
 
