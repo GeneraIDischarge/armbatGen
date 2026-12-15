@@ -49,7 +49,7 @@ object GameTweaks {
         // on the right half turns the camera, and the buttons there are taps,
         // which the look tuner leaves where they are.
         "com.gameloft.android.ANMP.GloftG4HM" to Profile(
-            lookZoneStart = 0.50f,
+            lookZoneStart = 0.30f,
             lookGain = 1.6f,
             // Lower than before: the old 0.35 added visible lag to every turn.
             lookSmoothing = 0.12f,
@@ -350,4 +350,4 @@ class LookTuner(private val profile: GameTweaks.Profile) {
 }
 
 /** Drawn stick ring radius as a share of the screen's short side (shared with StickOverlay). */
-const val STICK_RING_FRACTION = 0.17f
+const val STICK_RING_FRACTION = 0.09f
