@@ -31,6 +31,7 @@
 #include "armbat/guest_arena.h"
 #include "armbat/guest_container.h"
 #include "armbat/guest_input.h"
+#include "armbat/guest_modules.h"
 #include "armbat/guest_stdio.h"
 #include "armbat/handles.h"
 #include "armbat/hle.h"
@@ -1403,3 +1404,46 @@ Java_dev_armbat_GuestNatives_nativeReleaseDirect(JNIEnv* /*env*/, jclass /*self*
     g_container->Imports().ReleaseData(static_cast<std::uint32_t>(address));
 }
 
+
+// Revival hook: reads one 32-bit word of a loaded guest library's memory, at an
+// offset from the library's load base. Used for game state that the wrapper
+// reacts to (the Rio "on foot" heartbeat that gates the floating stick). Only
+// addresses inside the library's own mapping are read; anything else answers 0.
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_peekModule32(JNIEnv* env, jobject /*self*/, jstring library,
+                                          jint offset) {
+    armbat::GuestContainer* container = g_container.get();
+    if (container == nullptr || offset < 0) {
+        return 0;
+    }
+    static std::atomic<std::uint32_t> cached_base{0};
+    static std::atomic<std::uint32_t> cached_end{0};
+    std::uint32_t base = cached_base.load(std::memory_order_relaxed);
+    std::uint32_t end = cached_end.load(std::memory_order_relaxed);
+    if (base == 0) {
+        const std::string name = StringOf(env, library);
+        for (const armbat::GuestModule& module : armbat::GuestModules()) {
+            if (module.path.size() >= name.size() &&
+                module.path.compare(module.path.size() - name.size(), name.size(), name) == 0) {
+                if (base == 0 || module.base < base) {
+                    base = module.base;
+                }
+                if (module.end > end) {
+                    end = module.end;
+                }
+            }
+        }
+        if (base == 0) {
+            return 0;
+        }
+        cached_base.store(base, std::memory_order_relaxed);
+        cached_end.store(end, std::memory_order_relaxed);
+    }
+    const std::uint64_t address = static_cast<std::uint64_t>(base) + static_cast<std::uint32_t>(offset);
+    if (address + 4 > end) {
+        return 0;
+    }
+    std::uint32_t value = 0;
+    std::memcpy(&value, container->Arena().Base() + address, sizeof(value));
+    return static_cast<jint>(value);
+}

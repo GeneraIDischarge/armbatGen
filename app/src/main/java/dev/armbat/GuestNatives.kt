@@ -320,6 +320,9 @@ internal object GuestNatives {
      */
     external fun nvsiInit(): Int
 
+    /** One 32-bit word at [offset] from a loaded guest library's base, 0 if unavailable. */
+    external fun peekModule32(library: String, offset: Int): Int
+
     /**
      * Sets the guest Activity's mUiThread, which Activity.attach() normally does.
      * The platform denies this application's classes the reflection that field

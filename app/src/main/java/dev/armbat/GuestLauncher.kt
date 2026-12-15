@@ -1033,6 +1033,8 @@ class GuestLauncher(private val host: Activity) {
                 StickOverlay.update(bx * factor + shiftX, by * factor + shiftY, x * factor + shiftX, y * factor + shiftY)
             }
             tuner.onStickEnd = { StickOverlay.hide() }
+            tuner.stickGate = { OnFoot.active }
+            OnFoot.start()
         }
         private var factor = 1f
         private var shiftX = 0f

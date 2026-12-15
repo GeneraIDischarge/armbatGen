@@ -49,7 +49,7 @@ object GameTweaks {
         // on the right half turns the camera, and the buttons there are taps,
         // which the look tuner leaves where they are.
         "com.gameloft.android.ANMP.GloftG4HM" to Profile(
-            lookZoneStart = 0.45f,
+            lookZoneStart = 0.40f,
             lookGain = 1.6f,
             // Lower than before: the old 0.35 added visible lag to every turn.
             lookSmoothing = 0.12f,
@@ -63,12 +63,13 @@ object GameTweaks {
             // Raw camera: the amplified finger hit the screen edge and the
             // camera stopped dead when turning right.
             lookTuning = false,
-            // The game's own stick floats now (native patch: it accepts a
-            // touch anywhere in the left quarter and draws under the finger),
-            // so the wrapper no longer moves fingers. Remapping here also stole
-            // the vehicle steering controls.
-            stickCentreX = -1f,
+            // Floating stick drawn by the wrapper (instant, stays where the
+            // finger lands). Only while the game's own stick is active, i.e. on
+            // foot: the game bumps a heartbeat that OnFoot watches, so vehicle
+            // controls on the left get their touches untouched.
+            stickCentreX = 0.115f,
             stickCentreY = 0.80f,
+            stickZoneTop = 0.25f,
         ),
     )
 
@@ -101,6 +102,9 @@ class LookTuner(private val profile: GameTweaks.Profile) {
 
     /** Stick shown at (baseX, baseY) with the finger at (x, y), guest pixels. */
     var onStick: ((Float, Float, Float, Float) -> Unit)? = null
+
+    /** Whether a left-side drag may become the stick right now (on foot). */
+    var stickGate: () -> Boolean = { true }
 
     /** No stick finger left on the screen. */
     var onStickEnd: (() -> Unit)? = null
@@ -192,7 +196,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 val y = ev.getY(index)
                 if (x >= width * profile.lookZoneStart) {
                     if (profile.lookTuning) tracks[ev.getPointerId(index)] = Track(x, y, x, y)
-                } else if (profile.stickCentreX >= 0f && y >= height * profile.stickZoneTop &&
+                } else if (profile.stickCentreX >= 0f && stickGate() && y >= height * profile.stickZoneTop &&
                     !(x < width * profile.stickExcludeW && y < height * profile.stickExcludeH)
                 ) {
                     // Anywhere in the lower-left zone becomes the stick: the
