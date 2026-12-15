@@ -19,12 +19,11 @@ object LogShare {
         runCatching {
             full.outputStream().use { out ->
                 if (log.isFile) log.inputStream().use { it.copyTo(out) }
-                out.write("\n======== system log (this app) ========\n".toByteArray())
-                val proc = ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "6000")
-                    .redirectErrorStream(true)
-                    .start()
-                proc.inputStream.use { it.copyTo(out) }
-                proc.waitFor()
+                val rio = File(dir, "rio.log")
+                if (rio.isFile) {
+                    out.write("\n======== rio.log (game-side checks) ========\n".toByteArray())
+                    rio.inputStream().use { it.copyTo(out) }
+                }
             }
         }.onFailure { ArmbatLog.w("LogShare", "system log: $it") }
         val target = if (full.isFile && full.length() > 0) full else log
