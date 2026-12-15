@@ -29,8 +29,11 @@ object GameTweaks {
          */
         val stickCentreX: Float = -1f,
         val stickCentreY: Float = -1f,
-        /** Top of the movement zone, as a fraction of height (keeps the minimap tappable). */
-        val stickZoneTop: Float = 0.35f,
+        /** Top of the movement zone, as a fraction of height. */
+        val stickZoneTop: Float = 0f,
+        /** Top-left corner left alone (the minimap): width and height fractions. */
+        val stickExcludeW: Float = 0.13f,
+        val stickExcludeH: Float = 0.20f,
     )
 
     private val profiles = mapOf(
@@ -90,7 +93,9 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 val y = ev.getY(index)
                 if (x >= width * profile.lookZoneStart) {
                     tracks[ev.getPointerId(index)] = Track(x, y, x, y)
-                } else if (profile.stickCentreX >= 0f && y >= height * profile.stickZoneTop) {
+                } else if (profile.stickCentreX >= 0f && y >= height * profile.stickZoneTop &&
+                    !(x < width * profile.stickExcludeW && y < height * profile.stickExcludeH)
+                ) {
                     // Anywhere in the lower-left zone becomes the stick: the
                     // finger lands on the stick centre and drags from there.
                     sticks[ev.getPointerId(index)] = floatArrayOf(
