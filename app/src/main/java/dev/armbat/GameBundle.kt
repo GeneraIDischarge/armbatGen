@@ -36,6 +36,7 @@ object GameBundle {
      * [progress] gets 0..100. Throws with a readable message on failure.
      */
     fun install(context: Context, progress: (Int) -> Unit): String {
+        GuestStorage.migrateLegacy(context, progress)
         val source = File(context.applicationInfo.sourceDir)
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         // The APK's own timestamp changes with every install or update, so a

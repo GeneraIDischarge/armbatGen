@@ -43,8 +43,51 @@ object GuestStorage {
 
     fun init(context: Context) {
         if (GameBundle.present(context)) {
-            appRoot = (context.getExternalFilesDir(null) ?: File(context.filesDir, "storage")).also { it.mkdirs() }
+            // Internal app storage, not Android/data: shared storage goes through
+            // the FUSE layer on modern Android, and the game seeks inside its
+            // packs constantly while streaming the city (the stutter on turns).
+            appRoot = File(context.filesDir, "storage").also { it.mkdirs() }
         }
+    }
+
+    /** Where builds before 18 kept the bundled game's tree (Android/data/<app>/files). */
+    fun legacyRoot(context: Context): File? = context.getExternalFilesDir(null)
+
+    /**
+     * Moves a tree left in the old shared-storage root into the internal one,
+     * file by file (each original is deleted once copied, so the peak extra
+     * space is one file). Saves, packs and unpacked data all come along.
+     */
+    fun migrateLegacy(context: Context, progress: (Int) -> Unit) {
+        val legacy = legacyRoot(context) ?: return
+        val target = appRoot ?: return
+        if (legacy.absolutePath == target.absolutePath) return
+        val files = legacy.walkTopDown().filter { it.isFile }.toList()
+        if (files.isEmpty()) return
+        val total = files.sumOf { it.length() }.coerceAtLeast(1)
+        var done = 0L
+        for (file in files) {
+            val relative = file.relativeTo(legacy).path
+            val to = File(target, relative)
+            // Never overwrite something already in the new tree.
+            if (!to.exists()) {
+                to.parentFile?.mkdirs()
+                val partial = File(to.path + ".moving")
+                file.inputStream().use { input ->
+                    partial.outputStream().use { output -> input.copyTo(output, 1 shl 20) }
+                }
+                if (!partial.renameTo(to)) {
+                    partial.delete()
+                    error("Could not move ${file.name}")
+                }
+                to.setLastModified(file.lastModified())
+            }
+            done += file.length()
+            file.delete()
+            progress(((done * 100) / total).toInt())
+        }
+        legacy.walkBottomUp().filter { it.isDirectory && it != legacy }.forEach { it.delete() }
+        ArmbatLog.i("GameBundle", "moved ${files.size} files to internal storage")
     }
 
     @Suppress("DEPRECATION")
