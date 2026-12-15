@@ -2199,6 +2199,18 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glGetError", [state](HleCall& call) {
         static const auto function = Gl<unsigned int (*)(void)>("glGetError");
+        // Per-game: answer without asking the driver (ARMBAT_SKIP_GLERROR=1).
+        // On threaded drivers every glGetError waits for the driver thread to
+        // drain; an engine that checks after most calls stalls each frame.
+        // Errors the container itself set aside are still reported.
+        static const bool skip_driver = [] {
+            const char* value = std::getenv("ARMBAT_SKIP_GLERROR");
+            return value != nullptr && value[0] == '1';
+        }();
+        if (skip_driver) {
+            call.Return(state->pending_error.value.exchange(0));
+            return;
+        }
         if (function == nullptr) {
             call.Return(0u);
             return;

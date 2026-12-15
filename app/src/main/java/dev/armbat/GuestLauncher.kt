@@ -1966,6 +1966,7 @@ class GuestLauncher(private val host: Activity) {
                 android.system.Os.setenv("ARMBAT_GL_RENDERER", if (ultra) tweak?.glRenderer ?: "" else "", true)
                 android.system.Os.setenv("ARMBAT_GL_VENDOR", if (ultra) tweak?.glVendor ?: "" else "", true)
                 android.system.Os.setenv("ARMBAT_ANISO", if (ultra) (tweak?.anisotropy ?: 0).toString() else "0", true)
+                android.system.Os.setenv("ARMBAT_SKIP_GLERROR", if (tweak?.skipGlError == true) "1" else "0", true)
             }
             ArmbatLog.i(TAG, "graphics profile override: ${if (ultra) tweak?.glRenderer else null}")
         }

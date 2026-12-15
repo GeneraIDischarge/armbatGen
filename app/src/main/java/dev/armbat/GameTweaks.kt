@@ -24,6 +24,8 @@ object GameTweaks {
         val glVendor: String? = null,
         /** Anisotropic filtering level forced on mipmapped textures (0 = off). */
         val anisotropy: Int = 0,
+        /** Answer glGetError without a driver round trip (threaded-driver stalls). */
+        val skipGlError: Boolean = false,
         /**
          * Floating stick: a touch anywhere in the lower-left movement zone is
          * moved so it lands on the game's stick centre (fractions of the guest
@@ -54,6 +56,7 @@ object GameTweaks {
             glRenderer = "PowerVR SGX 544MP3",
             glVendor = "Imagination Technologies",
             anisotropy = 16,
+            skipGlError = true,
             // Raw camera: the amplified finger hit the screen edge and the
             // camera stopped dead when turning right.
             lookTuning = false,
