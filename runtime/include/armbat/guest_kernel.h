@@ -182,6 +182,8 @@ private:
     bool IsLogSocket(int fd) const { return log_sockets_.count(fd) != 0; }
     void ForwardLogRecord(const void* data, std::size_t size);
     void TracePath(const std::string& guest_path, const std::string& host_path, int result);
+    void LogFileActivity(const char* what, const std::string& guest_path,
+                         const std::string& host_path, int result, int flags);
 
     // Module naming for the fault report. A file the guest maps is only a
     // candidate: it becomes a module when the guest is allowed to execute out of

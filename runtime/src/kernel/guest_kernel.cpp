@@ -1777,6 +1777,36 @@ void GuestKernel::TracePath(const std::string& guest_path, const std::string& ho
         }
         path_traces_.push_back(trace);
     }
+    LogFileActivity("path", guest_path, host_path, result, -1);
+}
+
+// Revival diagnostics: every file the guest opens, creates, renames or deletes
+// in its own data (saves, settings, caches) goes to the log, so a save that
+// never lands or a boot that never reads it shows up in the next report. The
+// bulk reads of game data and system files are left out to keep the log small.
+void GuestKernel::LogFileActivity(const char* what, const std::string& guest_path,
+                                  const std::string& host_path, int result, int flags) {
+    static std::atomic<int> budget{4000};
+    const std::string& p = host_path.empty() ? guest_path : host_path;
+    static const char* const kSkip[] = {"/obb/", "/resources/", "/proc/", "/dev/", "/system/",
+                                        "/sys/", "/apex/", "/vendor/", ".apk", "code_cache",
+                                        "/logs/"};
+    for (const char* skip : kSkip) {
+        if (p.find(skip) != std::string::npos) {
+            return;
+        }
+    }
+    if (budget.fetch_sub(1) <= 0) {
+        return;
+    }
+    if (flags >= 0) {
+        ARMBAT_LOG_INFO("RioFile", "%s %s flags=0x%x%s%s%s = %d", what, p.c_str(), flags,
+                        (flags & O_ACCMODE) == O_RDONLY ? " read" : " write",
+                        (flags & O_CREAT) ? " create" : "", (flags & O_TRUNC) ? " trunc" : "",
+                        result);
+    } else {
+        ARMBAT_LOG_INFO("RioFile", "%s %s = %d", what, p.c_str(), result);
+    }
 }
 
 // ---- module naming ---------------------------------------------------------
@@ -2306,6 +2336,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int fd = with_directory
                            ? ::openat(static_cast<int>(args[0]), host_path.c_str(), flags, mode)
                            : ::open(host_path.c_str(), flags, mode);
+        const int open_errno = fd < 0 ? errno : 0;
+        LogFileActivity("open", path, host_path, fd < 0 ? -open_errno : fd, flags);
+        errno = open_errno;
         TracePath(path, host_path, fd < 0 ? -errno : 0);
         if (fd >= 0) {
             // A descriptor the guest may only read is served from a window: the

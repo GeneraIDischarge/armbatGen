@@ -30,6 +30,52 @@ object GuestPresent {
     @JvmStatic
     fun present() {
         nativePresent()
+        FrameStats.frame()
+    }
+
+    /**
+     * Revival diagnostics: once every 5 s, frames per second, the average and
+     * worst frame time, and how many frames took longer than 33 ms and 50 ms
+     * (visible stutters). Lets a log show exactly when and how hard it hitches.
+     */
+    private object FrameStats {
+        private var windowStart = 0L
+        private var last = 0L
+        private var frames = 0
+        private var worst = 0L
+        private var over33 = 0
+        private var over50 = 0
+
+        fun frame() {
+            val now = System.nanoTime()
+            if (last != 0L) {
+                val dt = now - last
+                if (dt > worst) worst = dt
+                if (dt > 33_000_000L) over33++
+                if (dt > 50_000_000L) over50++
+            } else {
+                windowStart = now
+            }
+            last = now
+            frames++
+            val span = now - windowStart
+            if (span >= 5_000_000_000L) {
+                val fps = frames * 1e9 / span
+                ArmbatLog.i(
+                    "RioFrames",
+                    String.format(
+                        java.util.Locale.US,
+                        "fps=%.1f avg=%.1fms worst=%.1fms stutters>33ms=%d >50ms=%d",
+                        fps, span / 1e6 / frames, worst / 1e6, over33, over50,
+                    ),
+                )
+                windowStart = now
+                frames = 0
+                worst = 0L
+                over33 = 0
+                over50 = 0
+            }
+        }
     }
 
     /** The native half; called once per presentation, never on its own. */
