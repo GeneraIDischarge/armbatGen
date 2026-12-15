@@ -30,6 +30,8 @@ object GameTweaks {
          * size), and its drag is kept relative to where the finger went down.
          */
         val stickCentreX: Float = -1f,
+        /** Smooth/amplify drags in the look area. Off = the game gets the finger as-is. */
+        val lookTuning: Boolean = true,
         val stickCentreY: Float = -1f,
         /** Top of the movement zone, as a fraction of height. */
         val stickZoneTop: Float = 0f,
@@ -52,6 +54,9 @@ object GameTweaks {
             glRenderer = "PowerVR SGX 544MP3",
             glVendor = "Imagination Technologies",
             anisotropy = 16,
+            // Raw camera: the amplified finger hit the screen edge and the
+            // camera stopped dead when turning right.
+            lookTuning = false,
             stickCentreX = 0.115f,
             stickCentreY = 0.80f,
         ),
@@ -159,7 +164,7 @@ class LookTuner(private val profile: GameTweaks.Profile) {
                 val x = ev.getX(index)
                 val y = ev.getY(index)
                 if (x >= width * profile.lookZoneStart) {
-                    tracks[ev.getPointerId(index)] = Track(x, y, x, y)
+                    if (profile.lookTuning) tracks[ev.getPointerId(index)] = Track(x, y, x, y)
                 } else if (profile.stickCentreX >= 0f && y >= height * profile.stickZoneTop &&
                     !(x < width * profile.stickExcludeW && y < height * profile.stickExcludeH)
                 ) {
