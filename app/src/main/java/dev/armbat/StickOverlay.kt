@@ -24,9 +24,15 @@ object StickOverlay {
         var knobX = 0f
         var knobY = 0f
         private val density = context.resources.displayMetrics.density
+        // Scales with the screen: 10% of the short side, never smaller than
+        // 56 dp, so it is thumb-sized on a phone and properly big on a tablet.
+        private val ringRadius = run {
+            val m = context.resources.displayMetrics
+            maxOf(56f * density, minOf(m.widthPixels, m.heightPixels) * 0.10f)
+        }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = 3f * density
+            strokeWidth = maxOf(3f * density, ringRadius * 0.05f)
             color = Color.argb(150, 255, 255, 255)
         }
         private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -40,7 +46,7 @@ object StickOverlay {
 
         override fun onDraw(canvas: Canvas) {
             if (!visible) return
-            val radius = 56f * density
+            val radius = ringRadius
             canvas.drawCircle(baseX, baseY, radius, fill)
             canvas.drawCircle(baseX, baseY, radius, ring)
             // Keep the knob inside the ring however far the finger travels.
@@ -51,7 +57,7 @@ object StickOverlay {
                 dx = dx / distance * radius
                 dy = dy / distance * radius
             }
-            canvas.drawCircle(baseX + dx, baseY + dy, 24f * density, knob)
+            canvas.drawCircle(baseX + dx, baseY + dy, radius * 0.43f, knob)
         }
     }
 
