@@ -50,15 +50,29 @@ object GuestPresent {
     @JvmStatic
     fun eglSwapBuffers(egl: EGL10, display: EGLDisplay, surface: EGLSurface): Boolean {
         present()
-        return true
+        // Inside the framework GLSurfaceView's onDrawFrame the framework swaps
+        // once afterwards, so the inner swap is dropped (see above). Anything
+        // else -- an engine with its own copy of GLSurfaceView (Gameloft's
+        // Gangstar Rio), or a plain Java render loop -- owns the swap: dropping
+        // it means no frame ever reaches the panel.
+        if (inFrameworkFrame.get() == true) {
+            return true
+        }
+        return egl.eglSwapBuffers(display, surface)
     }
 
     /** `EGL14.eglSwapBuffers`, which is static already. See the EGL10 variant. */
     @JvmStatic
     fun eglSwapBuffers(display: android.opengl.EGLDisplay, surface: android.opengl.EGLSurface): Boolean {
         present()
-        return true
+        if (inFrameworkFrame.get() == true) {
+            return true
+        }
+        return EGL14.eglSwapBuffers(display, surface)
     }
+
+    /** True while the framework GLSurfaceView's onDrawFrame runs on this thread. */
+    private val inFrameworkFrame = ThreadLocal<Boolean>()
 
     /**
      * `GLSurfaceView.setRenderer`, with the renderer wrapped so that the frame it
@@ -89,7 +103,12 @@ object GuestPresent {
         }
 
         override fun onDrawFrame(gl: GL10?) {
-            target.onDrawFrame(gl)
+            inFrameworkFrame.set(true)
+            try {
+                target.onDrawFrame(gl)
+            } finally {
+                inFrameworkFrame.set(false)
+            }
             // The renderer has drawn and the framework has not swapped yet, which
             // is the one moment in a Java-owned EGL the frame is complete.
             present()
