@@ -1967,6 +1967,8 @@ class GuestLauncher(private val host: Activity) {
                 android.system.Os.setenv("ARMBAT_GL_VENDOR", if (ultra) tweak?.glVendor ?: "" else "", true)
                 android.system.Os.setenv("ARMBAT_ANISO", if (ultra) (tweak?.anisotropy ?: 0).toString() else "0", true)
                 android.system.Os.setenv("ARMBAT_SKIP_GLERROR", if (tweak?.skipGlError == true) "1" else "0", true)
+                val diagnostics = host.getSharedPreferences("rio_dev", Context.MODE_PRIVATE).getBoolean("diag", false)
+                android.system.Os.setenv("ARMBAT_NO_TICKS", if (tweak?.noCycleCounting == true && !diagnostics) "1" else "0", true)
             }
             ArmbatLog.i(TAG, "graphics profile override: ${if (ultra) tweak?.glRenderer else null}")
         }

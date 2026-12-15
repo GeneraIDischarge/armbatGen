@@ -24,6 +24,7 @@
 #include <optional>
 #include <vector>
 #include <string>
+#include <cstdlib>
 
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
@@ -736,7 +737,15 @@ struct A32Machine::Impl {
         user_config.global_monitor = config.exclusive_monitor.get();
         user_config.processor_id = config.processor_id;
         user_config.arch_version = Dynarmic::A32::ArchVersion::v7;
-        user_config.enable_cycle_counting = config.cycle_counting;
+        // Per-game (ARMBAT_NO_TICKS=1): no cycle counting. Every block then
+        // skips its tick bookkeeping and the periodic exit to report it. Only
+        // diagnostics (stack samples, the recent-pc trace) and the initializer
+        // cap use ticks; running threads are uncapped anyway.
+        static const bool no_ticks = [] {
+            const char* value = std::getenv("ARMBAT_NO_TICKS");
+            return value != nullptr && value[0] == '1';
+        }();
+        user_config.enable_cycle_counting = config.cycle_counting && !no_ticks;
         user_config.always_little_endian = true;
         user_config.code_cache_size = code_cache_size;
         // A memory access the arena cannot serve has to end the block where it

@@ -381,6 +381,7 @@ class GuestActivity : ComponentActivity() {
             "Test D: re-attach game view",
             "Log surface info",
             "Graphics: toggle Ultra profile (restarts)",
+            "Diagnostics sampling on/off (slower, restarts)",
             "Restart game",
             "Close",
         )
@@ -402,7 +403,14 @@ class GuestActivity : ComponentActivity() {
                             toast("Ultra " + (if (ultra) "ON" else "OFF") + " - restarting")
                             restartGame()
                         }
-                        7 -> restartGame()
+                        7 -> {
+                            val prefs = getSharedPreferences("rio_dev", MODE_PRIVATE)
+                            val diag = !prefs.getBoolean("diag", false)
+                            prefs.edit().putBoolean("diag", diag).commit()
+                            toast("Diagnostics " + (if (diag) "ON" else "OFF") + " - restarting")
+                            restartGame()
+                        }
+                        8 -> restartGame()
                     }
                 }
                 .show()

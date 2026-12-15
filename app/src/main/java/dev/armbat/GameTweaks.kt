@@ -26,6 +26,8 @@ object GameTweaks {
         val anisotropy: Int = 0,
         /** Answer glGetError without a driver round trip (threaded-driver stalls). */
         val skipGlError: Boolean = false,
+        /** Run the JIT without cycle counting (faster; no diagnostic samples). */
+        val noCycleCounting: Boolean = false,
         /**
          * Floating stick: a touch anywhere in the lower-left movement zone is
          * moved so it lands on the game's stick centre (fractions of the guest
@@ -57,6 +59,7 @@ object GameTweaks {
             glVendor = "Imagination Technologies",
             anisotropy = 16,
             skipGlError = true,
+            noCycleCounting = true,
             // Raw camera: the amplified finger hit the screen edge and the
             // camera stopped dead when turning right.
             lookTuning = false,
