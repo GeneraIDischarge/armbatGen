@@ -116,6 +116,10 @@ android {
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.findByName("release")
+            // Rio dev builds: debuggable so `adb shell run-as` can swap the
+            // game's files in place for live fixing without a reinstall.
+            // Pass -PrioDev=false for a final player build.
+            isDebuggable = ((project.findProperty("rioDev") as String?) ?: "true") == "true"
         }
         // A debug build installs beside the release one instead of replacing it:
         // its own package means its own data directory and its own library, so a
