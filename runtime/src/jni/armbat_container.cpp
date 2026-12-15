@@ -1359,9 +1359,47 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 // call injected into its dex. An application that presents from Java has no
 // window this process ever saw, so the finished frame is sharpened here, on the
 // presenting thread, with its context current and one swap away from the panel.
+namespace {
+std::atomic<armbat::A32Machine*> g_present_machine{nullptr};
+}  // namespace
+
 extern "C" JNIEXPORT void JNICALL
 Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
+    // The machine that presents is the render thread's: the hitch profiler
+    // reads where it is when a frame runs long.
+    if (armbat::A32Machine* machine = armbat::CurrentGuestMachine()) {
+        g_present_machine.store(machine, std::memory_order_release);
+    }
     armbat::image::PresentNow();
+}
+
+// Revival hitch profiler: called from a watchdog while a frame is overdue.
+// Logs where the render thread is right now -- the host call it is inside (a
+// GL upload, a file read), the last syscall, and the guest call chain -- so a
+// stutter names its cause instead of only its length.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_sampleRenderThread(JNIEnv* /*env*/, jobject /*self*/, jint ms) {
+    armbat::A32Machine* machine = g_present_machine.load(std::memory_order_acquire);
+    if (machine == nullptr) {
+        return;
+    }
+    const std::uint32_t pc = machine->Reg(15);
+    const std::uint32_t lr = machine->Reg(14);
+    const std::uint32_t sp = machine->Reg(13);
+    const char* hle = machine->HleCallName();
+    std::string frames;
+    int named = 0;
+    for (std::uint32_t address : machine->GuestReturnAddresses(sp, 0x1000)) {
+        frames += " " + armbat::DescribeGuestAddress(address);
+        if (++named == 14) {
+            break;
+        }
+    }
+    ARMBAT_LOG_INFO("RioHitch", "%dms hle=%s(%llums) syscall=%u pc=%s lr=%s |%s", static_cast<int>(ms),
+                    hle != nullptr ? hle : "-",
+                    static_cast<unsigned long long>(machine->HleCallMillis()),
+                    machine->LastSyscall(), armbat::DescribeGuestAddress(pc).c_str(),
+                    armbat::DescribeGuestAddress(lr).c_str(), frames.c_str());
 }
 
 // Guest dex that asks for a direct buffer gets its bytes from the guest arena.

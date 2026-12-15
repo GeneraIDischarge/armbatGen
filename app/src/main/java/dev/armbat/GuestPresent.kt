@@ -40,7 +40,44 @@ object GuestPresent {
      */
     private object FrameStats {
         private var windowStart = 0L
-        private var last = 0L
+        @Volatile private var last = 0L
+        @Volatile private var sampledFor = 0L
+        private var sampledCount = 0
+        private var hitchLogs = 0
+
+        /**
+         * Hitch profiler: while a frame is overdue (45 ms, 100 ms, 200 ms),
+         * asks the native side where the render thread is, so the log names
+         * what each stutter waited on.
+         */
+        private val watchdog = Thread({
+            while (true) {
+                try {
+                    Thread.sleep(6)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                val start = last
+                if (start == 0L || hitchLogs >= 600) continue
+                val overdue = (System.nanoTime() - start) / 1_000_000L
+                if (sampledFor != start) {
+                    sampledFor = start
+                    sampledCount = 0
+                }
+                val due = when (sampledCount) { 0 -> 45L; 1 -> 100L; 2 -> 200L; else -> Long.MAX_VALUE }
+                if (overdue >= due && overdue < 5000L) {
+                    sampledCount++
+                    hitchLogs++
+                    try {
+                        GuestNatives.sampleRenderThread(overdue.toInt())
+                    } catch (_: Throwable) {
+                        hitchLogs = 600
+                    }
+                }
+            }
+        }, "RioHitch").apply { isDaemon = true }
+
+        @Volatile private var started = false
         private var frames = 0
         private var worst = 0L
         private var over33 = 0
@@ -48,6 +85,10 @@ object GuestPresent {
 
         fun frame() {
             val now = System.nanoTime()
+            if (!started) {
+                started = true
+                watchdog.start()
+            }
             if (last != 0L) {
                 val dt = now - last
                 if (dt > worst) worst = dt

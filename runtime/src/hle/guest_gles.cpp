@@ -2,6 +2,9 @@
 
 #include "armbat/log.h"
 #include <dlfcn.h>
+#include <dirent.h>
+#include <sys/stat.h>
+#include <cstdio>
 
 #include <algorithm>
 #include <atomic>
@@ -1927,6 +1930,201 @@ std::string MatchPrecision(std::string source, const std::vector<UniformDecl>& d
 
 }  // namespace
 
+void MatchUniformPrecision(unsigned int program, void (*link)(unsigned int));
+
+// ---- revival: program binary cache ---------------------------------------
+// Gangstar Rio creates and links the same programs again whenever the streamer
+// swaps materials in, and every link is a 10-20 ms stall on the GL thread, so
+// a burst of a dozen is a visible hitch while driving. Each linked program's
+// binary is kept, in memory and under the app's cache directory, keyed by its
+// stage sources and attribute bindings; a later link of the same sources loads
+// the binary instead. Compiling a shader is deferred to the link that needs
+// it, so a cache hit compiles nothing at all. A binary the driver refuses
+// (another driver version) falls back to the guest's own compile and link.
+namespace rio_shader_cache {
+
+struct Binary {
+    unsigned int format = 0;
+    std::vector<char> bytes;
+};
+
+std::mutex mutex;
+std::unordered_map<unsigned int, std::string> sources;   // shader -> source
+std::set<unsigned int> pending;                           // compile deferred
+std::unordered_map<unsigned int, std::vector<unsigned int>> attached;
+std::unordered_map<unsigned int, std::string> bindings;   // program -> attribs
+std::unordered_map<std::uint64_t, Binary> binaries;
+std::string directory;
+bool loaded = false;
+std::atomic<unsigned> hits{0};
+std::atomic<unsigned> misses{0};
+
+std::uint64_t Hash(const std::string& text, std::uint64_t h = 1469598103934665603ull) {
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+void LoadLocked() {
+    if (loaded) return;
+    loaded = true;
+    char cmdline[256] = {};
+    if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+        std::fread(cmdline, 1, sizeof(cmdline) - 1, f);
+        std::fclose(f);
+    }
+    std::string package(cmdline);
+    const std::size_t colon = package.find(':');
+    if (colon != std::string::npos) package.resize(colon);
+    if (package.empty()) return;
+    directory = "/data/data/" + package + "/cache/rio_shaders";
+    mkdir(directory.c_str(), 0700);
+    DIR* dir = opendir(directory.c_str());
+    if (dir == nullptr) return;
+    unsigned count = 0;
+    while (dirent* entry = readdir(dir)) {
+        const std::string name = entry->d_name;
+        if (name.size() != 20 || name.compare(16, 4, ".bin") != 0) continue;
+        const std::uint64_t key = std::strtoull(name.substr(0, 16).c_str(), nullptr, 16);
+        FILE* f = std::fopen((directory + "/" + name).c_str(), "rb");
+        if (f == nullptr) continue;
+        Binary binary;
+        std::fseek(f, 0, SEEK_END);
+        const long size = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        if (size > 4 && size < (8 << 20) &&
+            std::fread(&binary.format, 4, 1, f) == 1) {
+            binary.bytes.resize(static_cast<std::size_t>(size - 4));
+            if (std::fread(binary.bytes.data(), 1, binary.bytes.size(), f) == binary.bytes.size()) {
+                binaries[key] = std::move(binary);
+                ++count;
+            }
+        }
+        std::fclose(f);
+    }
+    closedir(dir);
+    ARMBAT_LOG_INFO("Armbat", "shader cache: %u programs loaded from disk", count);
+}
+
+void Store(std::uint64_t key, const Binary& binary) {
+    if (directory.empty()) return;
+    char name[32];
+    std::snprintf(name, sizeof(name), "/%016llx.bin", static_cast<unsigned long long>(key));
+    const std::string path = directory + name;
+    const std::string temp = path + ".tmp";
+    FILE* f = std::fopen(temp.c_str(), "wb");
+    if (f == nullptr) return;
+    const bool ok = std::fwrite(&binary.format, 4, 1, f) == 1 &&
+        std::fwrite(binary.bytes.data(), 1, binary.bytes.size(), f) == binary.bytes.size();
+    std::fclose(f);
+    if (ok) std::rename(temp.c_str(), path.c_str());
+    else std::remove(temp.c_str());
+}
+
+void Compile(unsigned int shader) {
+    static const auto compile = Gl<void (*)(unsigned int)>("glCompileShader");
+    if (compile != nullptr) compile(shader);
+}
+
+// Called with the mutex held: compiles every deferred shader of the program.
+void CompilePendingLocked(unsigned int program) {
+    auto it = attached.find(program);
+    if (it == attached.end()) return;
+    for (unsigned int shader : it->second) {
+        if (pending.erase(shader) != 0) Compile(shader);
+    }
+}
+
+bool Key(unsigned int program, std::uint64_t* key) {
+    auto it = attached.find(program);
+    if (it == attached.end() || it->second.empty()) return false;
+    std::uint64_t h = Hash("rio-v1");
+    for (unsigned int shader : it->second) {
+        auto source = sources.find(shader);
+        if (source == sources.end()) return false;
+        h = Hash(source->second, h);
+        h = Hash("|", h);
+    }
+    auto binding = bindings.find(program);
+    if (binding != bindings.end()) h = Hash(binding->second, h);
+    *key = h;
+    return true;
+}
+
+// The whole link. Returns after the program is linked one way or the other.
+void Link(unsigned int program, void (*link)(unsigned int)) {
+    static const auto program_binary =
+        Gl<void (*)(unsigned int, unsigned int, const void*, int)>("glProgramBinary");
+    static const auto get_binary =
+        Gl<void (*)(unsigned int, int, int*, unsigned int*, void*)>("glGetProgramBinary");
+    static const auto get_program =
+        Gl<void (*)(unsigned int, unsigned int, int*)>("glGetProgramiv");
+    static const auto parameter =
+        Gl<void (*)(unsigned int, unsigned int, int)>("glProgramParameteri");
+    static const auto get_error = Gl<unsigned int (*)(void)>("glGetError");
+    std::lock_guard lock(mutex);
+    LoadLocked();
+    std::uint64_t key = 0;
+    const bool keyed = Key(program, &key) && program_binary != nullptr &&
+        get_binary != nullptr && get_program != nullptr;
+    if (keyed) {
+        auto found = binaries.find(key);
+        if (found != binaries.end()) {
+            program_binary(program, found->second.format, found->second.bytes.data(),
+                           static_cast<int>(found->second.bytes.size()));
+            int linked = 0;
+            get_program(program, 0x8b82 /* GL_LINK_STATUS */, &linked);
+            if (linked != 0) {
+                const unsigned n = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 4 || n % 50 == 0) {
+                    ARMBAT_LOG_INFO("Armbat", "shader cache: hit #%u (misses %u)", n,
+                                    misses.load(std::memory_order_relaxed));
+                }
+                return;
+            }
+            // Refused: another driver build. Forget it and link for real.
+            if (get_error != nullptr) {
+                for (int i = 0; i < 8 && get_error() != 0; ++i) {}
+            }
+            binaries.erase(found);
+        }
+    }
+    CompilePendingLocked(program);
+    if (keyed && parameter != nullptr) {
+        parameter(program, 0x8257 /* GL_PROGRAM_BINARY_RETRIEVABLE_HINT */, 1);
+        if (get_error != nullptr) {
+            for (int i = 0; i < 8 && get_error() != 0; ++i) {}
+        }
+    }
+    link(program);
+    MatchUniformPrecision(program, link);
+    if (!keyed) return;
+    misses.fetch_add(1, std::memory_order_relaxed);
+    int linked = 0;
+    get_program(program, 0x8b82 /* GL_LINK_STATUS */, &linked);
+    if (linked == 0) return;
+    int length = 0;
+    get_program(program, 0x8741 /* GL_PROGRAM_BINARY_LENGTH */, &length);
+    if (length <= 0 || length > (8 << 20)) return;
+    Binary binary;
+    binary.bytes.resize(static_cast<std::size_t>(length));
+    int written = 0;
+    get_binary(program, length, &written, &binary.format, binary.bytes.data());
+    if (written <= 0) {
+        if (get_error != nullptr) {
+            for (int i = 0; i < 8 && get_error() != 0; ++i) {}
+        }
+        return;
+    }
+    binary.bytes.resize(static_cast<std::size_t>(written));
+    Store(key, binary);
+    binaries[key] = std::move(binary);
+}
+
+}  // namespace rio_shader_cache
+
 // Runs after every link and costs one status query when it succeeded. When the
 // driver refused it and the attached shaders declare one uniform at different
 // precisions, declares it at the highest of them the fragment stage supports and
@@ -3093,11 +3291,28 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 static_cast<int>(copies[static_cast<std::size_t>(i)].size());
         }
         function(call.Arg(0), count, strings.data(), sizes.data());
+        {
+            std::string joined;
+            for (int i = 0; i < count; ++i) {
+                joined.append(strings[static_cast<std::size_t>(i)],
+                              static_cast<std::size_t>(sizes[static_cast<std::size_t>(i)]));
+            }
+            std::lock_guard lock(rio_shader_cache::mutex);
+            rio_shader_cache::sources[call.Arg(0)] = std::move(joined);
+        }
     });
     registry.Add("glCompileShader", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glCompileShader");
         if (function == nullptr) {
             return;
+        }
+        {
+            // Deferred to the link: a cache hit never needs the compile.
+            std::lock_guard lock(rio_shader_cache::mutex);
+            if (rio_shader_cache::sources.count(call.Arg(0)) != 0) {
+                rio_shader_cache::pending.insert(call.Arg(0));
+                return;
+            }
         }
         function(call.Arg(0));
         // The verdict is taken here, not when the engine asks: a failed shader
@@ -3207,19 +3422,24 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int)>("glAttachShader");
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
+        std::lock_guard lock(rio_shader_cache::mutex);
+        auto& list = rio_shader_cache::attached[call.Arg(0)];
+        if (std::find(list.begin(), list.end(), call.Arg(1)) == list.end()) list.push_back(call.Arg(1));
     });
     registry.Add("glDetachShader", [](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int)>("glDetachShader");
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
+        std::lock_guard lock(rio_shader_cache::mutex);
+        auto& list = rio_shader_cache::attached[call.Arg(0)];
+        list.erase(std::remove(list.begin(), list.end(), call.Arg(1)), list.end());
     });
     registry.Add("glLinkProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glLinkProgram");
         if (function == nullptr) {
             return;
         }
-        function(call.Arg(0));
-        MatchUniformPrecision(call.Arg(0), function);
+        rio_shader_cache::Link(call.Arg(0), function);
     });
     registry.Add("glValidateProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glValidateProgram");
@@ -3232,10 +3452,16 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     registry.Add("glDeleteShader", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glDeleteShader");
         if (function != nullptr) function(call.Arg(0));
+        std::lock_guard lock(rio_shader_cache::mutex);
+        rio_shader_cache::sources.erase(call.Arg(0));
+        rio_shader_cache::pending.erase(call.Arg(0));
     });
     registry.Add("glDeleteProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glDeleteProgram");
         if (function != nullptr) function(call.Arg(0));
+        std::lock_guard lock(rio_shader_cache::mutex);
+        rio_shader_cache::attached.erase(call.Arg(0));
+        rio_shader_cache::bindings.erase(call.Arg(0));
     });
     // A shader that fails to compile or link is deleted and the engine silently
     // drops the feature, so the reason has to be read out of the driver while
@@ -3256,6 +3482,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (MissingObject(call, shader, "glGetShaderiv")) {
             *out = 0;
             return;
+        }
+        if (name == 0x8b81 /* GL_COMPILE_STATUS */ || name == 0x8b84 /* GL_INFO_LOG_LENGTH */) {
+            std::lock_guard lock(rio_shader_cache::mutex);
+            if (rio_shader_cache::pending.count(shader) != 0) {
+                // Deferred: compiled at the link, and these sources always build.
+                *out = name == 0x8b81 ? 1 : 0;
+                return;
+            }
         }
         function(shader, name, out);
         if (name != 0x8b81 /* GL_COMPILE_STATUS */ || *out != 0) {
@@ -3571,6 +3805,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         function(call.Arg(0), call.Arg(1), name.c_str());
+        std::lock_guard lock(rio_shader_cache::mutex);
+        rio_shader_cache::bindings[call.Arg(0)] += name + "=" + std::to_string(call.Arg(1)) + ";";
     });
     registry.Add("glGetActiveAttrib", [](HleCall& call) {
         static const auto function =

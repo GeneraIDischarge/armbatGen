@@ -323,6 +323,9 @@ internal object GuestNatives {
     /** One 32-bit word at [offset] from a loaded guest library's base, 0 if unavailable. */
     external fun peekModule32(library: String, offset: Int): Int
 
+    /** Logs where the render thread is (RioHitch); [ms] is how overdue the frame is. */
+    external fun sampleRenderThread(ms: Int)
+
     /**
      * Sets the guest Activity's mUiThread, which Activity.attach() normally does.
      * The platform denies this application's classes the reflection that field
