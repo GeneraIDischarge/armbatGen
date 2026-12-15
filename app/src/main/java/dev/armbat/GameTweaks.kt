@@ -19,6 +19,18 @@ object GameTweaks {
         val lookSmoothing: Float,
         /** Trade exact NaN/rounding behaviour for faster floating point in the JIT. */
         val fastFloat: Boolean,
+        /** GPU name the game is told (picks its quality profile), or null for the real one. */
+        val glRenderer: String? = null,
+        val glVendor: String? = null,
+        /**
+         * Floating stick: a touch anywhere in the lower-left movement zone is
+         * moved so it lands on the game's stick centre (fractions of the guest
+         * size), and its drag is kept relative to where the finger went down.
+         */
+        val stickCentreX: Float = -1f,
+        val stickCentreY: Float = -1f,
+        /** Top of the movement zone, as a fraction of height (keeps the minimap tappable). */
+        val stickZoneTop: Float = 0.35f,
     )
 
     private val profiles = mapOf(
@@ -28,8 +40,14 @@ object GameTweaks {
         "com.gameloft.android.ANMP.GloftG4HM" to Profile(
             lookZoneStart = 0.45f,
             lookGain = 1.6f,
-            lookSmoothing = 0.35f,
+            // Lower than before: the old 0.35 added visible lag to every turn.
+            lookSmoothing = 0.12f,
             fastFloat = true,
+            // The game's top tablet tier (A_TabletAUltra) is matched by this GPU.
+            glRenderer = "PowerVR SGX 544MP3",
+            glVendor = "Imagination Technologies",
+            stickCentreX = 0.115f,
+            stickCentreY = 0.80f,
         ),
     )
 
@@ -51,6 +69,9 @@ class LookTuner(private val profile: GameTweaks.Profile) {
 
     private val tracks = HashMap<Int, Track>()
 
+    /** Floating-stick pointers: the offset that moves each onto the stick centre. */
+    private val sticks = HashMap<Int, FloatArray>()
+
     /**
      * Returns a new event with tuned positions, or null when nothing changed
      * (the caller then keeps using its own event). The caller recycles a
@@ -60,20 +81,31 @@ class LookTuner(private val profile: GameTweaks.Profile) {
         val action = ev.actionMasked
         when (action) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                if (action == MotionEvent.ACTION_DOWN) tracks.clear()
+                if (action == MotionEvent.ACTION_DOWN) {
+                    tracks.clear()
+                    sticks.clear()
+                }
                 val index = ev.actionIndex
                 val x = ev.getX(index)
+                val y = ev.getY(index)
                 if (x >= width * profile.lookZoneStart) {
-                    val y = ev.getY(index)
                     tracks[ev.getPointerId(index)] = Track(x, y, x, y)
+                } else if (profile.stickCentreX >= 0f && y >= height * profile.stickZoneTop) {
+                    // Anywhere in the lower-left zone becomes the stick: the
+                    // finger lands on the stick centre and drags from there.
+                    sticks[ev.getPointerId(index)] = floatArrayOf(
+                        width * profile.stickCentreX - x,
+                        height * profile.stickCentreY - y,
+                    )
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
                 tracks.clear()
+                sticks.clear()
                 return null
             }
         }
-        if (tracks.isEmpty()) return null
+        if (tracks.isEmpty() && sticks.isEmpty()) return null
 
         val count = ev.pointerCount
         val properties = Array(count) { MotionEvent.PointerProperties() }
@@ -115,13 +147,26 @@ class LookTuner(private val profile: GameTweaks.Profile) {
         }
 
         when (action) {
-            MotionEvent.ACTION_UP -> tracks.clear()
-            MotionEvent.ACTION_POINTER_UP -> tracks.remove(ev.getPointerId(ev.actionIndex))
+            MotionEvent.ACTION_UP -> {
+                tracks.clear()
+                sticks.clear()
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                val id = ev.getPointerId(ev.actionIndex)
+                tracks.remove(id)
+                sticks.remove(id)
+            }
         }
         return out
     }
 
     private fun tune(id: Int, c: MotionEvent.PointerCoords, width: Int, height: Int) {
+        val stick = sticks[id]
+        if (stick != null) {
+            c.x = (c.x + stick[0]).coerceIn(0f, width - 1f)
+            c.y = (c.y + stick[1]).coerceIn(0f, height - 1f)
+            return
+        }
         val t = tracks[id] ?: return
         val dx = c.x - t.lastX
         val dy = c.y - t.lastY

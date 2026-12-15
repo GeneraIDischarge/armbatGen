@@ -1942,6 +1942,15 @@ class GuestLauncher(private val host: Activity) {
         // Per-game JIT speed-ups (see GameTweaks). Read when the guest's CPU is
         // built, so it has to be set before the archive is loaded.
         GuestNatives.fastFloat(GameTweaks.forPackage(prepared.packageName)?.fastFloat == true)
+        run {
+            val tweak = GameTweaks.forPackage(prepared.packageName)
+            val ultra = host.getSharedPreferences("rio_dev", Context.MODE_PRIVATE).getBoolean("ultra", true)
+            runCatching {
+                android.system.Os.setenv("ARMBAT_GL_RENDERER", if (ultra) tweak?.glRenderer ?: "" else "", true)
+                android.system.Os.setenv("ARMBAT_GL_VENDOR", if (ultra) tweak?.glVendor ?: "" else "", true)
+            }
+            ArmbatLog.i(TAG, "graphics profile override: ${if (ultra) tweak?.glRenderer else null}")
+        }
         // How the finished frame is treated on its way to the panel. The mode
         // is read here and nowhere else: the guest's context is created later,
         // and the native side takes it before that happens. The path is where

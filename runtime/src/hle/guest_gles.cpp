@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <cstdlib>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -2137,6 +2138,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             // concludes the shading language cannot express the API it was told
             // about and falls back to a path the container does not serve.
             value = "OpenGL ES GLSL ES 3.00";
+        } else if (name == 0x1f00 || name == 0x1f01) {  // GL_VENDOR, GL_RENDERER
+            // A per-game override: engines that pick their quality profile
+            // from the GPU name (Gangstar Rio's PhonePerformanceProfiles)
+            // otherwise land on a 2012 low tier for every modern GPU.
+            const char* override_value =
+                std::getenv(name == 0x1f01 ? "ARMBAT_GL_RENDERER" : "ARMBAT_GL_VENDOR");
+            if (override_value != nullptr && override_value[0] != '\0') {
+                value = override_value;
+            }
         } else if (name == 0x1f03) {  // GL_EXTENSIONS
             // The same list glGetStringi enumerates and GL_NUM_EXTENSIONS
             // counts, so every query path agrees whatever the driver answers.

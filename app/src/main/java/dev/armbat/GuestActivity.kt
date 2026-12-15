@@ -48,6 +48,9 @@ class GuestActivity : ComponentActivity() {
 
     private lateinit var guest: GuestLauncher
 
+    /** Controller sticks and buttons, played as touches on the game's HUD. */
+    private val gamepad = GamepadBridge { window?.decorView }
+
     /** The stage the boot screen shows while the archive is prepared. */
     private var stage by mutableStateOf(LaunchStage.PREPARE)
 
@@ -357,6 +360,17 @@ class GuestActivity : ComponentActivity() {
         android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_SHORT).show()
     }
 
+    private fun restartGame() {
+        runCatching { java.io.File(filesDir, "game_running").delete() }
+        val again = packageManager.getLaunchIntentForPackage(packageName)
+        if (again != null) {
+            again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            startActivity(again)
+        }
+        finishAndRemoveTask()
+        android.os.Process.killProcess(android.os.Process.myPid())
+    }
+
     private fun showDevPanel() {
         ArmbatLog.i("DevPanel", "opened")
         val items = arrayOf(
@@ -366,6 +380,7 @@ class GuestActivity : ComponentActivity() {
             "Test C: turn layer alignment on/off",
             "Test D: re-attach game view",
             "Log surface info",
+            "Graphics: toggle Ultra profile (restarts)",
             "Restart game",
             "Close",
         )
@@ -381,23 +396,35 @@ class GuestActivity : ComponentActivity() {
                         4 -> { guest.devReattach(); toast("Test D applied") }
                         5 -> { guest.devInfo(); toast("Logged") }
                         6 -> {
-                            runCatching { java.io.File(filesDir, "game_running").delete() }
-                            val again = packageManager.getLaunchIntentForPackage(packageName)
-                            if (again != null) {
-                                again.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                                startActivity(again)
-                            }
-                            finishAndRemoveTask()
-                            android.os.Process.killProcess(android.os.Process.myPid())
+                            val prefs = getSharedPreferences("rio_dev", MODE_PRIVATE)
+                            val ultra = !prefs.getBoolean("ultra", true)
+                            prefs.edit().putBoolean("ultra", ultra).commit()
+                            toast("Ultra " + (if (ultra) "ON" else "OFF") + " - restarting")
+                            restartGame()
                         }
+                        7 -> restartGame()
                     }
                 }
                 .show()
         }.onFailure { ArmbatLog.w("DevPanel", "dialog: $it"); LogShare.share(this) }
     }
 
+    override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
+        if (gamepad.onMotion(ev)) return true
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         devPanelKey(event)
+        if (event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD) ||
+            event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)
+        ) {
+            if (gamepad.onKey(event)) return true
+            if (event.keyCode == KeyEvent.KEYCODE_BUTTON_START || event.keyCode == KeyEvent.KEYCODE_BUTTON_B) {
+                // Start/B open the game's pause menu / go back, like the back key.
+                return super.dispatchKeyEvent(KeyEvent(event.action, KeyEvent.KEYCODE_BACK))
+            }
+        }
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 backKeyDelivered = guest.pressBack()
@@ -498,4 +525,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 14
+private const val RIO_BUILD = 15
