@@ -123,7 +123,6 @@ class GuestActivity : ComponentActivity() {
             ArmbatLog.i("DevPanel", "build $RIO_BUILD")
             android.widget.Toast.makeText(this, "Gangstar Rio build $RIO_BUILD", android.widget.Toast.LENGTH_LONG).show()
             window.decorView.postDelayed({ showDevButton() }, 1500)
-            window.decorView.postDelayed({ StickOverlay.attach(this) }, 1500)
         }
         // A close request that reaches this activity is delivered to the host
         // of the running world (see GuestService): closing from the shade is
@@ -535,4 +534,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 21
+private const val RIO_BUILD = 22

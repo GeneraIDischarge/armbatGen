@@ -63,7 +63,11 @@ object GameTweaks {
             // Raw camera: the amplified finger hit the screen edge and the
             // camera stopped dead when turning right.
             lookTuning = false,
-            stickCentreX = 0.115f,
+            // The game's own stick floats now (native patch: it accepts a
+            // touch anywhere in the left quarter and draws under the finger),
+            // so the wrapper no longer moves fingers. Remapping here also stole
+            // the vehicle steering controls.
+            stickCentreX = -1f,
             stickCentreY = 0.80f,
         ),
     )
