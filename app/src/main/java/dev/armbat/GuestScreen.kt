@@ -79,7 +79,7 @@ object GuestScreen {
         if (packageName != null) {
             resolutionOverride(context, packageName)?.let { return it }
         }
-        return Resolution.of(prefs(context).getString(KEY_RESOLUTION, null)) ?: (if (GameBundle.present(context)) Resolution.NATIVE else Resolution.AUTO)
+        return Resolution.of(prefs(context).getString(KEY_RESOLUTION, null)) ?: Resolution.AUTO
     }
 
     /** The size chosen for this package alone, or null when it follows the global one. */
