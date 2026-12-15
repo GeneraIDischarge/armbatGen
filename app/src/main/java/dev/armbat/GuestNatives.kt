@@ -329,6 +329,12 @@ internal object GuestNatives {
     /** Gangstar Rio on-foot heartbeat: bumped each frame the game's own stick runs. */
     external fun rioOnFootBeat(): Int
 
+    /** Gangstar Rio: the player's vehicle pointer from the HUD update (0 = on foot). */
+    external fun rioVehicle(): Int
+
+    /** Bumped every frame the HUD update reports the vehicle state. */
+    external fun rioVehicleBeat(): Int
+
     /** The game stick's full-tilt radius in pixels, as last reported with the heartbeat. */
     external fun rioStickRadius(): Int
 

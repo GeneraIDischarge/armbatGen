@@ -1965,6 +1965,10 @@ bool RioEtc2Upload(Upload&& upload) {
 }
 std::atomic<A32Machine*> rio_render_machine{nullptr};
 std::atomic<std::uint32_t> rio_onfoot_beat{0};
+std::atomic<std::uint32_t> rio_vehicle{0};
+std::atomic<std::uint32_t> rio_vehicle_beat{0};
+std::uint32_t RioVehicle() { return rio_vehicle.load(std::memory_order_relaxed); }
+std::uint32_t RioVehicleBeat() { return rio_vehicle_beat.load(std::memory_order_relaxed); }
 std::atomic<int> rio_stick_radius{0};
 std::uint32_t RioOnFootBeat() { return rio_onfoot_beat.load(std::memory_order_relaxed); }
 int RioStickRadius() { return rio_stick_radius.load(std::memory_order_relaxed); }
@@ -2722,6 +2726,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glPixelStorei", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int)>("glPixelStorei");
+        if (call.Arg(0) == 0x52490002u) {
+            // Revival signal: sent from the game's HUD update every frame with the
+            // player's current vehicle (0 = on foot).
+            rio_vehicle.store(call.Arg(1), std::memory_order_relaxed);
+            rio_vehicle_beat.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         if (call.Arg(0) == 0x52490001u) {
             // Revival signal from the patched game, not a GL call: its analog
             // stick ran this frame (the player is on foot); the value is the

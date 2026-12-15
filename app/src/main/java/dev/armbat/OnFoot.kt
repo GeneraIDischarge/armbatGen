@@ -26,26 +26,27 @@ object OnFoot {
     fun start() {
         if (thread != null) return
         thread = Thread({
-            var last = 0
-            var idle = 0
-            var everBeat = false
+            var lastHud = 0
+            var hudIdle = 0
             var reads = 0
+            var last = 0
             while (!Thread.currentThread().isInterrupted) {
-                val now = runCatching { GuestNatives.rioOnFootBeat() }.getOrDefault(0)
-                val radius = runCatching { GuestNatives.rioStickRadius() }.getOrDefault(0)
-                if (radius in 5..4000) stickRadius = radius
-                if (now != last) {
-                    idle = 0
-                    everBeat = true
-                    active = true
-                } else if (++idle >= 3) {
-                    // ~150 ms without a beat: the stick is hidden (vehicle, menu).
-                    // A heartbeat that never moved means it cannot be read at all:
-                    // then the floating stick stays on rather than never engaging.
-                    active = !everBeat
+                val hud = runCatching { GuestNatives.rioVehicleBeat() }.getOrDefault(0)
+                val vehicle = runCatching { GuestNatives.rioVehicle() }.getOrDefault(0)
+                val now = hud
+                if (hud != lastHud) hudIdle = 0 else hudIdle++
+                lastHud = hud
+                // The game's HUD reports the player's vehicle every frame: the
+                // floating stick is on only while that report says "on foot".
+                // No fresh report (menus, cutscenes, loading) also means off,
+                // except before the first report ever arrives.
+                active = when {
+                    hud == 0 -> true
+                    hudIdle >= 4 -> false
+                    else -> vehicle == 0
                 }
                 if (++reads % 100 == 0) {
-                    ArmbatLog.i("RioStick", "onfoot=$active beat=$now radius=$stickRadius everBeat=$everBeat")
+                    ArmbatLog.i("RioStick", "onfoot=$active vehicle=0x${Integer.toHexString(vehicle)} hud=$hud")
                 }
                 last = now
                 try {

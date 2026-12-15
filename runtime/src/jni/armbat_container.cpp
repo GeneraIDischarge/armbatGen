@@ -1362,6 +1362,8 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 namespace armbat {
 A32Machine* RioRenderMachine();
 std::uint32_t RioOnFootBeat();
+std::uint32_t RioVehicle();
+std::uint32_t RioVehicleBeat();
 int RioStickRadius();
 }
 namespace {
@@ -1381,6 +1383,16 @@ Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_armbat_GuestNatives_rioOnFootBeat(JNIEnv* /*env*/, jobject /*self*/) {
     return static_cast<jint>(armbat::RioOnFootBeat());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_rioVehicle(JNIEnv* /*env*/, jobject /*self*/) {
+    return static_cast<jint>(armbat::RioVehicle());
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_rioVehicleBeat(JNIEnv* /*env*/, jobject /*self*/) {
+    return static_cast<jint>(armbat::RioVehicleBeat());
 }
 
 extern "C" JNIEXPORT jint JNICALL
