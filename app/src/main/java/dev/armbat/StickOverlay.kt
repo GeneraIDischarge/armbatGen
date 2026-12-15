@@ -24,11 +24,11 @@ object StickOverlay {
         var knobX = 0f
         var knobY = 0f
         private val density = context.resources.displayMetrics.density
-        // Scales with the screen: 10% of the short side, never smaller than
-        // 56 dp, so it is thumb-sized on a phone and properly big on a tablet.
+        // Scales with the screen: 14% of the short side, never smaller than
+        // 64 dp, so it is thumb-sized on a phone and properly big on a tablet.
         private val ringRadius = run {
             val m = context.resources.displayMetrics
-            maxOf(56f * density, minOf(m.widthPixels, m.heightPixels) * 0.10f)
+            maxOf(64f * density, minOf(m.widthPixels, m.heightPixels) * 0.14f)
         }
         private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE

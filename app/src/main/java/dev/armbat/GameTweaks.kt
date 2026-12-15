@@ -49,7 +49,7 @@ object GameTweaks {
         // on the right half turns the camera, and the buttons there are taps,
         // which the look tuner leaves where they are.
         "com.gameloft.android.ANMP.GloftG4HM" to Profile(
-            lookZoneStart = 0.40f,
+            lookZoneStart = 0.45f,
             lookGain = 1.6f,
             // Lower than before: the old 0.35 added visible lag to every turn.
             lookSmoothing = 0.12f,
@@ -67,9 +67,9 @@ object GameTweaks {
             // finger lands). Only while the game's own stick is active, i.e. on
             // foot: the game bumps a heartbeat that OnFoot watches, so vehicle
             // controls on the left get their touches untouched.
-            stickCentreX = 0.115f,
+            stickCentreX = 0.13f,
             stickCentreY = 0.80f,
-            stickZoneTop = 0.25f,
+            stickZoneTop = 0.20f,
         ),
     )
 
