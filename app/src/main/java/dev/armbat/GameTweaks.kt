@@ -49,7 +49,7 @@ object GameTweaks {
         // on the right half turns the camera, and the buttons there are taps,
         // which the look tuner leaves where they are.
         "com.gameloft.android.ANMP.GloftG4HM" to Profile(
-            lookZoneStart = 0.45f,
+            lookZoneStart = 0.50f,
             lookGain = 1.6f,
             // Lower than before: the old 0.35 added visible lag to every turn.
             lookSmoothing = 0.12f,
@@ -69,7 +69,7 @@ object GameTweaks {
             // controls on the left get their touches untouched.
             stickCentreX = 0.13f,
             stickCentreY = 0.80f,
-            stickZoneTop = 0.20f,
+            stickZoneTop = 0.12f,
         ),
     )
 
@@ -151,10 +151,8 @@ class LookTuner(private val profile: GameTweaks.Profile) {
             for (k in 0 until count) {
                 ev.getPointerProperties(k, props[k])
                 ev.getPointerCoords(k, coords[k])
-                val off = sticks[props[k].id]
-                if (off != null) {
-                    coords[k].x = (coords[k].x + off[0]).coerceIn(0f, width - 1f)
-                    coords[k].y = (coords[k].y + off[1]).coerceIn(0f, height - 1f)
+                if (sticks[props[k].id] != null) {
+                    mapStick(props[k].id, coords[k], width, height)
                 }
             }
             val single = count == 1
@@ -284,12 +282,41 @@ class LookTuner(private val profile: GameTweaks.Profile) {
         }
     }
 
+    /**
+     * The finger's travel from where it landed, scaled so the edge of the drawn
+     * ring is the game stick's full tilt: the game clamps at its own (small)
+     * radius, so without this the stick maxed out after a short drag and the
+     * rest of the ring did nothing.
+     */
+    private fun mapStick(id: Int, c: MotionEvent.PointerCoords, width: Int, height: Int) {
+        val base = stickBase[id]
+        val cx = width * profile.stickCentreX
+        val cy = height * profile.stickCentreY
+        if (base == null) return
+        var dx = c.x - base[0]
+        var dy = c.y - base[1]
+        val ring = minOf(width, height) * STICK_RING_FRACTION
+        val game = OnFoot.stickRadius.toFloat()
+        if (game > 4f && ring > 1f) {
+            val gain = game / ring
+            dx *= gain
+            dy *= gain
+            val len = kotlin.math.sqrt(dx * dx + dy * dy)
+            val cap = game * 0.98f
+            if (len > cap) {
+                dx = dx / len * cap
+                dy = dy / len * cap
+            }
+        }
+        c.x = (cx + dx).coerceIn(0f, width - 1f)
+        c.y = (cy + dy).coerceIn(0f, height - 1f)
+    }
+
     private fun tune(id: Int, c: MotionEvent.PointerCoords, width: Int, height: Int) {
         val stick = sticks[id]
         if (stick != null) {
             stickBase[id]?.let { base -> onStick?.invoke(base[0], base[1], c.x, c.y) }
-            c.x = (c.x + stick[0]).coerceIn(0f, width - 1f)
-            c.y = (c.y + stick[1]).coerceIn(0f, height - 1f)
+            mapStick(id, c, width, height)
             return
         }
         val t = tracks[id] ?: return
@@ -308,3 +335,6 @@ class LookTuner(private val profile: GameTweaks.Profile) {
         c.y = t.outY
     }
 }
+
+/** Drawn stick ring radius as a share of the screen's short side (shared with StickOverlay). */
+const val STICK_RING_FRACTION = 0.17f

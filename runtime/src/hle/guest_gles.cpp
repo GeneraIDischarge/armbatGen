@@ -1941,6 +1941,9 @@ void MatchUniformPrecision(unsigned int program, void (*link)(unsigned int));
 // the binary instead. Compiling a shader is deferred to the link that needs
 // it, so a cache hit compiles nothing at all. A binary the driver refuses
 // (another driver version) falls back to the guest's own compile and link.
+std::atomic<A32Machine*> rio_render_machine{nullptr};
+A32Machine* RioRenderMachine() { return rio_render_machine.load(std::memory_order_relaxed); }
+
 namespace rio_shader_cache {
 
 struct Binary {
@@ -3447,6 +3450,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glUseProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glUseProgram");
+        rio_render_machine.store(&call.Machine(), std::memory_order_relaxed);
         if (function != nullptr) function(call.Arg(0));
     });
     registry.Add("glDeleteShader", [](HleCall& call) {

@@ -1359,6 +1359,9 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 // call injected into its dex. An application that presents from Java has no
 // window this process ever saw, so the finished frame is sharpened here, on the
 // presenting thread, with its context current and one swap away from the panel.
+namespace armbat {
+A32Machine* RioRenderMachine();
+}
 namespace {
 std::atomic<armbat::A32Machine*> g_present_machine{nullptr};
 }  // namespace
@@ -1379,7 +1382,10 @@ Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
 // stutter names its cause instead of only its length.
 extern "C" JNIEXPORT void JNICALL
 Java_dev_armbat_GuestNatives_sampleRenderThread(JNIEnv* /*env*/, jobject /*self*/, jint ms) {
-    armbat::A32Machine* machine = g_present_machine.load(std::memory_order_acquire);
+    armbat::A32Machine* machine = armbat::RioRenderMachine();
+    if (machine == nullptr) {
+        machine = g_present_machine.load(std::memory_order_acquire);
+    }
     if (machine == nullptr) {
         return;
     }

@@ -9,6 +9,12 @@ package dev.armbat
 object OnFoot {
     private const val LIBRARY = "libgl2jni.so"
     private const val HEARTBEAT = 0x1086f14
+    private const val STICK_RADIUS = 0x1086f18
+
+    /** The game stick's full-tilt radius in pixels, published by the patched game. */
+    @Volatile
+    var stickRadius = 0
+        private set
 
     @Volatile
     var active = true
@@ -24,6 +30,8 @@ object OnFoot {
             var idle = 0
             while (!Thread.currentThread().isInterrupted) {
                 val now = runCatching { GuestNatives.peekModule32(LIBRARY, HEARTBEAT) }.getOrDefault(0)
+                val radius = runCatching { GuestNatives.peekModule32(LIBRARY, STICK_RADIUS) }.getOrDefault(0)
+                if (radius in 5..4000) stickRadius = radius
                 if (now != last) {
                     idle = 0
                     active = true
