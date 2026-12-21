@@ -282,7 +282,30 @@ class GuestActivity : ComponentActivity() {
         guest.resume()
         hideSystemBars()
         begin()
+        pinScreen()
     }
+
+    /**
+     * Screen pinning keeps the notification shade, home and recents gestures
+     * from taking the game off the screen mid-drive (an edge swipe on the
+     * tablet did exactly that, and the system then destroyed the game). Android
+     * asks the player once per launch; it needs "App pinning" switched on in the
+     * system settings, and the system's own gesture (swipe up and hold, or back
+     * and recents together) unpins.
+     */
+    private fun pinScreen() {
+        if (pinAsked) return
+        pinAsked = true
+        runCatching {
+            val am = getSystemService(android.app.ActivityManager::class.java)
+            if (am?.lockTaskModeState == android.app.ActivityManager.LOCK_TASK_MODE_NONE) {
+                startLockTask()
+                ArmbatLog.i(TAG, "screen pin requested")
+            }
+        }.onFailure { ArmbatLog.w(TAG, "screen pin unavailable: ${it.message}") }
+    }
+
+    private var pinAsked = false
 
     override fun onPause() {
         ArmbatLog.i(TAG, "host pause")
@@ -453,7 +476,7 @@ class GuestActivity : ComponentActivity() {
         StickOverlay.detach()
         devButton = null
         if (isFinishing) runCatching { java.io.File(filesDir, "game_running").delete() }
-        ArmbatLog.i(TAG, "host destroy")
+        ArmbatLog.i(TAG, "host destroy finishing=$isFinishing changing=$isChangingConfigurations")
         guest.destroy()
         super.onDestroy()
     }
