@@ -261,6 +261,11 @@ public:
     void InvalidateCacheRange(std::uint32_t addr, std::size_t len);
     void ClearCache();
 
+    // Calls fn for every live machine (each under its registry link, so it
+    // cannot be destroyed meanwhile). For the hitch profiler: what the other
+    // guest threads are doing while the render thread waits.
+    static void ForEachMachine(const std::function<void(A32Machine&)>& fn);
+
     // Settings this machine was built with, so a guest thread can create its own
     // machine with the same behaviour and a shared exclusive monitor.
     const Config& Settings() const;

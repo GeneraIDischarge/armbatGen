@@ -14,6 +14,7 @@
 #include <ctime>
 #include <memory>
 #include <mutex>
+#include <unordered_set>
 #include <string_view>
 #include <vector>
 
@@ -2333,10 +2334,34 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         const std::string host_path = MapPath(path);
 
+        // Phase 1: the texture loader probes loose overrides (Documents/_packetc/
+        // <name>_alpha.tga and Documents/<name>_alpha.tga) for every texture it
+        // streams, from the render thread, and none of them exist. Remember the
+        // misses and answer them without a host call; any create clears the list.
+        static std::mutex miss_mutex;
+        static std::unordered_set<std::string> misses;
+        const bool read_only = (flags & O_ACCMODE) == O_RDONLY && (flags & O_CREAT) == 0;
+        const bool probe = read_only && host_path.find("/Documents/") != std::string::npos;
+        if (!read_only) {
+            const std::lock_guard lock(miss_mutex);
+            misses.clear();
+        } else if (probe) {
+            const std::lock_guard lock(miss_mutex);
+            if (misses.count(host_path) != 0) {
+                return -ENOENT;
+            }
+        }
+
         const int fd = with_directory
                            ? ::openat(static_cast<int>(args[0]), host_path.c_str(), flags, mode)
                            : ::open(host_path.c_str(), flags, mode);
         const int open_errno = fd < 0 ? errno : 0;
+        if (probe && fd < 0 && open_errno == ENOENT) {
+            const std::lock_guard lock(miss_mutex);
+            if (misses.size() < 20000) {
+                misses.insert(host_path);
+            }
+        }
         LogFileActivity("open", path, host_path, fd < 0 ? -open_errno : fd, flags);
         errno = open_errno;
         TracePath(path, host_path, fd < 0 ? -errno : 0);

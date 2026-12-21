@@ -1430,6 +1430,37 @@ Java_dev_armbat_GuestNatives_sampleRenderThread(JNIEnv* /*env*/, jobject /*self*
                     static_cast<unsigned long long>(machine->HleCallMillis()),
                     machine->LastSyscall(), armbat::DescribeGuestAddress(pc).c_str(),
                     armbat::DescribeGuestAddress(lr).c_str(), frames.c_str());
+
+    // Phase 1 measurement: a long frame is usually the render thread waiting on
+    // a lock another guest thread holds (the pak reader, the streamer). Name
+    // what every other guest thread is doing at the same moment, once per
+    // hitch of 40 ms or more, within a fixed line budget.
+    static std::atomic<int> other_budget{6000};
+    if (ms < 40 || other_budget.load(std::memory_order_relaxed) <= 0) {
+        return;
+    }
+    static std::atomic<unsigned> hitch_id{0};
+    const unsigned id = hitch_id.fetch_add(1) + 1;
+    armbat::A32Machine::ForEachMachine([&](armbat::A32Machine& other) {
+        if (&other == machine || other_budget.fetch_sub(1) <= 0) {
+            return;
+        }
+        const std::uint32_t opc = other.Reg(15);
+        const std::uint32_t osp = other.Reg(13);
+        const char* ohle = other.HleCallName();
+        std::string chain;
+        int count = 0;
+        for (std::uint32_t address : other.GuestReturnAddresses(osp, 0x800)) {
+            chain += " " + armbat::DescribeGuestAddress(address);
+            if (++count == 8) {
+                break;
+            }
+        }
+        ARMBAT_LOG_INFO("RioHitchOther", "#%u %dms syscall=%u hle=%s pc=%s |%s", id,
+                        static_cast<int>(ms), other.LastSyscall(),
+                        ohle != nullptr ? ohle : "-", armbat::DescribeGuestAddress(opc).c_str(),
+                        chain.c_str());
+    });
 }
 
 // Guest dex that asks for a direct buffer gets its bytes from the guest arena.

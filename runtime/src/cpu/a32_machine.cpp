@@ -1755,6 +1755,20 @@ void A32Machine::ClearCache() {
     }
 }
 
+void A32Machine::ForEachMachine(const std::function<void(A32Machine&)>& fn) {
+    std::vector<std::shared_ptr<MachineLink>> snapshot;
+    {
+        const std::lock_guard lock(g_machines_mutex);
+        snapshot = g_machines;
+    }
+    for (const std::shared_ptr<MachineLink>& link : snapshot) {
+        const std::lock_guard held(link->mutex);
+        if (link->machine != nullptr) {
+            fn(*link->machine);
+        }
+    }
+}
+
 const A32Machine::Config& A32Machine::Settings() const {
     return impl_->config;
 }
