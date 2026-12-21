@@ -301,7 +301,7 @@ class GuestActivity : ComponentActivity() {
                 // The game tops out near 90 fps: a 90 Hz panel paces every
                 // frame evenly, while 120/165 Hz would show 90 fps as uneven
                 // 1-2 vsync steps (judder). Take the mode closest to 90 Hz.
-                .minByOrNull { kotlin.math.abs(it.refreshRate - 90f) } ?: return
+                .minByOrNull { kotlin.math.abs(it.refreshRate - wantedRate()) } ?: return
             val attrs = window.attributes
             if (attrs.preferredDisplayModeId != best.modeId) {
                 attrs.preferredDisplayModeId = best.modeId
@@ -310,6 +310,60 @@ class GuestActivity : ComponentActivity() {
             }
             ArmbatLog.i(TAG, "refresh locked to ${best.refreshRate} Hz (mode ${best.modeId}) of " + display.supportedModes.joinToString { "%.0f".format(it.refreshRate) })
         }
+    }
+
+    /**
+     * 90 frames a second, or 60 to save power: with the system's battery saver
+     * on, or with 20 % or less left and no charger. files/rio_fps (a number)
+     * overrides both.
+     */
+    private fun wantedRate(): Float {
+        val forced = runCatching { File(filesDir, "rio_fps").readText().trim().toFloat() }.getOrNull()
+        val power = getSystemService(android.os.PowerManager::class.java)
+        val rate = forced ?: if (power?.isPowerSaveMode == true || (batteryLevel in 0..20 && !charging)) 60f else 90f
+        if (rate != lastRate) {
+            lastRate = rate
+            // The scheduler hint follows, so the cores are not kept fast for frames nobody draws.
+            runCatching {
+                val hint = File(filesDir, "rio_hint")
+                if (rate < 75f) hint.writeText("15500") else hint.delete()
+            }
+            ArmbatLog.i(TAG, "frame rate target $rate (battery $batteryLevel %, charging $charging)")
+        }
+        return rate
+    }
+
+    private var lastRate = 0f
+    private var batteryLevel = -1
+    private var charging = true
+
+    private val powerReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == Intent.ACTION_BATTERY_CHANGED) {
+                val level = intent.getIntExtra(android.os.BatteryManager.EXTRA_LEVEL, -1)
+                val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
+                batteryLevel = if (level >= 0 && scale > 0) level * 100 / scale else -1
+                charging = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0
+            }
+            val before = lastRate
+            if (wantedRate() != before) {
+                lockRefreshRate()
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (GameBundle.present(this)) {
+            val filter = android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED)
+            filter.addAction(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            runCatching { registerReceiver(powerReceiver, filter) }
+        }
+    }
+
+    override fun onStop() {
+        runCatching { unregisterReceiver(powerReceiver) }
+        super.onStop()
     }
 
     /** Build 37 asked for screen pinning; the player does not want it, so undo it. */
@@ -377,10 +431,11 @@ class GuestActivity : ComponentActivity() {
             val label = TextView(this).apply {
                 text = "DEV"
                 setTextColor(Color.WHITE)
-                textSize = 12f
+                textSize = 9f
+                alpha = 0.5f
                 typeface = Typeface.DEFAULT_BOLD
-                setPadding(24, 12, 24, 12)
-                setBackgroundColor(0x66000000)
+                setPadding(24, 4, 24, 4)
+                setBackgroundColor(0x44000000)
                 setOnClickListener { showDevPanel() }
             }
             val popup = android.widget.PopupWindow(
@@ -391,7 +446,8 @@ class GuestActivity : ComponentActivity() {
             )
             popup.isTouchable = true
             popup.isOutsideTouchable = false
-            popup.showAtLocation(window.decorView, Gravity.TOP or Gravity.START, 8, 8)
+            // Top middle: the minimap in the corner opens the map when tapped.
+            popup.showAtLocation(window.decorView, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 0, 0)
             devButton = popup
         }.onFailure { ArmbatLog.w("DevPanel", "button: $it") }
     }
@@ -626,4 +682,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 49
+private const val RIO_BUILD = 50

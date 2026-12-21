@@ -1255,6 +1255,16 @@ bool ScanClientIndices(HleCall& call, std::uint32_t address, int count, unsigned
         return false;
     }
     std::uint64_t largest = 0;
+    if (element == 2 && (reinterpret_cast<std::uintptr_t>(indices) & 1) == 0) {
+        // Every draw of the city comes through here; this form vectorizes.
+        const auto* shorts = reinterpret_cast<const std::uint16_t*>(indices);
+        std::uint16_t top = 0;
+        for (int i = 0; i < count; ++i) {
+            top = std::max(top, shorts[i]);
+        }
+        *max_index = top;
+        return true;
+    }
     for (int i = 0; i < count; ++i) {
         std::uint32_t value = 0;
         if (element == 1) {
