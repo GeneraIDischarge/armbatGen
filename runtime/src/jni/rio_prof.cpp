@@ -31,6 +31,10 @@
 #include "armbat/log.h"
 
 namespace armbat {
+
+void RioDrawReport(int frames);  // guest_gles.cpp
+extern std::atomic<bool> g_rio_draw_notes;
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -239,13 +243,21 @@ void RioProfFrame(A32Machine* machine) {
         } else if (!wanted && running) {
             ::timer_delete(timer);
             g_machine.store(nullptr);
+            g_rio_draw_notes.store(false);
             running = false;
             ARMBAT_LOG_INFO("RioProf", "stopped");
         }
     }
     if (running && now - began > std::chrono::seconds(20)) {
         g_machine.store(nullptr, std::memory_order_release);
-        Report(machine, frames);
+        // Every other window looks at the draws instead: hashing what they copy would show up in the times.
+        if (g_rio_draw_notes.load()) {
+            RioDrawReport(frames);
+            g_rio_draw_notes.store(false);
+        } else {
+            Report(machine, frames);
+            g_rio_draw_notes.store(true);
+        }
         g_count.store(0);
         g_stack_count.store(0);
         g_machine.store(machine, std::memory_order_release);

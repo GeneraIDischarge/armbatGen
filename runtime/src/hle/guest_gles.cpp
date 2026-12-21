@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -51,6 +52,9 @@
 // the guest instead of taking the host process down.
 
 namespace armbat {
+
+std::atomic<bool> g_rio_draw_notes{false};
+
 namespace {
 
 // The ES 3.0 entry points are exported by libGLESv3.so; libGLESv2.so carries the
@@ -1006,6 +1010,62 @@ bool ValidateDrawArrays(HleCall& call, const std::shared_ptr<GlesState>& state,
     }
     return check(state->legacy_vertex) && check(state->legacy_color) &&
            check(state->legacy_normal) && check(state->legacy_texcoord);
+}
+
+// Revival: what each draw makes the driver copy. While the profiler runs, every client-side array a draw reads is
+// noted with its size, whether its contents changed since the last draw, and who drew it.
+struct DrawNote {
+    std::uint64_t bytes = 0;
+    std::uint32_t draws = 0;
+    std::uint32_t changed = 0;
+    std::uint64_t hash = 0;
+    std::uint32_t length = 0;
+    bool index = false;
+    std::string caller;
+};
+std::mutex g_draw_mutex;
+std::unordered_map<std::uint32_t, DrawNote> g_draw_notes;
+std::atomic<std::uint32_t> g_draws{0};
+
+void NoteArray(HleCall& call, std::uint32_t address, std::size_t length, bool index) {
+    const std::byte* data = call.Mapped(address, length);
+    if (data == nullptr || length == 0) {
+        return;
+    }
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::size_t i = 0; i + 8 <= length; i += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, data + i, 8);
+        hash = (hash ^ word) * 1099511628211ull;
+    }
+    const std::lock_guard lock(g_draw_mutex);
+    DrawNote& note = g_draw_notes[address];
+    if (note.draws != 0 && (note.hash != hash || note.length != length)) {
+        ++note.changed;
+    }
+    if (note.draws == 0) {
+        note.index = index;
+        if (A32Machine* machine = CurrentGuestMachine()) {
+            int named = 0;
+            std::string last;
+            for (std::uint32_t from : machine->GuestReturnAddresses(machine->Reg(13), 0x500)) {
+                const std::string name = DescribeGuestAddress(from);
+                const auto open = name.find('(');
+                const std::string text = open != std::string::npos ? name.substr(open + 1, 60) : name;
+                if (text != last && text.find("video::") == std::string::npos) {
+                    note.caller += text + " < ";
+                    if (++named == 4) {
+                        break;
+                    }
+                }
+                last = text;
+            }
+        }
+    }
+    note.hash = hash;
+    note.length = static_cast<std::uint32_t>(length);
+    note.bytes += length;
+    ++note.draws;
 }
 
 // Largest index in a guest-side index array, or false when the array cannot be
@@ -1972,6 +2032,37 @@ std::uint32_t RioVehicle() { return rio_vehicle.load(std::memory_order_relaxed);
 std::uint32_t RioVehicleBeat() { return rio_vehicle_beat.load(std::memory_order_relaxed); }
 std::atomic<int> rio_stick_radius{0};
 std::uint32_t RioOnFootBeat() { return rio_onfoot_beat.load(std::memory_order_relaxed); }
+// One line per array, largest total first, and the totals per frame.
+void RioDrawReport(int frames) {
+    std::unordered_map<std::uint32_t, DrawNote> notes;
+    {
+        const std::lock_guard lock(g_draw_mutex);
+        notes.swap(g_draw_notes);
+    }
+    const std::uint32_t draws = g_draws.exchange(0);
+    std::uint64_t still[2] = {0, 0};
+    std::uint64_t moving[2] = {0, 0};
+    std::map<std::string, std::uint64_t> callers;
+    std::vector<const DrawNote*> order;
+    for (const auto& [address, note] : notes) {
+        (note.changed * 20 > note.draws ? moving : still)[note.index ? 1 : 0] += note.bytes;
+        callers[std::string(note.changed * 20 > note.draws ? "moving " : "still ") + (note.index ? "index " : "vertex ") +
+                note.caller] += note.bytes;
+    }
+    const double kb = 1024.0 * std::max(frames, 1);
+    ARMBAT_LOG_INFO("RioProf", "draws %.0f a frame; copied KB a frame: vertex still %.0f moving %.0f, index still %.0f moving %.0f, %zu arrays",
+                    static_cast<double>(draws) / std::max(frames, 1), still[0] / kb, moving[0] / kb, still[1] / kb,
+                    moving[1] / kb, notes.size());
+    std::vector<std::pair<std::uint64_t, std::string>> sorted;
+    for (const auto& [name, bytes] : callers) {
+        sorted.emplace_back(bytes, name);
+    }
+    std::sort(sorted.rbegin(), sorted.rend());
+    for (std::size_t i = 0; i < sorted.size() && i < 25; ++i) {
+        ARMBAT_LOG_INFO("RioProf", "copy %7.1f KB %s", sorted[i].first / kb, sorted[i].second.c_str());
+    }
+}
+
 int RioStickRadius() { return rio_stick_radius.load(std::memory_order_relaxed); }
 A32Machine* RioRenderMachine() { return rio_render_machine.load(std::memory_order_relaxed); }
 
@@ -4301,6 +4392,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const std::size_t length =
             index_size != 0 ? static_cast<std::size_t>(count) * index_size : 1;
         bool ok = true;
+        bool noted_bounded = false;
+        std::uint64_t noted_max = 0;
         void* indices = OffsetOrPointer(call, call.Arg(3), buffer, length, "glDrawElements", &ok);
         if (!ok) {
             return;
@@ -4334,6 +4427,41 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             }
             if (!ValidateDrawArrays(call, state, "glDrawElements", max_index, bounded)) {
                 return;
+            }
+            noted_bounded = bounded;
+            noted_max = max_index;
+        }
+        if (g_rio_draw_notes.load(std::memory_order_relaxed)) {
+            g_draws.fetch_add(1, std::memory_order_relaxed);
+            if (buffer == 0) {
+                NoteArray(call, call.Arg(3), length, true);
+            }
+            if (noted_bounded) {
+                std::vector<std::pair<std::uint32_t, std::size_t>> arrays;
+                {
+                    const std::lock_guard lock(state->mutex);
+                    for (const GlesState::ClientArray& array : state->attribs) {
+                        if (array.enabled && array.buffer == 0 && array.size > 0) {
+                            const std::size_t element = AttributeElementSize(array.type) * array.size;
+                            const std::size_t stride = array.stride > 0 ? array.stride : element;
+                            // Interleaved arrays share their memory: one note per vertex, at the lowest address.
+                            const std::uint32_t start = array.pointer;
+                            bool merged = false;
+                            for (auto& [from, size] : arrays) {
+                                if (start < from + stride && from < start + stride) {
+                                    from = std::min(from, start);
+                                    merged = true;
+                                }
+                            }
+                            if (!merged) {
+                                arrays.emplace_back(start, noted_max * stride + element);
+                            }
+                        }
+                    }
+                }
+                for (const auto& [from, size] : arrays) {
+                    NoteArray(call, from, size, false);
+                }
             }
         }
         function(call.Arg(0), count, call.Arg(2), indices);

@@ -1,3 +1,56 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 2110ccf..8d12931 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -306,7 +306,7 @@ void A32AddressSpace::EmitPrelude() {
+ 
+     prelude_info.return_to_dispatcher = code.xptr<void*>();
+     {
+-        oaknut::Label l_this, l_addr;
++        oaknut::Label l_this, l_addr, l_table, slow;
+ 
+         code.LDAR(Wscratch0, Xhalt);
+         code.CBNZ(Wscratch0, return_from_run_code);
+@@ -316,6 +316,19 @@ void A32AddressSpace::EmitPrelude() {
+             code.B(LE, return_from_run_code);
+         }
+ 
++        // regs[15] and upper_location_descriptor are adjacent and together are the location of the next block.
++        static_assert(offsetof(A32JitState, regs) + 16 * sizeof(u32) == offsetof(A32JitState, upper_location_descriptor));
++        code.LDUR(X0, Xstate, offsetof(A32JitState, regs) + 15 * sizeof(u32));
++        code.LDR(Xscratch0, l_table);
++        code.EOR(X1, X0, X0, LSR, 15);
++        code.UBFX(X1, X1, 2, dispatch_table_bits);
++        code.ADD(X1, Xscratch0, X1, LSL, 4);
++        code.LDP(X2, X3, X1);
++        code.CMP(X2, X0);
++        code.B(NE, slow);
++        code.BR(X3);
++
++        code.l(slow);
+         code.LDR(X0, l_this);
+         code.MOV(X1, Xstate);
+         code.LDR(Xscratch0, l_addr);
+@@ -323,12 +336,18 @@ void A32AddressSpace::EmitPrelude() {
+         code.BR(X0);
+ 
+         const auto fn = [](A32AddressSpace& self, A32JitState& context) -> CodePtr {
+-            return self.GetOrEmit(context.GetLocationDescriptor());
++            const auto descriptor = context.GetLocationDescriptor();
++            const CodePtr entry_point = self.GetOrEmit(descriptor);
++            self.RememberDispatch(descriptor, entry_point);
++            return entry_point;
+         };
+ 
+         code.align(8);
+         code.l(l_this);
+         code.dx(mcl::bit_cast<u64>(this));
++        static_assert(sizeof(DispatchEntry) == 16);
++        code.l(l_table);
++        code.dx(mcl::bit_cast<u64>(dispatch_table.data()));
+         code.l(l_addr);
+         code.dx(mcl::bit_cast<u64>(Common::FptrCast(fn)));
+     }
 diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
 index 6bb24fd..2d13307 100644
 --- a/src/dynarmic/backend/arm64/a32_interface.cpp
@@ -56,10 +109,44 @@ index 6bb24fd..2d13307 100644
      impl->Reset();
  }
 diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
-index 2c7ae77..22b9d4d 100644
+index 2c7ae77..49d5c96 100644
 --- a/src/dynarmic/backend/arm64/address_space.cpp
 +++ b/src/dynarmic/backend/arm64/address_space.cpp
-@@ -127,6 +127,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: 0BSD
+  */
+ 
++#include <algorithm>
+ #include <cstdio>
+ 
+ #include <mcl/bit_cast.hpp>
+@@ -24,6 +25,7 @@ AddressSpace::AddressSpace(size_t code_cache_size)
+         : code_cache_size(code_cache_size)
+         , mem(code_cache_size)
+         , code(mem.ptr(), mem.ptr())
++        , dispatch_table(size_t{1} << dispatch_table_bits, DispatchEntry{dispatch_empty, nullptr})
+         , fastmem_manager(exception_handler) {
+     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
+ 
+@@ -84,6 +86,9 @@ void AddressSpace::InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescri
+         RelinkForDescriptor(descriptor, nullptr);
+ 
+         block_entries.erase(iter);
++        if (DispatchEntry& cached = dispatch_table[DispatchIndex(descriptor.Value())]; cached.location == descriptor.Value()) {
++            cached = {dispatch_empty, nullptr};
++        }
+     }
+ 
+     ProtectCodeMemory();
+@@ -94,6 +99,7 @@ void AddressSpace::ClearCache() {
+     reverse_block_entries.clear();
+     block_infos.clear();
+     block_references.clear();
++    std::fill(dispatch_table.begin(), dispatch_table.end(), DispatchEntry{dispatch_empty, nullptr});
+     code.set_offset(prelude_info.end_of_prelude);
+ }
+ 
+@@ -127,6 +133,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
      ProtectCodeMemory();
  
      RegisterNewBasicBlock(block, block_info);
@@ -68,7 +155,7 @@ index 2c7ae77..22b9d4d 100644
      return block_info;
  }
 diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
-index 835566b..5f22468 100644
+index 835566b..9769b52 100644
 --- a/src/dynarmic/backend/arm64/address_space.h
 +++ b/src/dynarmic/backend/arm64/address_space.h
 @@ -6,6 +6,8 @@
@@ -80,7 +167,7 @@ index 835566b..5f22468 100644
  #include <optional>
  
  #include <mcl/stdint.hpp>
-@@ -39,6 +41,20 @@ public:
+@@ -39,6 +41,35 @@ public:
  
      CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
  
@@ -98,14 +185,30 @@ index 835566b..5f22468 100644
 +        return location ? location->Value() : 1;
 +    }
 +
++    // Direct-mapped front of block_entries, read by the dispatcher in the prelude. Every indirect branch and
++    // every return the RSB missed lands there; without this each one left the emitted code for a hash lookup.
++    struct DispatchEntry {
++        u64 location;
++        CodePtr entry_point;
++    };
++    static constexpr size_t dispatch_table_bits = 13;
++    static constexpr u64 dispatch_empty = ~u64{0};
++    static size_t DispatchIndex(u64 location) {
++        return ((location ^ (location >> 15)) >> 2) & ((size_t{1} << dispatch_table_bits) - 1);
++    }
++    void RememberDispatch(IR::LocationDescriptor descriptor, CodePtr entry_point) {
++        dispatch_table[DispatchIndex(descriptor.Value())] = {descriptor.Value(), entry_point};
++    }
++
      void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
  
      void ClearCache();
-@@ -75,6 +91,7 @@ protected:
+@@ -75,6 +106,8 @@ protected:
  
      // A IR::LocationDescriptor will have one current CodePtr.
      // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
 +    std::vector<u64> new_blocks;
++    std::vector<DispatchEntry> dispatch_table;
      tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
      std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
      tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
