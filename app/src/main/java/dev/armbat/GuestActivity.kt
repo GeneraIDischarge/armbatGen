@@ -283,6 +283,30 @@ class GuestActivity : ComponentActivity() {
         hideSystemBars()
         begin()
         unpinScreen()
+        lockRefreshRate()
+    }
+
+    /**
+     * Keep the panel at its fastest mode. Without this the system drops the
+     * tablet to 60 Hz whenever the screen goes untouched for a moment, and the
+     * game is then capped at 60 fps until the next touch.
+     */
+    private fun lockRefreshRate() {
+        runCatching {
+            @Suppress("DEPRECATION")
+            val display = windowManager.defaultDisplay ?: return
+            val current = display.mode
+            val best = display.supportedModes
+                .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
+                .maxByOrNull { it.refreshRate } ?: return
+            val attrs = window.attributes
+            if (attrs.preferredDisplayModeId != best.modeId) {
+                attrs.preferredDisplayModeId = best.modeId
+                attrs.preferredRefreshRate = best.refreshRate
+                window.attributes = attrs
+            }
+            ArmbatLog.i(TAG, "refresh locked to ${best.refreshRate} Hz (mode ${best.modeId})")
+        }
     }
 
     /** Build 37 asked for screen pinning; the player does not want it, so undo it. */
@@ -599,4 +623,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 40
+private const val RIO_BUILD = 41
