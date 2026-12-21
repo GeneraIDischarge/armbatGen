@@ -83,11 +83,42 @@ object GuestPresent {
         private var over33 = 0
         private var over50 = 0
 
+        // Tell the system this is the game's frame thread. On the tablet the
+        // spikes were whole frames that ran slow with every other thread idle:
+        // the scheduler parks the thread on a slower core or clock between
+        // bursts. A performance-hint session with an 11 ms target keeps the
+        // clocks up for it, and a display priority keeps it off the back of the
+        // run queue.
+        private var hint: android.os.PerformanceHintManager.Session? = null
+
+        private fun boostThread() {
+            runCatching {
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
+            }.onFailure {
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 31) {
+                runCatching {
+                    val ctx = Class.forName("android.app.ActivityThread")
+                        .getMethod("currentApplication").invoke(null) as? android.content.Context
+                        ?: return@runCatching
+                    val mgr = ctx.getSystemService(android.os.PerformanceHintManager::class.java)
+                    hint = mgr?.createHintSession(intArrayOf(android.os.Process.myTid()), 11_100_000L)
+                }
+            }
+            ArmbatLog.i("RioFrames", "frame thread boost prio=" +
+                android.os.Process.getThreadPriority(android.os.Process.myTid()) + " hint=" + (hint != null))
+        }
+
         fun frame() {
             val now = System.nanoTime()
             if (!started) {
                 started = true
                 watchdog.start()
+                boostThread()
+            }
+            hint?.let { h ->
+                if (last != 0L) runCatching { h.reportActualWorkDuration(now - last) }
             }
             if (last != 0L) {
                 val dt = now - last
