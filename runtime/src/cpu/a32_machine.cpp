@@ -32,6 +32,10 @@
 #include <dynarmic/interface/exclusive_monitor.h>
 
 namespace armbat {
+
+thread_local std::uint64_t t_code_fetches = 0;
+std::uint64_t ThreadCodeFetches() { return t_code_fetches; }
+
 namespace {
 
 using Dynarmic::A32::CoprocReg;
@@ -312,6 +316,9 @@ public:
     }
 
     std::optional<std::uint32_t> MemoryReadCode(VAddr addr) override {
+        // Only a translation reads code, so this counts guest instructions the
+        // calling thread translated (revival: is a long frame a translation?).
+        ++t_code_fetches;
         if (jit_ != nullptr) {
             recent_pcs_[recent_count_ & (kRecentPcs - 1)] = addr;
             ++recent_count_;

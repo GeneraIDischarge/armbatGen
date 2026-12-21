@@ -327,6 +327,7 @@ internal object GuestNatives {
     external fun sampleRenderThread(ms: Int)
 
     /** Gangstar Rio on-foot heartbeat: bumped each frame the game's own stick runs. */
+    external fun rioTranslated(): Long
     external fun rioOnFootBeat(): Int
 
     /** Gangstar Rio: the player's vehicle pointer from the HUD update (0 = on foot). */

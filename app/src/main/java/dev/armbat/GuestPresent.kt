@@ -82,6 +82,12 @@ object GuestPresent {
         private var worst = 0L
         private var over33 = 0
         private var over50 = 0
+        private var translatedBefore = 0L
+        private var translatedWindow = 0L
+        private var slow = 0
+        private var slowTranslating = 0
+        private var slowTranslated = 0L
+        private var longLogs = 0
 
         // Tell the system this is the game's frame thread. On the tablet the
         // spikes were whole frames that ran slow with every other thread idle:
@@ -161,6 +167,18 @@ object GuestPresent {
             if (last != 0L) {
                 val dt = now - last
                 if (dt > worst) worst = dt
+                val translated = GuestNatives.rioTranslated()
+                val fresh = translated - translatedBefore
+                translatedBefore = translated
+                translatedWindow += fresh
+                if (dt > 22_000_000L) {
+                    slow++
+                    if (fresh > 0) slowTranslating++
+                    slowTranslated += fresh
+                    if (longLogs++ < 4000) {
+                        ArmbatLog.i("RioLong", "%dms translated=%d".format(dt / 1_000_000L, fresh))
+                    }
+                }
                 if (dt > 33_000_000L) over33++
                 if (dt > 50_000_000L) over50++
             } else {
@@ -175,8 +193,9 @@ object GuestPresent {
                     "RioFrames",
                     String.format(
                         java.util.Locale.US,
-                        "fps=%.1f avg=%.1fms worst=%.1fms stutters>33ms=%d >50ms=%d",
+                        "fps=%.1f avg=%.1fms worst=%.1fms stutters>33ms=%d >50ms=%d slow>22ms=%d translating=%d (%d of %d instr)",
                         fps, span / 1e6 / frames, worst / 1e6, over33, over50,
+                        slow, slowTranslating, slowTranslated, translatedWindow,
                     ),
                 )
                 windowStart = now
@@ -185,6 +204,10 @@ object GuestPresent {
                 worst = 0L
                 over33 = 0
                 over50 = 0
+                slow = 0
+                slowTranslating = 0
+                slowTranslated = 0L
+                translatedWindow = 0L
             }
         }
     }

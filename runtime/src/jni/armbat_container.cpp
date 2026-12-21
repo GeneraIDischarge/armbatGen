@@ -1361,6 +1361,7 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 // presenting thread, with its context current and one swap away from the panel.
 namespace armbat {
 A32Machine* RioRenderMachine();
+std::uint64_t ThreadCodeFetches();
 std::uint32_t RioOnFootBeat();
 std::uint32_t RioVehicle();
 std::uint32_t RioVehicleBeat();
@@ -1378,6 +1379,12 @@ Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
         g_present_machine.store(machine, std::memory_order_release);
     }
     armbat::image::PresentNow();
+}
+
+// Guest instructions the calling (frame) thread has translated so far.
+extern "C" JNIEXPORT jlong JNICALL
+Java_dev_armbat_GuestNatives_rioTranslated(JNIEnv* /*env*/, jobject /*self*/) {
+    return static_cast<jlong>(armbat::ThreadCodeFetches());
 }
 
 extern "C" JNIEXPORT jint JNICALL
