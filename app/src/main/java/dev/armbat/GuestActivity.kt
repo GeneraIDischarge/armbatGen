@@ -508,7 +508,46 @@ class GuestActivity : ComponentActivity() {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+        // Draw under the camera cutout too, so the game owns the whole panel.
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        }
+        lockEdges()
     }
+
+    /**
+     * Touches near the left and right edges (the joystick, the fire button) are the
+     * game's, not the system back gesture's. Android exempts at most 200 dp of
+     * each edge, so the exempt band is the lower part of each side, where the
+     * thumbs rest; it is set again whenever the window is laid out.
+     */
+    private fun lockEdges() {
+        val root = window.decorView
+        val apply = {
+            val density = resources.displayMetrics.density
+            val band = (200 * density).toInt()
+            val width = (48 * density).toInt()
+            val w = root.width
+            val h = root.height
+            if (w > 0 && h > 0) {
+                val top = (h - band).coerceAtLeast(0)
+                root.systemGestureExclusionRects = listOf(
+                    android.graphics.Rect(0, top, width, h),
+                    android.graphics.Rect(w - width, top, w, h),
+                )
+            }
+        }
+        if (!edgesHooked) {
+            edgesHooked = true
+            root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> apply() }
+        }
+        root.post { apply() }
+    }
+
+    private var edgesHooked = false
 
     companion object {
         private const val TAG = "Armbat"
@@ -535,4 +574,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 36
+private const val RIO_BUILD = 37
