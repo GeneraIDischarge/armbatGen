@@ -298,14 +298,17 @@ class GuestActivity : ComponentActivity() {
             val current = display.mode
             val best = display.supportedModes
                 .filter { it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight }
-                .maxByOrNull { it.refreshRate } ?: return
+                // The game tops out near 90 fps: a 90 Hz panel paces every
+                // frame evenly, while 120/165 Hz would show 90 fps as uneven
+                // 1-2 vsync steps (judder). Take the mode closest to 90 Hz.
+                .minByOrNull { kotlin.math.abs(it.refreshRate - 90f) } ?: return
             val attrs = window.attributes
             if (attrs.preferredDisplayModeId != best.modeId) {
                 attrs.preferredDisplayModeId = best.modeId
                 attrs.preferredRefreshRate = best.refreshRate
                 window.attributes = attrs
             }
-            ArmbatLog.i(TAG, "refresh locked to ${best.refreshRate} Hz (mode ${best.modeId})")
+            ArmbatLog.i(TAG, "refresh locked to ${best.refreshRate} Hz (mode ${best.modeId}) of " + display.supportedModes.joinToString { "%.0f".format(it.refreshRate) })
         }
     }
 
@@ -623,4 +626,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 41
+private const val RIO_BUILD = 42
