@@ -54,6 +54,10 @@
 namespace armbat {
 
 std::atomic<bool> g_rio_draw_notes{false};
+std::atomic<bool> g_rio_compact{true};
+std::atomic<std::uint64_t> g_rio_compact_before{0};
+std::atomic<std::uint64_t> g_rio_compact_after{0};
+std::atomic<std::uint32_t> g_rio_compact_draws{0};
 
 namespace {
 
@@ -746,6 +750,8 @@ struct GlesState {
         int size = 4;
         unsigned int type = 0x1406;  // GL_FLOAT
         int stride = 0;
+        bool normalized = false;
+        bool integer = false;
     };
     std::array<ClientArray, 16> attribs{};
     ClientArray legacy_vertex;
@@ -1010,6 +1016,173 @@ bool ValidateDrawArrays(HleCall& call, const std::shared_ptr<GlesState>& state,
     }
     return check(state->legacy_vertex) && check(state->legacy_color) &&
            check(state->legacy_normal) && check(state->legacy_texcoord);
+}
+
+// Revival: the city is drawn from one large client-side vertex pool, and the driver copies the whole index range of every
+// draw (up to 500 KB for a few hundred indices, 40-100 MB a frame). This gathers the vertices a draw really uses into a
+// small array, renumbers the indices and draws from that. Returns false when the draw does not qualify.
+template <std::size_t Words>
+void GatherFixed(std::byte* out, const std::byte* base, std::size_t stride, const std::uint16_t* used, std::uint32_t n) {
+    for (std::uint32_t i = 0; i < n; ++i) {
+        std::memcpy(out + i * Words * 4, base + used[i] * stride, Words * 4);
+    }
+}
+
+bool DrawCompact(HleCall& call, const std::shared_ptr<GlesState>& state, unsigned int mode, int count,
+                 unsigned int type, const void* indices, std::uint64_t max_index) {
+    if (type != 0x1403 || count < 3 || count > 65535 || max_index > 0xffff ||
+        max_index + 1 <= static_cast<std::uint64_t>(count) * 2 || (reinterpret_cast<std::uintptr_t>(indices) & 1) != 0) {
+        return false;
+    }
+    static const auto attrib_pointer =
+        Gl<void (*)(unsigned int, int, unsigned int, unsigned char, int, const void*)>("glVertexAttribPointer");
+    static const auto draw = Gl<void (*)(unsigned int, int, unsigned int, const void*)>("glDrawElements");
+    static const auto bind = Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
+    if (attrib_pointer == nullptr || draw == nullptr || bind == nullptr) {
+        return false;
+    }
+    struct Attrib {
+        unsigned int index;
+        GlesState::ClientArray array;
+        int stream;
+    };
+    struct Stream {
+        std::uint32_t base;
+        std::uint32_t end;
+        std::uint32_t stride;
+        const std::byte* data;
+        std::size_t at;
+        std::size_t width;
+    };
+    std::array<Attrib, 16> attribs;
+    std::array<Stream, 16> streams;
+    int attrib_count = 0;
+    int stream_count = 0;
+    unsigned int bound = 0;
+    {
+        const std::lock_guard lock(state->mutex);
+        bound = state->array_buffer;
+        for (unsigned int i = 0; i < state->attribs.size(); ++i) {
+            const GlesState::ClientArray& array = state->attribs[i];
+            if (!array.enabled) {
+                continue;
+            }
+            const std::size_t element = AttributeElementSize(array.type) * static_cast<std::size_t>(std::max(array.size, 0));
+            if (array.buffer != 0 || array.integer || element == 0 || array.stride < 0) {
+                return false;
+            }
+            const std::uint32_t stride = array.stride > 0 ? static_cast<std::uint32_t>(array.stride)
+                                                          : static_cast<std::uint32_t>(element);
+            const std::uint32_t end = array.pointer + static_cast<std::uint32_t>(element);
+            int stream = -1;
+            for (int k = 0; k < stream_count; ++k) {
+                Stream& s = streams[k];
+                const std::uint32_t low = std::min(s.base, array.pointer);
+                const std::uint32_t high = std::max(s.end, end);
+                if (s.stride == stride && high - low <= stride) {
+                    s.base = low;
+                    s.end = high;
+                    stream = k;
+                    break;
+                }
+            }
+            if (stream < 0) {
+                stream = stream_count++;
+                streams[stream] = {array.pointer, end, stride, nullptr, 0, 0};
+            }
+            attribs[attrib_count++] = {i, array, stream};
+        }
+    }
+    if (attrib_count == 0) {
+        return false;
+    }
+    std::uint64_t before = 0;
+    for (int k = 0; k < stream_count; ++k) {
+        Stream& s = streams[k];
+        const std::size_t span = max_index * s.stride + (s.end - s.base);
+        s.data = call.Mapped(s.base, span);
+        if (s.data == nullptr) {
+            return false;
+        }
+        s.width = (s.end - s.base + 3) & ~std::size_t{3};
+        // The rounding must not read past the last vertex.
+        if (s.width > s.end - s.base && call.Mapped(s.base, max_index * s.stride + s.width) == nullptr) {
+            return false;
+        }
+        before += span;
+    }
+
+    thread_local std::vector<std::uint32_t> seen(65536, 0);  // round << 16 | new number
+    thread_local std::uint32_t round = 0;
+    thread_local std::vector<std::uint16_t> used(65536);
+    thread_local std::vector<std::uint16_t> renumbered(65536);
+    thread_local std::vector<std::byte> packed;
+    if (++round > 0xffff) {
+        std::fill(seen.begin(), seen.end(), 0u);
+        round = 1;
+    }
+    const std::uint16_t* source = static_cast<const std::uint16_t*>(indices);
+    std::uint32_t vertices = 0;
+    for (int i = 0; i < count; ++i) {
+        const std::uint16_t index = source[i];
+        std::uint32_t entry = seen[index];
+        if ((entry >> 16) != round) {
+            entry = round << 16 | vertices;
+            seen[index] = entry;
+            used[vertices++] = index;
+        }
+        renumbered[i] = static_cast<std::uint16_t>(entry);
+    }
+    std::size_t total = 0;
+    for (int k = 0; k < stream_count; ++k) {
+        streams[k].at = total;
+        total += (streams[k].width * vertices + 15) & ~std::size_t{15};
+    }
+    if (packed.size() < total) {
+        packed.resize(total * 2);
+    }
+    for (int k = 0; k < stream_count; ++k) {
+        const Stream& s = streams[k];
+        std::byte* out = packed.data() + s.at;
+        switch (s.width) {
+            case 4: GatherFixed<1>(out, s.data, s.stride, used.data(), vertices); break;
+            case 8: GatherFixed<2>(out, s.data, s.stride, used.data(), vertices); break;
+            case 12: GatherFixed<3>(out, s.data, s.stride, used.data(), vertices); break;
+            case 16: GatherFixed<4>(out, s.data, s.stride, used.data(), vertices); break;
+            case 20: GatherFixed<5>(out, s.data, s.stride, used.data(), vertices); break;
+            case 24: GatherFixed<6>(out, s.data, s.stride, used.data(), vertices); break;
+            case 28: GatherFixed<7>(out, s.data, s.stride, used.data(), vertices); break;
+            case 32: GatherFixed<8>(out, s.data, s.stride, used.data(), vertices); break;
+            case 36: GatherFixed<9>(out, s.data, s.stride, used.data(), vertices); break;
+            default:
+                for (std::uint32_t i = 0; i < vertices; ++i) {
+                    std::memcpy(out + i * s.width, s.data + used[i] * static_cast<std::size_t>(s.stride), s.width);
+                }
+        }
+    }
+    if (bound != 0) {
+        bind(0x8892, 0);
+    }
+    for (int i = 0; i < attrib_count; ++i) {
+        const Attrib& a = attribs[i];
+        const Stream& s = streams[a.stream];
+        attrib_pointer(a.index, a.array.size, a.array.type, a.array.normalized ? 1 : 0, static_cast<int>(s.width),
+                       packed.data() + s.at + (a.array.pointer - s.base));
+    }
+    draw(mode, count, type, renumbered.data());
+    for (int i = 0; i < attrib_count; ++i) {
+        const Attrib& a = attribs[i];
+        const Stream& s = streams[a.stream];
+        attrib_pointer(a.index, a.array.size, a.array.type, a.array.normalized ? 1 : 0, a.array.stride,
+                       s.data + (a.array.pointer - s.base));
+    }
+    if (bound != 0) {
+        bind(0x8892, bound);
+    }
+    g_rio_compact_draws.fetch_add(1, std::memory_order_relaxed);
+    g_rio_compact_before.fetch_add(before, std::memory_order_relaxed);
+    g_rio_compact_after.fetch_add(total, std::memory_order_relaxed);
+    return true;
 }
 
 // Revival: what each draw makes the driver copy. While the profiler runs, every client-side array a draw reads is
@@ -4164,6 +4337,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             array.size = size;
             array.type = type;
             array.stride = stride;
+            array.normalized = (call.Arg(3) & 0xff) != 0;
+            array.integer = false;
         }
         function(index, size, type, static_cast<unsigned char>(call.Arg(3)), stride, pointer);
     });
@@ -4199,6 +4374,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             array.buffer = buffer;
             array.size = size;
             array.type = type;
+            array.integer = true;
             array.stride = stride;
         }
         function(index, size, type, stride, pointer);
@@ -4463,6 +4639,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                     NoteArray(call, from, size, false);
                 }
             }
+        }
+        if (noted_bounded && buffer == 0 && g_rio_compact.load(std::memory_order_relaxed) &&
+            DrawCompact(call, state, call.Arg(0), count, call.Arg(2), indices, noted_max)) {
+            return;
         }
         function(call.Arg(0), count, call.Arg(2), indices);
     });

@@ -34,6 +34,10 @@ namespace armbat {
 
 void RioDrawReport(int frames);  // guest_gles.cpp
 extern std::atomic<bool> g_rio_draw_notes;
+extern std::atomic<bool> g_rio_compact;
+extern std::atomic<std::uint64_t> g_rio_compact_before;
+extern std::atomic<std::uint64_t> g_rio_compact_after;
+extern std::atomic<std::uint32_t> g_rio_compact_draws;
 
 namespace {
 
@@ -86,7 +90,7 @@ void OnTick(int, siginfo_t*, void* context) {
     g_count.store(index + 1, std::memory_order_release);
 }
 
-std::string FlagPath() {
+std::string FlagPath(const char* name) {
     char cmdline[256] = {};
     if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
         std::fread(cmdline, 1, sizeof(cmdline) - 1, f);
@@ -96,7 +100,7 @@ std::string FlagPath() {
     if (const auto colon = package.find(':'); colon != std::string::npos) {
         package.resize(colon);
     }
-    return "/data/data/" + package + "/files/rio_prof";
+    return "/data/data/" + package + "/files/" + name;
 }
 
 // "lib+0x1234 (Function+0x56)" -> "Function", or the address when it has no name.
@@ -197,7 +201,9 @@ void Report(A32Machine* machine, int frames) {
 
 // Called by the render thread after each presented frame.
 void RioProfFrame(A32Machine* machine) {
-    static const std::string flag = FlagPath();
+    static const std::string flag = FlagPath("rio_prof");
+    static const std::string draws_flag = FlagPath("rio_draws");          // with rio_prof: what each draw copies
+    static const std::string stock_flag = FlagPath("rio_nocompact");      // draws as the game sends them
     static Clock::time_point checked{};
     static Clock::time_point began{};
     static timer_t timer{};
@@ -212,6 +218,7 @@ void RioProfFrame(A32Machine* machine) {
         checked = now;
         struct stat info {};
         const bool wanted = ::stat(flag.c_str(), &info) == 0;
+        g_rio_compact.store(::stat(stock_flag.c_str(), &info) != 0, std::memory_order_relaxed);
         if (wanted && !running) {
             if (g_samples == nullptr) {
                 g_samples = new Sample[kMaxSamples];
@@ -256,7 +263,12 @@ void RioProfFrame(A32Machine* machine) {
             g_rio_draw_notes.store(false);
         } else {
             Report(machine, frames);
-            g_rio_draw_notes.store(true);
+            const double kb = 1024.0 * std::max(frames, 1);
+            ARMBAT_LOG_INFO("RioProf", "compact: %.0f draws a frame, %.0f KB instead of %.0f",
+                            static_cast<double>(g_rio_compact_draws.exchange(0)) / std::max(frames, 1),
+                            g_rio_compact_after.exchange(0) / kb, g_rio_compact_before.exchange(0) / kb);
+            struct stat info {};
+            g_rio_draw_notes.store(::stat(draws_flag.c_str(), &info) == 0);
         }
         g_count.store(0);
         g_stack_count.store(0);

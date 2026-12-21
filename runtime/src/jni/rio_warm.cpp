@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -28,15 +29,33 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
-constexpr std::uint32_t kMagic = 0x31425752;  // "RWB1"
+constexpr std::uint32_t kMagic = 0x32425752;  // "RWB2"
 constexpr std::size_t kMaxBlocks = 400000;
 
 struct Header {
     std::uint32_t magic;
     std::uint32_t base;
     std::uint32_t end;
-    std::uint32_t reserved;
+    std::uint32_t code;  // which game code the addresses belong to
 };
+
+// The game library's code never changes after loading, but another build of it has other code at the same addresses,
+// and translating the middle of something else ends the process.
+std::uint32_t CodeStamp(A32Machine* machine, std::uint32_t base, std::uint32_t end) {
+    const auto* data = static_cast<const unsigned char*>(machine->HostAddress(base));
+    if (data == nullptr) {
+        return 1;
+    }
+    const std::size_t length = std::min<std::size_t>(end - base, 0xe28000);
+    std::uint64_t hash = 1469598103934665603ull;
+    for (std::size_t i = 0; i + 8 <= length; i += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, data + i, 8);
+        hash = (hash ^ word) * 1099511628211ull;
+        hash ^= hash >> 29;
+    }
+    return static_cast<std::uint32_t>(hash ^ (hash >> 32)) | 1u;
+}
 
 std::string Path() {
     char cmdline[256] = {};
@@ -97,10 +116,12 @@ void RioWarmFrame(A32Machine* machine) {
         }
         ready = true;
         path = Path();
-        header = {kMagic, game.base, game.end, 0};
+        header = {kMagic, game.base, game.end, CodeStamp(machine, game.base, game.end)};
+        ARMBAT_LOG_INFO("RioWarm", "game code %08x", header.code);
         if (FILE* f = std::fopen(path.c_str(), "rb")) {
             Header saved{};
-            if (std::fread(&saved, sizeof(saved), 1, f) == 1 && saved.magic == kMagic) {
+            if (std::fread(&saved, sizeof(saved), 1, f) == 1 && saved.magic == kMagic &&
+                saved.code == header.code) {
                 std::uint64_t block = 0;
                 const std::uint32_t shift = game.base - saved.base;
                 while (pending.size() < kMaxBlocks && std::fread(&block, sizeof(block), 1, f) == 1) {
