@@ -1,8 +1,8 @@
 diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
-index 6bb24fd..3b550a9 100644
+index 6bb24fd..ecf9518 100644
 --- a/src/dynarmic/backend/arm64/a32_interface.cpp
 +++ b/src/dynarmic/backend/arm64/a32_interface.cpp
-@@ -111,6 +111,21 @@ struct Jit::Impl final {
+@@ -111,6 +111,25 @@ struct Jit::Impl final {
          HaltExecution(HaltReason::CacheInvalidation);
      }
  
@@ -10,11 +10,15 @@ index 6bb24fd..3b550a9 100644
 +        return current_address_space.TakeNewBlocks();
 +    }
 +
++    size_t CodeSpaceLeft() {
++        return current_address_space.SpaceLeft();
++    }
++
 +    bool Precompile(u64 location) {
 +        ASSERT(!jit_interface->is_executing);
 +        const IR::LocationDescriptor descriptor{location};
 +        // Never close to the size at which Emit drops the whole cache.
-+        if (current_address_space.SpaceLeft() < 16 * 1024 * 1024 || current_address_space.HasBlock(descriptor)) {
++        if (current_address_space.SpaceLeft() < 8 * 1024 * 1024 || current_address_space.HasBlock(descriptor)) {
 +            return false;
 +        }
 +        current_address_space.GetOrEmit(descriptor);
@@ -24,12 +28,16 @@ index 6bb24fd..3b550a9 100644
      void Reset() {
          current_state = {};
      }
-@@ -223,6 +238,14 @@ void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length)
+@@ -223,6 +242,18 @@ void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length)
      impl->InvalidateCacheRange(start_address, length);
  }
  
 +std::vector<std::uint64_t> Jit::TakeNewBlocks() {
 +    return impl->TakeNewBlocks();
++}
++
++std::size_t Jit::CodeSpaceLeft() {
++    return impl->CodeSpaceLeft();
 +}
 +
 +bool Jit::Precompile(std::uint64_t location) {
@@ -85,10 +93,10 @@ index 835566b..49d2595 100644
      std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
      tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
 diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
-index e1c5b40..0b5923c 100644
+index e1c5b40..1c76a9c 100644
 --- a/src/dynarmic/interface/A32/a32.h
 +++ b/src/dynarmic/interface/A32/a32.h
-@@ -47,6 +47,19 @@ public:
+@@ -47,6 +47,22 @@ public:
       */
      void InvalidateCacheRange(std::uint32_t start_address, std::size_t length);
  
@@ -104,6 +112,9 @@ index e1c5b40..0b5923c 100644
 +     * Same calling rule as TakeNewBlocks.
 +     */
 +    bool Precompile(std::uint64_t location);
++
++    /// Bytes of the code cache not used yet. Emitting drops everything at 1 MiB.
++    std::size_t CodeSpaceLeft();
 +
      /**
       * Reset CPU state to state at startup. Does not clear code cache.

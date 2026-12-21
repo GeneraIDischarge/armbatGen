@@ -221,6 +221,7 @@ public:
     bool IdleHere() const;  // the calling thread owns it and it is not running
     std::vector<std::uint64_t> Translated();
     bool Translate(std::uint64_t location);
+    std::size_t CodeSpaceLeft();
 
     std::uint32_t Reg(std::size_t index) const;
 

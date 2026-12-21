@@ -1759,6 +1759,8 @@ std::vector<std::uint64_t> A32Machine::Translated() {
     return impl_->stack.front()->TakeNewBlocks();
 }
 
+std::size_t A32Machine::CodeSpaceLeft() { return impl_->stack.front()->CodeSpaceLeft(); }
+
 bool A32Machine::Translate(std::uint64_t location) {
     // The low word is the guest pc. An address that is not mapped (another
     // build, a library not loaded yet) is not worth a translation.

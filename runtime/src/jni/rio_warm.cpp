@@ -8,6 +8,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -124,6 +125,23 @@ void RioWarmFrame(A32Machine* machine) {
                 ::unlink(path.c_str());
             }
         }
+        // Newest first: the file is in order of first use, so its tail is what
+        // happens while playing, and the start-up code at its head has run by now.
+        std::reverse(pending.begin(), pending.end());
+        // A launch that dies while translating must not die again next time.
+        const std::string guard = path + ".busy";
+        struct stat info {};
+        if (::stat(guard.c_str(), &info) == 0) {
+            ::unlink(guard.c_str());
+            ::unlink(path.c_str());
+            pending.clear();
+            known.clear();
+            ARMBAT_LOG_INFO("RioWarm", "the last warm start did not finish: starting over");
+        } else if (!pending.empty()) {
+            if (FILE* f = std::fopen(guard.c_str(), "wb")) {
+                std::fclose(f);
+            }
+        }
         ARMBAT_LOG_INFO("RioWarm", "%zu saved blocks, game at 0x%08x", pending.size(), game.base);
         began = collect = Clock::now();
         return;
@@ -143,6 +161,8 @@ void RioWarmFrame(A32Machine* machine) {
                                                        .count()));
             pending = {};
             next = 0;
+            ::unlink((path + ".busy").c_str());
+            ARMBAT_LOG_INFO("RioWarm", "code cache left: %zu MB", machine->CodeSpaceLeft() >> 20);
         }
         return;
     }
@@ -160,7 +180,8 @@ void RioWarmFrame(A32Machine* machine) {
     if (fresh.empty()) {
         return;
     }
-    ARMBAT_LOG_INFO("RioWarm", "%zu new blocks, %zu known", fresh.size(), known.size());
+    ARMBAT_LOG_INFO("RioWarm", "%zu new blocks, %zu known, %zu MB left", fresh.size(), known.size(),
+                    machine->CodeSpaceLeft() >> 20);
     writing.store(true, std::memory_order_release);
     std::thread([blocks = std::move(fresh)]() mutable {
         Append(path, header, std::move(blocks));
