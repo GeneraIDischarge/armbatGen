@@ -1,0 +1,110 @@
+diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
+index 6bb24fd..3b550a9 100644
+--- a/src/dynarmic/backend/arm64/a32_interface.cpp
++++ b/src/dynarmic/backend/arm64/a32_interface.cpp
+@@ -111,6 +111,21 @@ struct Jit::Impl final {
+         HaltExecution(HaltReason::CacheInvalidation);
+     }
+ 
++    std::vector<u64> TakeNewBlocks() {
++        return current_address_space.TakeNewBlocks();
++    }
++
++    bool Precompile(u64 location) {
++        ASSERT(!jit_interface->is_executing);
++        const IR::LocationDescriptor descriptor{location};
++        // Never close to the size at which Emit drops the whole cache.
++        if (current_address_space.SpaceLeft() < 16 * 1024 * 1024 || current_address_space.HasBlock(descriptor)) {
++            return false;
++        }
++        current_address_space.GetOrEmit(descriptor);
++        return true;
++    }
++
+     void Reset() {
+         current_state = {};
+     }
+@@ -223,6 +238,14 @@ void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length)
+     impl->InvalidateCacheRange(start_address, length);
+ }
+ 
++std::vector<std::uint64_t> Jit::TakeNewBlocks() {
++    return impl->TakeNewBlocks();
++}
++
++bool Jit::Precompile(std::uint64_t location) {
++    return impl->Precompile(location);
++}
++
+ void Jit::Reset() {
+     impl->Reset();
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 2c7ae77..22b9d4d 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -127,6 +127,7 @@ EmittedBlockInfo AddressSpace::Emit(IR::Block block) {
+     ProtectCodeMemory();
+ 
+     RegisterNewBasicBlock(block, block_info);
++    new_blocks.push_back(block.Location().Value());
+ 
+     return block_info;
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index 835566b..49d2595 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -6,6 +6,8 @@
+ #pragma once
+ 
+ #include <map>
++#include <utility>
++#include <vector>
+ #include <optional>
+ 
+ #include <mcl/stdint.hpp>
+@@ -39,6 +41,11 @@ public:
+ 
+     CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
+ 
++    /// Descriptors emitted since the last call (revival: warm start).
++    std::vector<u64> TakeNewBlocks() { return std::exchange(new_blocks, {}); }
++    bool HasBlock(IR::LocationDescriptor descriptor) { return Get(descriptor) != nullptr; }
++    size_t SpaceLeft() { return GetRemainingSize(); }
++
+     void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
+ 
+     void ClearCache();
+@@ -75,6 +82,7 @@ protected:
+ 
+     // A IR::LocationDescriptor will have one current CodePtr.
+     // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
++    std::vector<u64> new_blocks;
+     tsl::robin_map<IR::LocationDescriptor, CodePtr> block_entries;
+     std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
+     tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
+diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
+index e1c5b40..0b5923c 100644
+--- a/src/dynarmic/interface/A32/a32.h
++++ b/src/dynarmic/interface/A32/a32.h
+@@ -47,6 +47,19 @@ public:
+      */
+     void InvalidateCacheRange(std::uint32_t start_address, std::size_t length);
+ 
++    /**
++     * Location hashes of the blocks translated since the last call.
++     * Call only from the thread that runs this Jit, while it is not executing.
++     */
++    std::vector<std::uint64_t> TakeNewBlocks();
++
++    /**
++     * Translates the block at a hash TakeNewBlocks returned earlier.
++     * Returns false when it was already there or the code cache is nearly full.
++     * Same calling rule as TakeNewBlocks.
++     */
++    bool Precompile(std::uint64_t location);
++
+     /**
+      * Reset CPU state to state at startup. Does not clear code cache.
+      * Cannot be called from a callback.

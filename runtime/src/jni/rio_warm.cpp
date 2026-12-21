@@ -1,0 +1,171 @@
+// Revival warm start.
+//
+// The emulator translates each piece of game code the first time it runs, on
+// the thread that runs it. For the render thread that is a long frame whenever
+// something new happens, and every launch starts from nothing. The locations it
+// translated are kept in the app's files; the next launch translates them again
+// in slices between its first frames, before the game needs them.
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "armbat/a32_machine.h"
+#include "armbat/guest_modules.h"
+#include "armbat/log.h"
+
+namespace armbat {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr std::uint32_t kMagic = 0x31425752;  // "RWB1"
+constexpr std::size_t kMaxBlocks = 400000;
+
+struct Header {
+    std::uint32_t magic;
+    std::uint32_t base;
+    std::uint32_t end;
+    std::uint32_t reserved;
+};
+
+std::string Path() {
+    char cmdline[256] = {};
+    if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+        std::fread(cmdline, 1, sizeof(cmdline) - 1, f);
+        std::fclose(f);
+    }
+    std::string package(cmdline);
+    if (const auto colon = package.find(':'); colon != std::string::npos) {
+        package.resize(colon);
+    }
+    return "/data/data/" + package + "/files/rio_blocks";
+}
+
+GuestModule GameModule() {
+    for (GuestModule& module : GuestModules()) {
+        if (module.path.find("libgl2jni.so") != std::string::npos) {
+            return module;
+        }
+    }
+    return {};
+}
+
+void Append(const std::string& path, Header header, std::vector<std::uint64_t> blocks) {
+    struct stat info {};
+    const bool fresh = ::stat(path.c_str(), &info) != 0 || info.st_size == 0;
+    if (FILE* f = std::fopen(path.c_str(), "ab")) {
+        if (fresh) {
+            std::fwrite(&header, sizeof(header), 1, f);
+        }
+        std::fwrite(blocks.data(), sizeof(std::uint64_t), blocks.size(), f);
+        std::fclose(f);
+    }
+}
+
+}  // namespace
+
+// Called by the render thread after each presented frame.
+void RioWarmFrame(A32Machine* machine) {
+    static std::string path;
+    static Header header{};
+    static std::vector<std::uint64_t> pending;
+    static std::unordered_set<std::uint64_t> known;
+    static std::size_t next = 0;
+    static std::size_t made = 0;
+    static bool ready = false;
+    static Clock::time_point began;
+    static Clock::time_point collect;
+    static std::atomic<bool> writing{false};
+
+    if (machine == nullptr || !machine->IdleHere()) {
+        return;
+    }
+    if (!ready) {
+        const GuestModule game = GameModule();
+        if (game.base == 0) {
+            return;
+        }
+        ready = true;
+        path = Path();
+        header = {kMagic, game.base, game.end, 0};
+        if (FILE* f = std::fopen(path.c_str(), "rb")) {
+            Header saved{};
+            if (std::fread(&saved, sizeof(saved), 1, f) == 1 && saved.magic == kMagic) {
+                std::uint64_t block = 0;
+                const std::uint32_t shift = game.base - saved.base;
+                while (pending.size() < kMaxBlocks && std::fread(&block, sizeof(block), 1, f) == 1) {
+                    const auto pc = static_cast<std::uint32_t>(block);
+                    const bool inside = pc >= saved.base && pc < saved.end;
+                    if (shift != 0 && !inside) {
+                        continue;  // another library: it may have moved by any amount
+                    }
+                    block = (block & 0xffffffff00000000ull) | (inside ? pc + shift : pc);
+                    if (known.insert(block).second) {
+                        pending.push_back(block);
+                    }
+                }
+                std::fclose(f);
+                if (shift != 0) {
+                    // Rewritten against the new addresses.
+                    ::unlink(path.c_str());
+                    Append(path, header, pending);
+                }
+            } else {
+                std::fclose(f);
+                ::unlink(path.c_str());
+            }
+        }
+        ARMBAT_LOG_INFO("RioWarm", "%zu saved blocks, game at 0x%08x", pending.size(), game.base);
+        began = collect = Clock::now();
+        return;
+    }
+    if (next < pending.size()) {
+        const auto stop = Clock::now() + std::chrono::milliseconds(12);
+        do {
+            for (int i = 0; i < 8 && next < pending.size(); ++i) {
+                made += machine->Translate(pending[next++]) ? 1 : 0;
+            }
+        } while (next < pending.size() && Clock::now() < stop);
+        if (next >= pending.size()) {
+            ARMBAT_LOG_INFO("RioWarm", "ready: %zu of %zu translated ahead in %lld ms", made,
+                            pending.size(),
+                            static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                       Clock::now() - began)
+                                                       .count()));
+            pending = {};
+            next = 0;
+        }
+        return;
+    }
+    const auto now = Clock::now();
+    if (now - collect < std::chrono::seconds(5) || writing.load(std::memory_order_acquire)) {
+        return;
+    }
+    collect = now;
+    std::vector<std::uint64_t> fresh;
+    for (const std::uint64_t block : machine->Translated()) {
+        if (known.size() < kMaxBlocks && known.insert(block).second) {
+            fresh.push_back(block);
+        }
+    }
+    if (fresh.empty()) {
+        return;
+    }
+    ARMBAT_LOG_INFO("RioWarm", "%zu new blocks, %zu known", fresh.size(), known.size());
+    writing.store(true, std::memory_order_release);
+    std::thread([blocks = std::move(fresh)]() mutable {
+        Append(path, header, std::move(blocks));
+        writing.store(false, std::memory_order_release);
+    }).detach();
+}
+
+}  // namespace armbat

@@ -2762,6 +2762,17 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glPixelStorei", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int)>("glPixelStorei");
+        if (call.Arg(0) >= 0x52490010u && call.Arg(0) <= 0x52490013u) {
+            // Revival: phase of the day and how long it is, logged on change.
+            static std::atomic<std::uint32_t> phase{99};
+            const std::uint32_t now = call.Arg(0) & 3u;
+            if (phase.exchange(now) != now) {
+                static const char* const kNames[] = {"dawn", "day", "dusk", "night"};
+                ARMBAT_LOG_INFO("RioClock", "%s, %.2f game hours long", kNames[now],
+                                call.Arg(1) / 3600000.0);
+            }
+            return;
+        }
         if (call.Arg(0) == 0x52490004u) {
             RioClockReport(call.Arg(1));
             return;

@@ -831,6 +831,7 @@ struct A32Machine::Impl {
                                 stack.size(), static_cast<void*>(stack.front()));
         }
         RunningMachine running(owner, &running_tid);
+        last_tid.store(static_cast<std::uint32_t>(::gettid()), std::memory_order_relaxed);
         auto& regs = target.Regs();
         regs.fill(0);
         fault.pending = false;
@@ -1074,6 +1075,7 @@ struct A32Machine::Impl {
     // Thread currently running this machine, so a machine that is busy can be
     // attributed instead of guessed at.
     std::atomic<std::uint32_t> running_tid{0};
+    std::atomic<std::uint32_t> last_tid{0};
     std::atomic<const char*> hle_call{nullptr};
     // CLOCK_MONOTONIC nanoseconds when the host call named by hle_call started.
     // A thread stuck in a platform call and a thread stuck in guest code look
@@ -1746,6 +1748,24 @@ void A32Machine::SetTickBudget(std::uint64_t ticks) {
     // it that is left. Setting the callbacks' budget here as well used to be
     // overwritten by the slice budget on the first iteration.
     impl_->tick_budget.store(ticks, std::memory_order_relaxed);
+}
+
+bool A32Machine::IdleHere() const {
+    return impl_->running_tid.load() == 0 &&
+           impl_->last_tid.load() == static_cast<std::uint32_t>(::gettid());
+}
+
+std::vector<std::uint64_t> A32Machine::Translated() {
+    return impl_->stack.front()->TakeNewBlocks();
+}
+
+bool A32Machine::Translate(std::uint64_t location) {
+    // The low word is the guest pc. An address that is not mapped (another
+    // build, a library not loaded yet) is not worth a translation.
+    if (!impl_->arena.IsMapped(static_cast<std::uint32_t>(location) & ~3u, 4)) {
+        return false;
+    }
+    return impl_->stack.front()->Precompile(location);
 }
 
 void A32Machine::ClearCache() {

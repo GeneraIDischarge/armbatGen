@@ -58,6 +58,18 @@ if(ARMBAT_WERROR)
 endif()
 
 # --- Dynarmic (pinned fork, A32 frontend, arm64 backend) ---------------------
+# Revival: Jit::TakeNewBlocks / Jit::Precompile, used to translate at start-up
+# what earlier launches needed. Applied once to the pinned submodule.
+execute_process(
+    COMMAND git apply --check "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-warm-start.patch"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+    RESULT_VARIABLE warm_check OUTPUT_QUIET ERROR_QUIET)
+if(warm_check EQUAL 0)
+    execute_process(
+        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-warm-start.patch"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+        COMMAND_ERROR_IS_FATAL ANY)
+endif()
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)

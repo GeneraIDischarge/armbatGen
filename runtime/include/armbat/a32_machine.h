@@ -214,6 +214,14 @@ public:
     // syscall dispatcher.
     void CopySvcHandlersFrom(const A32Machine& other);
 
+    // Revival warm start, for the thread that runs this machine while no guest
+    // code is executing on it. Translated() hands over the location hashes
+    // translated since the last call; Translate() makes one of them ready ahead
+    // of use and answers whether it had to do any work.
+    bool IdleHere() const;  // the calling thread owns it and it is not running
+    std::vector<std::uint64_t> Translated();
+    bool Translate(std::uint64_t location);
+
     std::uint32_t Reg(std::size_t index) const;
 
     // Flushes the running code cache so the next fetch reports the guest pc
