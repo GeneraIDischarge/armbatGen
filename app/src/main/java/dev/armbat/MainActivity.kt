@@ -153,6 +153,7 @@ class MainActivity : ComponentActivity() {
         // A close request that reaches a process with no guest is the remains of
         // an earlier one: the shell simply comes up, and the archive the activity
         // was started for is dropped with the request.
+        val closing = intent?.action == ACTION_CLOSE
         intent?.let { request ->
             if (request.action == ACTION_CLOSE) {
                 request.removeExtra(EXTRA_LAUNCH)
@@ -160,6 +161,12 @@ class MainActivity : ComponentActivity() {
             }
         }
         if (bundleMode) {
+            // The icon was tapped while the game is still running in its own
+            // task: go back to it. The marker stays, the game is not over.
+            if (!closing && resumeRunningGame()) {
+                finish()
+                return
+            }
             val marker = java.io.File(filesDir, "game_running")
             crashedLastTime = marker.exists()
             marker.delete()
@@ -207,11 +214,43 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         ArmbatLog.i("Armbat", "host resume")
+        if (bundleMode && !guest.isRunning() && resumeRunningGame()) {
+            finish()
+            return
+        }
         storageReady = GuestStorage.isAvailable()
         guest.resume()
         keepScreenOn()
         hideSystemNav()
         onResumed?.invoke()
+    }
+
+    /**
+     * Brings the running game's task to the front, and answers whether there
+     * was one: its marker is there, its process is alive and its task exists.
+     * After a crash the process is gone, and the crash screen shows as before.
+     */
+    private fun resumeRunningGame(): Boolean {
+        if (!java.io.File(filesDir, "game_running").exists()) {
+            return false
+        }
+        return runCatching {
+            val manager = getSystemService(android.app.ActivityManager::class.java)
+            val alive = manager.runningAppProcesses.orEmpty()
+                .any { it.processName == "$packageName:guest" }
+            // The task itself, not a new start: an intent without the archive
+            // would have nothing to run if the activity were gone.
+            val task = if (!alive) null else manager.appTasks.firstOrNull {
+                val info = it.taskInfo
+                info.numActivities > 0 &&
+                    info.baseActivity?.className == GuestActivity::class.java.name
+            }
+            task?.moveToFront()
+            if (task != null) {
+                ArmbatLog.i("Armbat", "game already running: back to it")
+            }
+            task != null
+        }.getOrDefault(false)
     }
 
     /**

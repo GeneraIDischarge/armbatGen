@@ -146,6 +146,11 @@ class GuestActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // A bare "come to the front" must not replace the intent that names the
+        // archive: a recreated activity reads it again.
+        if (intent.action != MainActivity.ACTION_CLOSE && !intent.hasExtra(EXTRA_ARCHIVE)) {
+            return
+        }
         setIntent(intent)
         if (intent.action == MainActivity.ACTION_CLOSE) {
             ArmbatLog.i(TAG, "host closed from the notification")
@@ -321,6 +326,7 @@ class GuestActivity : ComponentActivity() {
         val forced = runCatching { File(filesDir, "rio_fps").readText().trim().toFloat() }.getOrNull()
         val power = getSystemService(android.os.PowerManager::class.java)
         val rate = forced ?: if (power?.isPowerSaveMode == true || (batteryLevel in 0..20 && !charging)) 60f else 90f
+        GuestPresent.paceNanos = if (rate >= 75f || rate <= 0f) 0L else (1e9 / rate).toLong()
         if (rate != lastRate) {
             lastRate = rate
             // The scheduler hint follows, so the cores are not kept fast for frames nobody draws.
@@ -682,4 +688,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 50
+private const val RIO_BUILD = 51

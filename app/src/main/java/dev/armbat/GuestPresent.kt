@@ -30,7 +30,39 @@ object GuestPresent {
     @JvmStatic
     fun present() {
         nativePresent()
-        FrameStats.frame()
+        FrameStats.frame(pace())
+    }
+
+    /**
+     * Time between frames while saving power, 0 = as fast as the panel. Asking
+     * for a 60 Hz panel does not slow the game down by itself. Set by
+     * GuestActivity, which lives in the same process.
+     */
+    @JvmField
+    @Volatile
+    var paceNanos = 0L
+
+    /** When the last paced frame was due; render thread only. */
+    private var deadline = 0L
+
+    /** Waits for the frame's own moment and answers how long it waited. */
+    private fun pace(): Long {
+        val period = paceNanos
+        if (period <= 0L) {
+            deadline = 0L
+            return 0L
+        }
+        val start = System.nanoTime()
+        // A late frame moves the schedule instead of being followed by a rush.
+        deadline = maxOf(deadline + period, start)
+        while (true) {
+            val left = deadline - System.nanoTime()
+            if (left <= 0L || Thread.currentThread().isInterrupted) {
+                break
+            }
+            java.util.concurrent.locks.LockSupport.parkNanos(left)
+        }
+        return System.nanoTime() - start
     }
 
     /**
@@ -155,7 +187,8 @@ object GuestPresent {
                 android.os.Process.getThreadPriority(android.os.Process.myTid()) + " hint=" + (hint != null))
         }
 
-        fun frame() {
+        /** [waited] is the part of this frame spent waiting on purpose (see [pace]). */
+        fun frame(waited: Long) {
             val now = System.nanoTime()
             if (!started) {
                 started = true
@@ -163,7 +196,7 @@ object GuestPresent {
                 boostThread()
             }
             hint?.let { h ->
-                if (last != 0L) runCatching { h.reportActualWorkDuration(now - last) }
+                if (last != 0L) runCatching { h.reportActualWorkDuration(maxOf(now - last - waited, 1L)) }
             }
             if (last != 0L) {
                 val dt = now - last
