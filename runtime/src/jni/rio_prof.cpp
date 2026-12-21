@@ -123,6 +123,11 @@ std::string HostName(std::uintptr_t pc) {
     std::string name = slash != nullptr ? slash + 1 : info.dli_fname;
     if (info.dli_sname != nullptr) {
         name += std::string("!") + info.dli_sname;
+    } else if (name.find("armbat_jni") != std::string::npos) {
+        char offset[32];  // to be named from the unstripped build
+        std::snprintf(offset, sizeof(offset), "!0x%llx",
+                      static_cast<unsigned long long>((pc - reinterpret_cast<std::uintptr_t>(info.dli_fbase)) & ~15ull));
+        name += offset;
     }
     return name;
 }
@@ -193,7 +198,7 @@ void Report(A32Machine* machine, int frames) {
     ARMBAT_LOG_INFO("RioProf", "%zu samples over %d frames: %.2f ms of CPU a frame", count, frames,
                     static_cast<double>(count) / frames);
     Log("kind", kinds, static_cast<double>(count), 12);
-    Log("self", self, static_cast<double>(count), 70);
+    Log("self", self, static_cast<double>(count), 160);
     Log("incl", inclusive, static_cast<double>(std::max<std::size_t>(stacks, 1)), 110);
 }
 
