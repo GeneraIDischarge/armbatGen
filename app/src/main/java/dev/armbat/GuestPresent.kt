@@ -91,19 +91,57 @@ object GuestPresent {
         // run queue.
         private var hint: android.os.PerformanceHintManager.Session? = null
 
+        // Live switch: files/rio_hint holds the target in microseconds, 0 = off.
+        // Read every 5 s window so it can be A/B tested without a restart.
+        private var hintTarget = 0L
+        private var hintFileStamp = -1L
+
+        private fun readHintTarget(): Long = runCatching {
+            val ctx = Class.forName("android.app.ActivityThread")
+                .getMethod("currentApplication").invoke(null) as android.content.Context
+            val f = java.io.File(ctx.filesDir, "rio_hint")
+            hintFileStamp = if (f.exists()) f.lastModified() else 0L
+            if (!f.exists()) 11_100_000L else f.readText().trim().toLong() * 1000L
+        }.getOrDefault(11_100_000L)
+
+        private fun recheckHint() {
+            val stamp = runCatching {
+                val ctx = Class.forName("android.app.ActivityThread")
+                    .getMethod("currentApplication").invoke(null) as android.content.Context
+                val f = java.io.File(ctx.filesDir, "rio_hint")
+                if (f.exists()) f.lastModified() else 0L
+            }.getOrDefault(hintFileStamp)
+            if (stamp == hintFileStamp) return
+            val target = readHintTarget()
+            if (target == hintTarget) return
+            hintTarget = target
+            runCatching { hint?.close() }
+            hint = null
+            if (android.os.Build.VERSION.SDK_INT >= 31 && target > 0L) {
+                runCatching {
+                    val ctx = Class.forName("android.app.ActivityThread")
+                        .getMethod("currentApplication").invoke(null) as android.content.Context
+                    hint = ctx.getSystemService(android.os.PerformanceHintManager::class.java)
+                        ?.createHintSession(intArrayOf(android.os.Process.myTid()), target)
+                }
+            }
+            ArmbatLog.i("RioFrames", "hint target=" + target / 1000 + "us session=" + (hint != null))
+        }
+
         private fun boostThread() {
             runCatching {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY)
             }.onFailure {
                 runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
             }
-            if (android.os.Build.VERSION.SDK_INT >= 31) {
+            hintTarget = readHintTarget()
+            if (android.os.Build.VERSION.SDK_INT >= 31 && hintTarget > 0L) {
                 runCatching {
                     val ctx = Class.forName("android.app.ActivityThread")
                         .getMethod("currentApplication").invoke(null) as? android.content.Context
                         ?: return@runCatching
                     val mgr = ctx.getSystemService(android.os.PerformanceHintManager::class.java)
-                    hint = mgr?.createHintSession(intArrayOf(android.os.Process.myTid()), 11_100_000L)
+                    hint = mgr?.createHintSession(intArrayOf(android.os.Process.myTid()), hintTarget)
                 }
             }
             ArmbatLog.i("RioFrames", "frame thread boost prio=" +
@@ -142,6 +180,7 @@ object GuestPresent {
                     ),
                 )
                 windowStart = now
+                recheckHint()
                 frames = 0
                 worst = 0L
                 over33 = 0
