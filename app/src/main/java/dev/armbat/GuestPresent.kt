@@ -87,6 +87,7 @@ object GuestPresent {
         private var slow = 0
         private var slowTranslating = 0
         private var slowTranslated = 0L
+        private var cpuBefore = 0L
         private var longLogs = 0
 
         // Tell the system this is the game's frame thread. On the tablet the
@@ -189,16 +190,20 @@ object GuestPresent {
             val span = now - windowStart
             if (span >= 5_000_000_000L) {
                 val fps = frames * 1e9 / span
+                // What a frame costs this thread, whatever the refresh rate caps it to.
+                val cpu = android.os.Debug.threadCpuTimeNanos()
                 ArmbatLog.i(
                     "RioFrames",
                     String.format(
                         java.util.Locale.US,
-                        "fps=%.1f avg=%.1fms worst=%.1fms stutters>33ms=%d >50ms=%d slow>22ms=%d translating=%d (%d of %d instr)",
+                        "fps=%.1f avg=%.1fms worst=%.1fms stutters>33ms=%d >50ms=%d slow>22ms=%d translating=%d (%d of %d instr) cpu=%.2fms",
                         fps, span / 1e6 / frames, worst / 1e6, over33, over50,
                         slow, slowTranslating, slowTranslated, translatedWindow,
+                        (cpu - cpuBefore) / 1e6 / frames,
                     ),
                 )
                 windowStart = now
+                cpuBefore = cpu
                 recheckHint()
                 frames = 0
                 worst = 0L

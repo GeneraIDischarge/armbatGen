@@ -1761,6 +1761,12 @@ std::vector<std::uint64_t> A32Machine::Translated() {
 
 std::size_t A32Machine::CodeSpaceLeft() { return impl_->stack.front()->CodeSpaceLeft(); }
 
+std::uint64_t A32Machine::LocationOfHostPc(std::uintptr_t host_pc) {
+    return impl_->stack.front()->LocationOfHostPc(host_pc);
+}
+
+const void* A32Machine::HostAddress(std::uint32_t guest) const { return impl_->arena.Ptr(guest); }
+
 bool A32Machine::Translate(std::uint64_t location) {
     // The low word is the guest pc. An address that is not mapped (another
     // build, a library not loaded yet) is not worth a translation.

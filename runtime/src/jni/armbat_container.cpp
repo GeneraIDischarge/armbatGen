@@ -1362,6 +1362,7 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 namespace armbat {
 A32Machine* RioRenderMachine();
 void RioWarmFrame(A32Machine* machine);
+void RioProfFrame(A32Machine* machine);
 std::uint64_t ThreadCodeFetches();
 std::uint32_t RioOnFootBeat();
 std::uint32_t RioVehicle();
@@ -1381,6 +1382,7 @@ Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
     }
     armbat::image::PresentNow();
     armbat::RioWarmFrame(armbat::RioRenderMachine());
+    armbat::RioProfFrame(armbat::RioRenderMachine());
 }
 
 // Guest instructions the calling (frame) thread has translated so far.

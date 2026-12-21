@@ -215,7 +215,7 @@ set_source_files_properties(
 # runSelfTest(); keep them out of the APK unless asked.
 option(ARMBAT_SELFTEST_IN_APK "Embed the selftest suites and fixtures in the APK" OFF)
 
-add_library(armbat_jni SHARED src/jni/armbat_jni.cpp src/jni/armbat_container.cpp src/jni/rio_warm.cpp)
+add_library(armbat_jni SHARED src/jni/armbat_jni.cpp src/jni/armbat_container.cpp src/jni/rio_warm.cpp src/jni/rio_prof.cpp)
 target_link_libraries(armbat_jni PRIVATE armbat_core log armbat_warnings)
 target_compile_options(armbat_jni PRIVATE
     -ffunction-sections -fdata-sections -fvisibility=hidden)

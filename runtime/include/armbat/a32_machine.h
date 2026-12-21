@@ -222,6 +222,9 @@ public:
     std::vector<std::uint64_t> Translated();
     bool Translate(std::uint64_t location);
     std::size_t CodeSpaceLeft();
+    std::uint64_t LocationOfHostPc(std::uintptr_t host_pc);
+    // Host address of guest memory, for a reader that copes with it being unmapped.
+    const void* HostAddress(std::uint32_t guest) const;
 
     std::uint32_t Reg(std::size_t index) const;
 

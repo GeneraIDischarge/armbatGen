@@ -1,8 +1,8 @@
 diff --git a/src/dynarmic/backend/arm64/a32_interface.cpp b/src/dynarmic/backend/arm64/a32_interface.cpp
-index 6bb24fd..ecf9518 100644
+index 6bb24fd..2d13307 100644
 --- a/src/dynarmic/backend/arm64/a32_interface.cpp
 +++ b/src/dynarmic/backend/arm64/a32_interface.cpp
-@@ -111,6 +111,25 @@ struct Jit::Impl final {
+@@ -111,6 +111,29 @@ struct Jit::Impl final {
          HaltExecution(HaltReason::CacheInvalidation);
      }
  
@@ -12,6 +12,10 @@ index 6bb24fd..ecf9518 100644
 +
 +    size_t CodeSpaceLeft() {
 +        return current_address_space.SpaceLeft();
++    }
++
++    u64 LocationOfHostPc(std::uintptr_t host_pc) {
++        return current_address_space.LocationOfHostPc(reinterpret_cast<CodePtr>(host_pc));
 +    }
 +
 +    bool Precompile(u64 location) {
@@ -28,7 +32,7 @@ index 6bb24fd..ecf9518 100644
      void Reset() {
          current_state = {};
      }
-@@ -223,6 +242,18 @@ void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length)
+@@ -223,6 +246,22 @@ void Jit::InvalidateCacheRange(std::uint32_t start_address, std::size_t length)
      impl->InvalidateCacheRange(start_address, length);
  }
  
@@ -38,6 +42,10 @@ index 6bb24fd..ecf9518 100644
 +
 +std::size_t Jit::CodeSpaceLeft() {
 +    return impl->CodeSpaceLeft();
++}
++
++std::uint64_t Jit::LocationOfHostPc(std::uintptr_t host_pc) {
++    return impl->LocationOfHostPc(host_pc);
 +}
 +
 +bool Jit::Precompile(std::uint64_t location) {
@@ -60,7 +68,7 @@ index 2c7ae77..22b9d4d 100644
      return block_info;
  }
 diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
-index 835566b..49d2595 100644
+index 835566b..5f22468 100644
 --- a/src/dynarmic/backend/arm64/address_space.h
 +++ b/src/dynarmic/backend/arm64/address_space.h
 @@ -6,6 +6,8 @@
@@ -72,7 +80,7 @@ index 835566b..49d2595 100644
  #include <optional>
  
  #include <mcl/stdint.hpp>
-@@ -39,6 +41,11 @@ public:
+@@ -39,6 +41,20 @@ public:
  
      CodePtr GetOrEmit(IR::LocationDescriptor descriptor);
  
@@ -80,11 +88,20 @@ index 835566b..49d2595 100644
 +    std::vector<u64> TakeNewBlocks() { return std::exchange(new_blocks, {}); }
 +    bool HasBlock(IR::LocationDescriptor descriptor) { return Get(descriptor) != nullptr; }
 +    size_t SpaceLeft() { return GetRemainingSize(); }
++    /// 1 stands for the emulator's own entry and memory routines at the head of the cache.
++    u64 LocationOfHostPc(CodePtr host_pc) {
++        const auto start = reinterpret_cast<CodePtr>(mem.ptr());
++        if (host_pc < start || host_pc >= start + code.offset()) {
++            return 0;
++        }
++        const auto location = ReverseGetLocation(host_pc);
++        return location ? location->Value() : 1;
++    }
 +
      void InvalidateBasicBlocks(const tsl::robin_set<IR::LocationDescriptor>& descriptors);
  
      void ClearCache();
-@@ -75,6 +82,7 @@ protected:
+@@ -75,6 +91,7 @@ protected:
  
      // A IR::LocationDescriptor will have one current CodePtr.
      // However, there can be multiple other CodePtrs which are older, previously invalidated blocks.
@@ -93,10 +110,10 @@ index 835566b..49d2595 100644
      std::map<CodePtr, IR::LocationDescriptor> reverse_block_entries;
      tsl::robin_map<CodePtr, EmittedBlockInfo> block_infos;
 diff --git a/src/dynarmic/interface/A32/a32.h b/src/dynarmic/interface/A32/a32.h
-index e1c5b40..1c76a9c 100644
+index e1c5b40..a26decf 100644
 --- a/src/dynarmic/interface/A32/a32.h
 +++ b/src/dynarmic/interface/A32/a32.h
-@@ -47,6 +47,22 @@ public:
+@@ -47,6 +47,25 @@ public:
       */
      void InvalidateCacheRange(std::uint32_t start_address, std::size_t length);
  
@@ -115,6 +132,9 @@ index e1c5b40..1c76a9c 100644
 +
 +    /// Bytes of the code cache not used yet. Emitting drops everything at 1 MiB.
 +    std::size_t CodeSpaceLeft();
++
++    /// Location hash of the block that owns a host address inside the code cache, 0 for any other address.
++    std::uint64_t LocationOfHostPc(std::uintptr_t host_pc);
 +
      /**
       * Reset CPU state to state at startup. Does not clear code cache.
