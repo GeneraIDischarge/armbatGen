@@ -93,6 +93,13 @@ jobs:
             "ndk;29.0.13113456" \
             "cmake;3.31.6"
 
+      - name: Restore guest sysroot
+        # 280 MB of system image to extract eight small files from.
+        uses: actions/cache@v4
+        with:
+          path: runtime/sysroot/armeabi-v7a
+          key: sysroot-${{ hashFiles('runtime/sysroot/CHECKSUMS.txt', 'runtime/sysroot/tools/fetch-sysroot.sh') }}
+
       - name: Guest bionic sysroot
         # The sysroot is not checked in: it is extracted from the pinned
         # official Android 7.0 system image, the same image F-Droid fetches.
@@ -177,8 +184,10 @@ jobs:
         # still happens once, for the release variant that ships.
         run: |
           ccache --zero-stats
-          ./gradlew --no-daemon \
-            :app:testDebugUnitTest \
+          # The revival branch only needs the APK; the tests build a second variant.
+          tests=":app:testDebugUnitTest"
+          if [ "$GITHUB_REF_NAME" = "rio-standalone" ]; then tests=""; fi
+          ./gradlew --no-daemon $tests \
             :app:assembleRelease \
             -ParmbatChannel="$ARMBAT_CHANNEL" \
             -ParmbatBuildId="$GITHUB_SHA"
