@@ -1435,7 +1435,7 @@ Java_dev_armbat_GuestNatives_sampleRenderThread(JNIEnv* /*env*/, jobject /*self*
     // a lock another guest thread holds (the pak reader, the streamer). Name
     // what every other guest thread is doing at the same moment, once per
     // hitch of 40 ms or more, within a fixed line budget.
-    static std::atomic<int> other_budget{6000};
+    static std::atomic<int> other_budget{200};
     if (ms < 40 || other_budget.load(std::memory_order_relaxed) <= 0) {
         return;
     }

@@ -53,25 +53,25 @@ object GuestPresent {
         private val watchdog = Thread({
             while (true) {
                 try {
-                    Thread.sleep(6)
+                    Thread.sleep(3)
                 } catch (_: InterruptedException) {
                     return@Thread
                 }
                 val start = last
-                if (start == 0L || hitchLogs >= 600) continue
+                if (start == 0L || hitchLogs >= 6000) continue
                 val overdue = (System.nanoTime() - start) / 1_000_000L
                 if (sampledFor != start) {
                     sampledFor = start
                     sampledCount = 0
                 }
-                val due = when (sampledCount) { 0 -> 45L; 1 -> 100L; 2 -> 200L; else -> Long.MAX_VALUE }
+                val due = when (sampledCount) { 0 -> 20L; 1 -> 27L; 2 -> 34L; 3 -> 45L; 4 -> 60L; 5 -> 80L; 6 -> 100L; 7 -> 200L; else -> Long.MAX_VALUE }
                 if (overdue >= due && overdue < 5000L) {
                     sampledCount++
                     hitchLogs++
                     try {
                         GuestNatives.sampleRenderThread(overdue.toInt())
                     } catch (_: Throwable) {
-                        hitchLogs = 600
+                        hitchLogs = 6000
                     }
                 }
             }

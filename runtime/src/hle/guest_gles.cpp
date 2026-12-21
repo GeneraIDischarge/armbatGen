@@ -1,3 +1,4 @@
+#include <chrono>
 #include <android/log.h>
 
 #include "armbat/log.h"
@@ -1974,6 +1975,41 @@ std::uint32_t RioOnFootBeat() { return rio_onfoot_beat.load(std::memory_order_re
 int RioStickRadius() { return rio_stick_radius.load(std::memory_order_relaxed); }
 A32Machine* RioRenderMachine() { return rio_render_machine.load(std::memory_order_relaxed); }
 
+// ---- revival: the game clock survives a restart ---------------------------
+// The game starts every launch at 07:30 and a day takes over an hour, so night
+// was never reached in short sessions. The clock is written to the app's files
+// every 10 s and handed back on the first update of the next launch.
+std::string RioClockPath() {
+    char cmdline[256] = {};
+    if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+        std::fread(cmdline, 1, sizeof(cmdline) - 1, f);
+        std::fclose(f);
+    }
+    std::string package(cmdline);
+    const std::size_t colon = package.find(':');
+    if (colon != std::string::npos) package.resize(colon);
+    return "/data/data/" + package + "/files/rio_clock";
+}
+std::uint32_t RioClockSaved() {
+    unsigned value = 0;
+    if (FILE* f = std::fopen(RioClockPath().c_str(), "rb")) {
+        if (std::fscanf(f, "%u", &value) != 1) value = 0;
+        std::fclose(f);
+    }
+    return value % 86400000u;
+}
+void RioClockReport(std::uint32_t time) {
+    static const std::string path = RioClockPath();
+    static auto written = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - written < std::chrono::seconds(10)) return;
+    written = now;
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        std::fprintf(f, "%u\n", time % 86400000u);
+        std::fclose(f);
+    }
+}
+
 namespace rio_shader_cache {
 
 struct Binary {
@@ -2726,6 +2762,23 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     });
     registry.Add("glPixelStorei", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int)>("glPixelStorei");
+        if (call.Arg(0) == 0x52490004u) {
+            RioClockReport(call.Arg(1));
+            return;
+        }
+        if (call.Arg(0) == 0x52490005u) {
+            // Revival: first clock update of this launch. Put the saved game
+            // time back (a 64-bit millisecond count) so a restart does not
+            // throw the player back to 07:30.
+            const std::uint32_t saved = RioClockSaved();
+            std::byte* raw = call.Mapped(call.Arg(1), 8);
+            if (saved != 0 && raw != nullptr) {
+                const std::uint64_t value = saved;
+                std::memcpy(raw, &value, 8);
+            }
+            ARMBAT_LOG_INFO("RioClock", "restore %.2f h", saved / 3600000.0);
+            return;
+        }
         if (call.Arg(0) == 0x52490003u) {
             // Revival: the game's performance profile (gPhonePerf). Logged once,
             // every word as int and float, to identify its settings exactly.
