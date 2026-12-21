@@ -282,30 +282,19 @@ class GuestActivity : ComponentActivity() {
         guest.resume()
         hideSystemBars()
         begin()
-        pinScreen()
+        unpinScreen()
     }
 
-    /**
-     * Screen pinning keeps the notification shade, home and recents gestures
-     * from taking the game off the screen mid-drive (an edge swipe on the
-     * tablet did exactly that, and the system then destroyed the game). Android
-     * asks the player once per launch; it needs "App pinning" switched on in the
-     * system settings, and the system's own gesture (swipe up and hold, or back
-     * and recents together) unpins.
-     */
-    private fun pinScreen() {
-        if (pinAsked) return
-        pinAsked = true
+    /** Build 37 asked for screen pinning; the player does not want it, so undo it. */
+    private fun unpinScreen() {
         runCatching {
             val am = getSystemService(android.app.ActivityManager::class.java)
-            if (am?.lockTaskModeState == android.app.ActivityManager.LOCK_TASK_MODE_NONE) {
-                startLockTask()
-                ArmbatLog.i(TAG, "screen pin requested")
+            if (am != null && am.lockTaskModeState != android.app.ActivityManager.LOCK_TASK_MODE_NONE) {
+                stopLockTask()
+                ArmbatLog.i(TAG, "screen unpinned")
             }
-        }.onFailure { ArmbatLog.w(TAG, "screen pin unavailable: ${it.message}") }
+        }
     }
-
-    private var pinAsked = false
 
     override fun onPause() {
         ArmbatLog.i(TAG, "host pause")
@@ -531,6 +520,19 @@ class GuestActivity : ComponentActivity() {
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
         controller.hide(WindowInsetsCompat.Type.systemBars())
+        // A swipe from an edge may still bring the bars in for a moment; they
+        // float see-through over the picture instead of a black band, and the
+        // game never moves or shrinks under them.
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
         // Draw under the camera cutout too, so the game owns the whole panel.
         if (android.os.Build.VERSION.SDK_INT >= 30) {
             window.attributes = window.attributes.apply {
@@ -597,4 +599,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 37
+private const val RIO_BUILD = 38
