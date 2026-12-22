@@ -2469,10 +2469,11 @@ void RioMenuFrame(std::byte* raw) {
     const std::uint32_t seated = rio_menu_info[8] >> 8;   // guards who sit in a vehicle, for the log only
     rio_menu_info[8] &= 255;
     static auto crowd = now;                        // how full the streets are, for the log
-    if (rio_menu_info[0] != 0 && now - crowd > std::chrono::seconds(5)) {
+    if (rio_menu_info[0] != 0 && now - crowd > std::chrono::seconds(2)) {
         crowd = now;
         const std::uint32_t c = rio_menu_info[11];
-        ARMBAT_LOG_INFO("RioCrowd", "people=%u far=%u vehicles=%u driving=%u guards=%u seated=%u", c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24, rio_menu_info[8], seated);
+        ARMBAT_LOG_INFO("RioCrowd", "people=%u far=%u vehicles=%u driving=%u guards=%u seated=%u at=%.0f,%.0f,%.0f speed=%.1f", c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24, rio_menu_info[8], seated,
+            static_cast<double>(std::bit_cast<float>(rio_menu_info[2])), static_cast<double>(std::bit_cast<float>(rio_menu_info[3])), static_cast<double>(std::bit_cast<float>(rio_menu_info[4])), static_cast<double>(std::bit_cast<float>(rio_menu_info[6])));
     }
     RioMenuCommand command;
     // At the title screen commands are thrown away, not kept for later.
