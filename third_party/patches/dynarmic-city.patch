@@ -1,0 +1,426 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index edc0654..fd23c90 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -165,7 +165,8 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+ 
+ // Revival: the kernel's compare-and-swap helper as armbat installs it, and libgcc's add and subtract built on it.
+ // Returns 1 (cmpxchg), 2 (add), 3 (sub), 4 (a hash table's find), 5 (the loop of the transparent nodes' heapsort),
+-// 6 (memcpy), 7 and 8 (the skinning loops for two and for four streams) or 0.
++// 6 (memcpy), 7 and 8 (the skinning loops for two and for four streams), 9 (the start of that heapsort),
++// 10 and 11 (listing a piece of the city, adding it to a draw) or 0.
+ // The words must match exactly.
+ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     static constexpr std::array<u32, 8> cmpxchg{0xE1923F9F, 0xE1530000, 0x1A000002, 0xE1823F91, 0xE3530000, 0x03A00000, 0x13A00001, 0xE12FFF1E};
+@@ -174,7 +175,7 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     static constexpr std::array<u32, 28> lookup{0xE92D41F0, 0xE5925000, 0xE5917018, 0xE1A04000, 0xE5916014, 0xE1A00005, 0xE1A01007, 0xEBFDD317, 0xE7963101, 0xE0861101, 0xE3530000, 0x0A000005, 0xE5132008, 0xE1550002, 0x0A000008, 0xE5933000, 0xE3530000, 0x1AFFFFF9, 0xE0863107, 0xE5843000, 0xE7963107, 0xE1A00004, 0xE5843004, 0xE8BD81F0, 0xE5841000, 0xE1A00004, 0xE5843004, 0xE8BD81F0};
+     static constexpr std::array<u32, 6> uidivmod{0xE3510000, 0x0AFFFFD7, 0xE733F110, 0xE0610193, 0xE1A00003, 0xE12FFF1E};
+     const A32::LocationDescriptor location{descriptor};
+-    constexpr u32 any = A32::RevivalAtomics | A32::RevivalLookups | A32::RevivalSort | A32::RevivalMemcpy | A32::RevivalSkin;
++    constexpr u32 any = A32::RevivalAtomics | A32::RevivalLookups | A32::RevivalSort | A32::RevivalMemcpy | A32::RevivalSkin | A32::RevivalFarBands | A32::RevivalPieces;
+     if ((conf.revival_fast & any) == 0 || !conf.fastmem_pointer || location.TFlag() || location.EFlag()
+         || location.SingleStepping() || !fastmem_manager.SupportsFastmem() || !fastmem_manager.ShouldFastmem({descriptor, 0})) {
+         return 0;
+@@ -193,6 +194,29 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     if ((conf.revival_fast & A32::RevivalMemcpy) != 0 && first == 0xE92D4011 && word(1) == 0xE24DD01C && word(2) == 0xF5D0F000) {
+         return hash_of(pc, 199) == 0xC0F09DF421665B4D ? 6 : 0;
+     }
++    if ((conf.revival_fast & A32::RevivalFarBands) != 0 && first == 0xE92D4FF0 && word(1) == 0xE24DD0B4 && word(2) == 0xE58D002C && word(3) == 0xE2410001) {
++        return hash_of(pc, 1031) == 0xFB589612B77A56C6 ? 9 : 0;
++    }
++    if ((conf.revival_fast & A32::RevivalPieces) != 0 && word(1) != 0) {
++        const bool list = first == 0xE92D47F0 && word(1) == 0xE1A05000 && word(2) == 0xE24DD040 && word(3) == 0xE1A06001;
++        const bool draw = first == 0xE92D4FF0 && word(1) == 0xE5903130 && word(2) == 0xE24DD034 && word(3) == 0xE1A05000;
++        if (list || draw) {
++            // The game's code all this stands for: if any of it is patched one day, the shortcut goes.
++            struct Part {
++                u32 offset;
++                u32 words;
++            };
++            static constexpr std::array<Part, 21> parts{{{0x413E58, 155}, {0x4140C4, 133}, {0x3FDA08, 21}, {0x3FDA8C, 21}, {0x3FDB10, 22}, {0x402C6C, 18}, {0x402DC8, 21}, {0x74BA34, 28}, {0x8FB29C, 30}, {0x66D2A8, 26}, {0x66D478, 15}, {0x66D548, 13}, {0x668F18, 55}, {0x6A29C8, 19}, {0x3F4DD0, 14}, {0x3F66A8, 15}, {0x4073FC, 13}, {0x67116C, 8}, {0x417A88, 27}, {0x417E3C, 8}, {0x6996C0, 2}}};
++            const u32 base = pc - (list ? 0x413E58 : 0x4140C4);
++            u64 hash = 0xCBF29CE484222325;
++            for (const Part& part : parts) {
++                for (u32 i = 0; i < part.words; i++) {
++                    hash = (hash ^ conf.callbacks->MemoryReadCode(base + part.offset + i * 4).value_or(0)) * 0x100000001B3;
++                }
++            }
++            return hash == 0x6CEDBE008D9EEF6E ? (list ? 10 : 11) : 0;
++        }
++    }
+     if ((conf.revival_fast & A32::RevivalSkin) != 0) {
+         if (first == 0xE5913004 && word(1) == 0xE2467004 && word(2) == 0xE1A01006) {
+             return hash_of(pc - 0x830, 862) == 0x990B6DA87586F0E1 ? 7 : 0;
+@@ -253,6 +277,7 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+ 
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     next_intrinsic = FindIntrinsic(descriptor);
++    next_intrinsic_pc = A32::LocationDescriptor{descriptor}.PC();
+     if (next_intrinsic != 0 && next_intrinsic < 5) {  // the others go in front of the block as it was
+         // EmitA32Intrinsic does the work in front of this block, which is only the return.
+         const A32::LocationDescriptor location{descriptor};
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index d3aac08..b97c1c1 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -12,8 +12,10 @@
+ #    include <arm_neon.h>
+ #endif
+ 
++#include <algorithm>
+ #include <array>
+ #include <cstring>
++#include <tuple>
+ #include <memory>
+ #include <vector>
+ 
+@@ -926,6 +928,99 @@ done:
+     }
+ }
+ 
++// Revival: in front of the heapsort of the transparent nodes (0x48ed28 in libgl2jni.so). The city's see-through pieces are
++// sorted one by one, far ones first, and every change from one batch to another between neighbours costs a draw with all
++// its state: 846 of 953 draws looking over the city from a hill. Beyond 100 m this puts them in bands of depth, each
++// band 15 % deeper than the one before, and within a band batch by batch. It only writes new distances into the list;
++// the game's sort and its renderer, which joins neighbours of one batch, do the rest. Within a batch and band the
++// order stays far to near. Nothing nearer, and nothing but city pieces, is touched.
++static void BandFarPieces(u8* memory, const u32* guest_regs, u32 pc) {
++    struct Entry {
++        u32 node;
++        u32 piece;
++        u32 material;
++        s32 priority;
++        float distance;  // squared, in units of 1 cm
++    };
++    struct Far {
++        s32 priority;
++        u32 band;
++        u32 batch;
++        float distance;
++        u32 index;
++    };
++    constexpr u32 sort_offset = 0x48ED28;
++    constexpr u32 register_offset = 0x413E58;  // CStreamedBatchSceneNode<...>::onRegisterSceneNode
++    static const std::array<float, 48> limits = [] {
++        std::array<float, 48> result;
++        double limit = 1.0e4 * 1.0e4;  // 100 m
++        for (float& value : result) {
++            value = static_cast<float>(limit);
++            limit *= 1.15 * 1.15;
++        }
++        return result;  // the last is more than 70 km away
++    }();
++    static thread_local std::vector<Far> pieces;
++
++    const auto word = [&](u32 address) {
++        u32 value;
++        std::memcpy(&value, memory + address, 4);
++        return value;
++    };
++    const u32 base = guest_regs[0];
++    const u32 count = guest_regs[1];
++    if ((base & 3) != 0 || count < 3 || count > 100000) {
++        return;
++    }
++    Entry* const list = reinterpret_cast<Entry*>(memory + base);
++    u32 city = 0;  // the node of the city, once found
++    pieces.clear();
++    for (u32 i = 0; i < count; i++) {
++        const Entry& entry = list[i];
++        if (!(entry.distance >= limits.front() && entry.distance < limits.back())) {
++            continue;
++        }
++        if (entry.node != city) {
++            if (word(word(entry.node) + 0x10) != pc - sort_offset + register_offset) {
++                continue;
++            }
++            city = entry.node;
++        }
++        // The batch of a piece, as CStreamedBatchMesh::getBatchIdForHandle finds it.
++        const u32 table = word(city + 0x108) + 100;
++        const u32 buckets = word(table + 0x18);
++        if (buckets == 0) {
++            continue;
++        }
++        u32 node = word(word(table + 0x14) + (entry.piece % buckets) * 4);
++        while (node != 0 && word(node - 8) != entry.piece) {
++            node = word(node);
++        }
++        if (node == 0) {
++            continue;
++        }
++        const u32 band = static_cast<u32>(std::upper_bound(limits.begin(), limits.end(), entry.distance) - limits.begin()) - 1;
++        const u32 batch = word(word(node - 4) + 44) & 0xFFFF;
++        pieces.push_back({entry.priority, band, batch, entry.distance, i});
++    }
++    std::sort(pieces.begin(), pieces.end(), [](const Far& a, const Far& b) {
++        return std::tie(a.priority, a.band, a.batch, b.distance, a.index) < std::tie(b.priority, b.band, b.batch, a.distance, b.index);
++    });
++    for (size_t from = 0; from < pieces.size();) {
++        size_t to = from + 1;
++        while (to < pieces.size() && pieces[to].priority == pieces[from].priority && pieces[to].band == pieces[from].band) {
++            to++;
++        }
++        // Falling distances, all different, inside the band.
++        const float low = limits[pieces[from].band];
++        const float step = (limits[pieces[from].band + 1] - low) / static_cast<float>(to - from + 1);
++        for (size_t i = from; i < to; i++) {
++            list[pieces[i].index].distance = low + step * static_cast<float>(to - i);
++        }
++        from = to;
++    }
++}
++
+ // Revival: the vertex loops of glitch::collada::detail::CSoftwareSkinTechnique::skin at their heads, 0x7c0710 (position
+ // and normal) and 0x7c02d0 (those, tangent and binormal). Every vertex is the sum over its bones of weight * (bone
+ // matrix * vector). This does all vertices but the last, which the guest's own loop does, so that all its registers end
+@@ -1036,6 +1131,195 @@ static void SkinVertices(u8* memory, u32* regs) {
+ }
+ #endif
+ 
++// Revival: bx lr, for a host routine that did all the work of the guest function at this block.
++static void EmitGuestReturn(oaknut::CodeGenerator& code, EmitContext& ctx) {
++    constexpr size_t regs = offsetof(A32JitState, regs);
++    const A32::LocationDescriptor location{ctx.block.Location()};
++    code.LDR(W0, Xstate, regs + 14 * sizeof(u32));
++    code.MOV(Wscratch0, static_cast<u32>(location.UniqueHash() >> 32));
++    code.AND(Wscratch1, W0, 0xFFFFFFFE);
++    code.BFXIL(Wscratch0, W0, 0, 1);
++    code.STP(Wscratch1, Wscratch0, Xstate, regs + 15 * sizeof(u32));
++    EmitA32Terminal(code, ctx, IR::Term::PopRSBHint{}, location, false);
++}
++
++// Revival: CStreamedBatchSceneNode<...>::onRegisterSceneNode(piece) at 0x413e58 of libgl2jni.so and the common case of
++// its render(piece) at 0x4140c4. From a hill the first runs 12,600 times a frame, half of them for pieces that are not
++// loaded, the second 3,100 times. Both only look up tables, compute one distance and append to lists. True means done,
++// exactly as the original would have; on false nothing has been written and the original runs: the first piece of a
++// batch in a frame, a list that has to grow, a lock somebody else holds, and whatever else is out of the ordinary.
++struct CityNode {
++    u8* memory;
++
++    template<typename T = u32>
++    T Get(u32 address) const {
++        T value;
++        std::memcpy(&value, memory + address, sizeof(T));
++        return value;
++    }
++    template<typename T = u32>
++    void Set(u32 address, T value) const {
++        std::memcpy(memory + address, &value, sizeof(T));
++    }
++    // boost::unordered: address of the node's link word, or 0
++    u32 Find(u32 table, u32 key, u32 key_offset) const {
++        const u32 buckets = Get(table + 0x18);
++        if (buckets == 0) {
++            return 0;
++        }
++        u32 node = Get(Get(table + 0x14) + (key % buckets) * 4);
++        while (node != 0 && Get(node - key_offset) != key) {
++            node = Get(node);
++        }
++        return node;
++    }
++    u32 FindValue(u32 table, u32 key) const {
++        const u32 node = Find(table, key, 8);
++        return node != 0 ? Get(node - 4) : 0;
++    }
++};
++
++static bool RegisterPiece(u8* memory, u32* regs, u32 pc) {
++    const CityNode g{memory};
++    const u32 base = pc - 0x413E58;
++    const u32 self = regs[0];
++    const u32 piece = regs[1];
++    const u32 mesh = g.Get(self + 0x108);
++
++    const u32 segment = g.FindValue(mesh + 100, piece);
++    if (segment == 0) {  // not loaded
++        regs[0] = 1;
++        return true;
++    }
++    const u32 id = g.Get<u16>(segment + 44);
++    const u32 frame = g.Get(g.Get(pc + 0x78 + g.Get(pc + 0x25C)));  // ldr r3, [pc, r3] at 0x413ec8
++    const u32 batch = g.FindValue(mesh + 64, id);
++    const u32 info_node = g.Find(self + 268, id, 0x18);
++    if (batch == 0 || info_node == 0) {
++        return false;
++    }
++    const u32 info = info_node - 0x18;
++
++    // SBatch::isTransparent with CMaterial::getTechnique
++    const u32 material = g.Get(batch + 0x1C);
++    if (material == 0) {
++        return false;
++    }
++    const u32 renderer = g.Get(material + 4);
++    if (renderer == 0) {
++        return false;
++    }
++    u32 technique = g.Get<u8>(material + 8);
++    const u32 driver = g.Get(renderer + 4);
++    if (const u32 variants = g.Get(driver + 0xE8); variants != 0) {
++        const u32 manager = g.Get(driver + 0xE4);
++        u32* const lock = reinterpret_cast<u32*>(memory + g.Get(manager + 40 + 0x30));
++        u32 expected = 0;
++        if (!__atomic_compare_exchange_n(lock, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
++            return false;
++        }
++        const u32 entry = g.Get(g.Get(manager + 0x18) + g.Get<u16>(renderer + 12) * 8 + 4);
++        __atomic_store_n(lock, 0u, __ATOMIC_RELEASE);
++        const u32 first = g.Get(entry + 0x1C);
++        if (first != 0xFFFFFFFF) {
++            technique = g.Get<u8>(g.Get(variants + g.Get<u8>(material + 0x14) * 4) + technique + first);
++        }
++    }
++    const bool transparent = (g.Get(g.Get(g.Get(renderer + 0x18) + technique * 12 + 8)) >> 31) != 0;
++
++    if (!transparent) {
++        if (g.Get<u8>(self + 0x134) == 0 || g.Get(self + 0x154) != frame) {
++            return false;  // the node itself has to be listed
++        }
++    } else {
++        // CSceneManager::registerNode(self, piece, material, piece, transparent, centre, priority)
++        const u32 scene = g.Get(g.Get(self + 0xF0) + 0x2C);
++        const u32 list = scene + 132;
++        const u32 end = g.Get(list + 4);
++        if (g.Get(g.Get(scene) + 8) != base + 0x66D2A8 || g.Get<u8>(scene + 0x13C) != 0 || end == 0 || end == g.Get(list + 8)
++            || g.Get(g.Get(self) + 0xD0) != base + 0x6996C0) {
++            return false;
++        }
++        const u32 box = g.Get(segment + 8);
++        std::array<volatile float, 3> square;  // volatile: no product may be fused with a sum
++        for (u32 i = 0; i < 3; i++) {
++            const volatile float sum = g.Get<float>(box + i * 4) + g.Get<float>(box + 12 + i * 4);
++            const volatile float centre = sum * 0.5f;
++            const volatile float offset = centre - g.Get<float>(scene + 220 + i * 4);
++            square[i] = offset * offset;
++        }
++        volatile float distance = square[1] + square[0];
++        distance = distance + square[2];
++        g.Set(end, self);
++        g.Set(end + 4, piece);
++        g.Set(end + 8, material);
++        g.Set(end + 12, static_cast<u32>(static_cast<s32>(g.Get<s16>(segment + 40))));
++        g.Set<float>(end + 16, g.Get<float>(self + 0x100) + distance);
++        g.Set(list + 4, end + 20);
++    }
++
++    if (g.Get(info + 4) != frame) {
++        g.Set(info + 4, frame);
++        if (g.Get(batch + 0x54) == 0) {
++            g.Set(info + 0xC, 0);
++            g.Set(info + 0x14, 0);
++        }
++        g.Set(info + 8, 0);
++        g.Set(info + 0x10, 0);
++    }
++    g.Set<u16>(segment + 42, static_cast<u16>(frame));
++    g.Set(info + 8, g.Get(info + 8) ^ piece);
++    g.Set(info + 0x10, g.Get(info + 0x10) + 1);
++    regs[0] = 1;
++    return true;
++}
++
++static bool AddPieceToDraw(u8* memory, u32* regs, u32) {
++    const CityNode g{memory};
++    const u32 self = regs[0];
++    const u32 piece = regs[1];
++    const u32 scene = g.Get(self + 0xF0);
++    if (g.Get(self + 0x130) == 0 || piece == 0xFFFFFFFF || g.Get(scene + 0x10C) != 8 || g.Get(scene + 0xB4) != self) {
++        return false;  // the last is: another piece follows, so nothing is drawn yet
++    }
++    const u32 mesh = g.Get(self + 0x108);
++    const u32 segment = g.FindValue(mesh + 100, piece);
++    if (segment == 0) {
++        return false;
++    }
++    const u32 id = g.Get<u16>(segment + 44);
++    const u32 begin = g.Get(self + 0x13C);
++    const u32 end = g.Get(self + 0x140);
++    if ((id != g.Get(self + 0x138) && begin != end) || end == 0 || end == g.Get(self + 0x144)) {
++        return false;
++    }
++    const u32 batch = g.FindValue(mesh + 64, id);
++    if (batch == 0) {
++        return false;
++    }
++    const u32 part = g.FindValue(batch + 36, piece);
++    if (part == 0) {
++        return false;
++    }
++    g.Set(self + 0x138, id);
++    g.Set(end, piece);
++    g.Set(self + 0x140, end + 4);
++    g.Set(self + 0x148, g.Get(self + 0x148) + g.Get(part + 0x14));
++    return true;
++}
++
++static void EmitPiece(oaknut::CodeGenerator& code, EmitContext& ctx) {
++    oaknut::Label original;
++    code.MOV(X0, Xfastmem);
++    code.ADD(X1, Xstate, offsetof(A32JitState, regs));
++    code.MOV(W2, ctx.conf.intrinsic_pc);
++    code.MOV(Xscratch0, ctx.conf.intrinsic == 10 ? mcl::bit_cast<u64>(&RegisterPiece) : mcl::bit_cast<u64>(&AddPieceToDraw));
++    code.BLR(Xscratch0);
++    code.TBZ(W0, 0, original);
++    EmitGuestReturn(code, ctx);
++    code.l(original);
++}
++
+ // Revival: memcpy(r0, r1, r2) of the guest's bionic, in front of the original. Reads and writes nothing outside the two
+ // ranges. Overlapping ranges, where the order of the steps would show, and memory that cannot be reached directly are
+ // left to the original, which starts over: until the return nothing of the guest's registers has changed.
+@@ -1154,14 +1438,8 @@ static void EmitMemcpy(oaknut::CodeGenerator& code, EmitContext& ctx) {
+     guest_access();
+     code.STURB(W8, X3, -1);
+ 
+-    code.l(done);  // bx lr
+-    const A32::LocationDescriptor location{ctx.block.Location()};
+-    code.LDR(W0, Xstate, regs + 14 * sizeof(u32));
+-    code.MOV(Wscratch0, static_cast<u32>(location.UniqueHash() >> 32));
+-    code.AND(Wscratch1, W0, 0xFFFFFFFE);
+-    code.BFXIL(Wscratch0, W0, 0, 1);
+-    code.STP(Wscratch1, Wscratch0, Xstate, regs + 15 * sizeof(u32));
+-    EmitA32Terminal(code, ctx, IR::Term::PopRSBHint{}, location, false);
++    code.l(done);
++    EmitGuestReturn(code, ctx);
+     code.l(*original);
+ 
+     ctx.deferred_emits.emplace_back([&code, &ctx, accesses, original] {
+@@ -1191,16 +1469,22 @@ void EmitA32Intrinsic(oaknut::CodeGenerator& code, EmitContext& ctx) {
+         EmitMemcpy(code, ctx);
+         return;
+     }
++    if (kind >= 10) {
++        EmitPiece(code, ctx);
++        return;
++    }
+     if (kind >= 5) {
+         // Nothing is allocated yet at the start of a block, and the block itself follows as it always was.
+         code.MOV(X0, Xfastmem);
+         code.ADD(X1, Xstate, regs);
++        code.MOV(W2, ctx.conf.intrinsic_pc);
+ #if defined(__aarch64__)
+         const u64 routine = kind == 5   ? mcl::bit_cast<u64>(&SortTransparentNodes)
++                            : kind == 9 ? mcl::bit_cast<u64>(&BandFarPieces)
+                             : kind == 7 ? mcl::bit_cast<u64>(&SkinVertices<2>)
+                                         : mcl::bit_cast<u64>(&SkinVertices<4>);
+ #else
+-        const u64 routine = mcl::bit_cast<u64>(&SortTransparentNodes);
++        const u64 routine = kind == 9 ? mcl::bit_cast<u64>(&BandFarPieces) : mcl::bit_cast<u64>(&SortTransparentNodes);
+ #endif
+         code.MOV(Xscratch0, routine);
+         code.BLR(Xscratch0);
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 50cc551..f5e38cf 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -130,6 +130,8 @@ enum RevivalFast : std::uint32_t {
+     RevivalSort = 128,      ///< glitch's heapsort of the transparent nodes runs natively, see SortTransparentNodes
+     RevivalMemcpy = 256,    ///< bionic's memcpy runs as host code
+     RevivalSkin = 512,      ///< the vertex loops of glitch's CSoftwareSkinTechnique::skin run natively, see SkinVertices
++    RevivalFarBands = 1024, ///< see-through city pieces beyond 100 m are drawn band by band and batch by batch (changes the order)
++    RevivalPieces = 2048,   ///< listing a piece of the city and adding it to a running draw are native, see RegisterPiece
+     RevivalLongBlocks = 16, ///< ARM blocks run on past forward conditional branches and predicated instructions
+ };
+ 
