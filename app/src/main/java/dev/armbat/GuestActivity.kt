@@ -48,8 +48,8 @@ class GuestActivity : ComponentActivity() {
 
     private lateinit var guest: GuestLauncher
 
-    /** Controller sticks and buttons, played as touches on the game's HUD. */
-    private val gamepad = GamepadBridge { window?.decorView }
+    /** Controllers: straight into the game, and a pointer for its menus. */
+    private val gamepad by lazy { GamepadBridge(this) { guest.pressBack() } }
 
     /** The stage the boot screen shows while the archive is prepared. */
     private var stage by mutableStateOf(LaunchStage.PREPARE)
@@ -124,6 +124,7 @@ class GuestActivity : ComponentActivity() {
             android.widget.Toast.makeText(this, "Gangstar Rio build $RIO_BUILD", android.widget.Toast.LENGTH_LONG).show()
             window.decorView.postDelayed({ showDevButton() }, 1500)
             window.decorView.postDelayed({ StickOverlay.attach(this) }, 1500)
+            gamepad.start()
         }
         // A close request that reaches this activity is delivered to the host
         // of the running world (see GuestService): closing from the shade is
@@ -385,6 +386,7 @@ class GuestActivity : ComponentActivity() {
 
     override fun onPause() {
         ArmbatLog.i(TAG, "host pause")
+        gamepad.release()
         guest.pause()
         super.onPause()
     }
@@ -573,6 +575,11 @@ class GuestActivity : ComponentActivity() {
         }.onFailure { ArmbatLog.w("DevPanel", "scenarios: $it") }
     }
 
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        gamepad.onTouch()
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
         if (gamepad.onMotion(ev)) return true
         return super.dispatchGenericMotionEvent(ev)
@@ -580,15 +587,7 @@ class GuestActivity : ComponentActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         devPanelKey(event)
-        if (event.isFromSource(android.view.InputDevice.SOURCE_GAMEPAD) ||
-            event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)
-        ) {
-            if (gamepad.onKey(event)) return true
-            if (event.keyCode == KeyEvent.KEYCODE_BUTTON_START || event.keyCode == KeyEvent.KEYCODE_BUTTON_B) {
-                // Start/B open the game's pause menu / go back, like the back key.
-                return super.dispatchKeyEvent(KeyEvent(event.action, KeyEvent.KEYCODE_BACK))
-            }
-        }
+        if (gamepad.onKey(event)) return true
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN) {
                 backKeyDelivered = guest.pressBack()
@@ -742,4 +741,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 52
+private const val RIO_BUILD = 53

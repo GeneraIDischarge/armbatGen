@@ -1,197 +1,338 @@
 package dev.armbat
 
+import android.app.Activity
+import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.hardware.input.InputManager
 import android.os.SystemClock
 import android.view.Choreographer
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
+import java.io.File
 import kotlin.math.abs
+import kotlin.math.sqrt
 
 /**
- * Plays a touch-only game with a controller by turning the controller into
- * touches on the game's own on-screen controls.
+ * Controllers for Gangstar Rio: Xbox, PlayStation, Switch and plain Bluetooth or
+ * USB pads, and handhelds with a pad built in.
  *
- * - Left stick: holds a finger on the movement stick and pushes it.
- * - Right stick: drags a finger across the look area, re-centring it before it
- *   reaches an edge.
- * - Buttons: taps at fixed points of the HUD (fractions of the screen).
+ * In play the sticks, triggers and buttons go straight into the game (see
+ * tools/pad): analog walking, steering, gas and camera. The touch buttons are
+ * hidden from the moment a pad is connected or used until the screen is touched.
+ * In menus the left stick or the d-pad moves a pointer, A taps, B goes back and
+ * the right stick scrolls.
  *
- * All synthetic fingers share one event stream (pointer ids 20+), sent through
- * the window like a real touch, so the container maps them like any other.
+ * Switched off by a file named rio_pad_off in the app's files folder.
  */
-class GamepadBridge(private val target: () -> View?) {
+class GamepadBridge(private val activity: Activity, private val back: () -> Boolean) {
 
-    /** HUD points for buttons, as fractions of the screen. */
-    private val buttons = mapOf(
-        KeyEvent.KEYCODE_BUTTON_A to floatArrayOf(0.865f, 0.920f),   // run / sprint
-        KeyEvent.KEYCODE_BUTTON_R1 to floatArrayOf(0.952f, 0.877f),  // aim / target
-        KeyEvent.KEYCODE_BUTTON_R2 to floatArrayOf(0.952f, 0.877f),
-        KeyEvent.KEYCODE_BUTTON_X to floatArrayOf(0.952f, 0.700f),   // action (enter car / pick up)
-        KeyEvent.KEYCODE_BUTTON_Y to floatArrayOf(0.865f, 0.700f),
-        KeyEvent.KEYCODE_BUTTON_L1 to floatArrayOf(0.050f, 0.090f),  // minimap / map
+    private companion object {
+        const val A = 1; const val B = 2; const val X = 4; const val Y = 8
+        const val LB = 16; const val RB = 32; const val L3 = 64; const val R3 = 128
+        const val UP = 256; const val DOWN = 512; const val LEFT = 1024; const val RIGHT = 2048
+        const val SELECT = 4096
+        const val START = 1 shl 16; const val L2 = 1 shl 17; const val R2 = 1 shl 18
+        const val DPAD = UP or DOWN or LEFT or RIGHT
+        const val TURN = 200f      // degrees a second at full stick, sideways
+        const val TILT = 105f      // and up and down
+    }
+
+    private val off by lazy { File(activity.filesDir, "rio_pad_off").exists() }
+    private var on = false
+    private var play = 0
+    private var keys = 0
+    private var hat = 0
+    private var lx = 0f; private var ly = 0f; private var rx = 0f; private var ry = 0f
+    private var lt = 0f; private var rt = 0f
+    private var ticking = false
+    private var lastTick = 0L
+
+    private val codes = mapOf(
+        KeyEvent.KEYCODE_BUTTON_A to A, KeyEvent.KEYCODE_BUTTON_B to B,
+        KeyEvent.KEYCODE_BUTTON_X to X, KeyEvent.KEYCODE_BUTTON_Y to Y,
+        KeyEvent.KEYCODE_BUTTON_L1 to LB, KeyEvent.KEYCODE_BUTTON_R1 to RB,
+        KeyEvent.KEYCODE_BUTTON_L2 to L2, KeyEvent.KEYCODE_BUTTON_R2 to R2,
+        KeyEvent.KEYCODE_BUTTON_THUMBL to L3, KeyEvent.KEYCODE_BUTTON_THUMBR to R3,
+        KeyEvent.KEYCODE_BUTTON_SELECT to SELECT, KeyEvent.KEYCODE_BUTTON_START to START,
+        KeyEvent.KEYCODE_BUTTON_MODE to START, KeyEvent.KEYCODE_MENU to START,
+        KeyEvent.KEYCODE_DPAD_UP to UP, KeyEvent.KEYCODE_DPAD_DOWN to DOWN,
+        KeyEvent.KEYCODE_DPAD_LEFT to LEFT, KeyEvent.KEYCODE_DPAD_RIGHT to RIGHT,
+        KeyEvent.KEYCODE_DPAD_CENTER to A, KeyEvent.KEYCODE_BACK to B,
+        // Pads Android has no layout for number their buttons in the DirectInput order.
+        KeyEvent.KEYCODE_BUTTON_1 to X, KeyEvent.KEYCODE_BUTTON_2 to A,
+        KeyEvent.KEYCODE_BUTTON_3 to B, KeyEvent.KEYCODE_BUTTON_4 to Y,
+        KeyEvent.KEYCODE_BUTTON_5 to LB, KeyEvent.KEYCODE_BUTTON_6 to RB,
+        KeyEvent.KEYCODE_BUTTON_7 to L2, KeyEvent.KEYCODE_BUTTON_8 to R2,
+        KeyEvent.KEYCODE_BUTTON_9 to SELECT, KeyEvent.KEYCODE_BUTTON_10 to START,
+        KeyEvent.KEYCODE_BUTTON_11 to L3, KeyEvent.KEYCODE_BUTTON_12 to R3,
     )
 
-    private val stickCentre = floatArrayOf(0.115f, 0.80f)
-    private val stickRadius = 0.075f
-    private val lookStart = floatArrayOf(0.72f, 0.50f)
-    private val lookSpeed = 0.020f
+    private fun isPad(device: InputDevice?): Boolean = device != null && !device.isVirtual &&
+        (device.supportsSource(InputDevice.SOURCE_GAMEPAD) || device.supportsSource(InputDevice.SOURCE_JOYSTICK))
 
-    private var lx = 0f
-    private var ly = 0f
-    private var rx = 0f
-    private var ry = 0f
+    // ---- coming and going ----
 
-    private class Finger(var x: Float, var y: Float)
+    private val devices = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(id: Int) {
+            val device = InputDevice.getDevice(id)
+            if (isPad(device) && device!!.isExternal) {
+                ArmbatLog.i("RioPad", "connected: ${device.name} (${device.vendorId}:${device.productId})")
+                use()
+            }
+        }
+        override fun onInputDeviceChanged(id: Int) = Unit
+        override fun onInputDeviceRemoved(id: Int) {
+            if (on && InputDevice.getDeviceIds().none { isPad(InputDevice.getDevice(it)) }) {
+                ArmbatLog.i("RioPad", "disconnected")
+                leave()
+            }
+        }
+    }
 
-    /** Active synthetic fingers by pointer id, in fractions of the screen. */
-    private val fingers = LinkedHashMap<Int, Finger>()
-    private var downTime = 0L
-    private var ticking = false
+    fun start() {
+        if (off) return
+        activity.getSystemService(InputManager::class.java)?.registerInputDeviceListener(devices, null)
+        InputDevice.getDeviceIds().forEach { devices.onInputDeviceAdded(it) }
+    }
 
-    private val ID_MOVE = 20
-    private val ID_LOOK = 21
-    private var nextTapId = 22
+    private fun use() {
+        if (off) return
+        on = true
+        push()
+        schedule()
+    }
+
+    /** The touch buttons come back. */
+    private fun leave() {
+        release()
+        on = false
+        push()
+        pointer?.visibility = View.GONE
+    }
+
+    /** Lets go of everything, for when the game leaves the screen. */
+    fun release() {
+        keys = 0; hat = 0
+        lx = 0f; ly = 0f; rx = 0f; ry = 0f; lt = 0f; rt = 0f
+        lift()
+        if (on) push()
+    }
+
+    /** A touch by a real finger. */
+    fun onTouch() {
+        if (on && !sending) leave()
+    }
+
+    // ---- what the pad does ----
 
     fun onMotion(ev: MotionEvent): Boolean {
-        val joystick = ev.isFromSource(InputDevice.SOURCE_JOYSTICK) ||
-            ev.isFromSource(InputDevice.SOURCE_GAMEPAD)
-        if (!joystick || ev.actionMasked != MotionEvent.ACTION_MOVE) return false
-        lx = dead(ev.getAxisValue(MotionEvent.AXIS_X))
-        ly = dead(ev.getAxisValue(MotionEvent.AXIS_Y))
-        rx = dead(ev.getAxisValue(MotionEvent.AXIS_Z))
-        ry = dead(ev.getAxisValue(MotionEvent.AXIS_RZ))
-        // Triggers as buttons on pads that report them only as axes.
-        val rt = maxOf(ev.getAxisValue(MotionEvent.AXIS_RTRIGGER), ev.getAxisValue(MotionEvent.AXIS_GAS))
-        trigger(KeyEvent.KEYCODE_BUTTON_R2, rt > 0.5f)
-        schedule()
+        if (off || !ev.isFromSource(InputDevice.SOURCE_CLASS_JOYSTICK) || ev.actionMasked != MotionEvent.ACTION_MOVE) return false
+        val device = ev.device
+        fun has(axis: Int) = device?.getMotionRange(axis, ev.source) != null
+        stick(ev.getAxisValue(MotionEvent.AXIS_X), ev.getAxisValue(MotionEvent.AXIS_Y)) { x, y -> lx = x; ly = y }
+        val named = has(MotionEvent.AXIS_LTRIGGER) || has(MotionEvent.AXIS_BRAKE) || has(MotionEvent.AXIS_GAS)
+        var left = maxOf(ev.getAxisValue(MotionEvent.AXIS_LTRIGGER), ev.getAxisValue(MotionEvent.AXIS_BRAKE))
+        var right = maxOf(ev.getAxisValue(MotionEvent.AXIS_RTRIGGER), ev.getAxisValue(MotionEvent.AXIS_GAS))
+        if (!has(MotionEvent.AXIS_Z) && has(MotionEvent.AXIS_RX)) {
+            look(ev.getAxisValue(MotionEvent.AXIS_RX), ev.getAxisValue(MotionEvent.AXIS_RY))
+        } else {
+            look(ev.getAxisValue(MotionEvent.AXIS_Z), ev.getAxisValue(MotionEvent.AXIS_RZ))
+            // Some pads have their triggers on RX and RY, resting at -1.
+            if (!named && has(MotionEvent.AXIS_RX) && has(MotionEvent.AXIS_RY)) {
+                val low = device?.getMotionRange(MotionEvent.AXIS_RX, ev.source)?.min ?: 0f
+                fun level(v: Float) = if (low < -0.5f) (if (v == 0f) 0f else (v + 1f) / 2f) else v
+                left = level(ev.getAxisValue(MotionEvent.AXIS_RX))
+                right = level(ev.getAxisValue(MotionEvent.AXIS_RY))
+            }
+        }
+        lt = if (left < 0.06f) 0f else left.coerceAtMost(1f)
+        rt = if (right < 0.06f) 0f else right.coerceAtMost(1f)
+        val hx = ev.getAxisValue(MotionEvent.AXIS_HAT_X)
+        val hy = ev.getAxisValue(MotionEvent.AXIS_HAT_Y)
+        val before = all()
+        hat = (if (hx < -0.5f) LEFT else if (hx > 0.5f) RIGHT else 0) or (if (hy < -0.5f) UP else if (hy > 0.5f) DOWN else 0)
+        if (!on && (lx != 0f || ly != 0f || rx != 0f || ry != 0f || lt > 0.2f || rt > 0.2f || hat != 0)) use()
+        changed(before)
         return true
     }
 
     fun onKey(event: KeyEvent): Boolean {
-        val point = buttons[event.keyCode]
-        if (point == null) {
-            return false
-        }
+        if (off || !isPad(event.device)) return false
+        // Volume and power keys of a handheld share the pad's device on some models.
+        val bit = codes[event.keyCode] ?: return false
+        if (event.keyCode == KeyEvent.KEYCODE_BACK && !event.isFromSource(InputDevice.SOURCE_GAMEPAD)) return false
         if (event.repeatCount != 0) return true
-        trigger(event.keyCode, event.action == KeyEvent.ACTION_DOWN)
+        if (!on) use()
+        val before = all()
+        keys = if (event.action == KeyEvent.ACTION_DOWN) keys or bit else keys and bit.inv()
+        changed(before)
         return true
     }
 
-    private val held = HashMap<Int, Int>()
+    /** Buttons that are down, the triggers counted as buttons too. */
+    private fun all(): Int = keys or hat or (if (lt > 0.4f) L2 else 0) or (if (rt > 0.4f) R2 else 0)
 
-    private fun trigger(code: Int, down: Boolean) {
-        val point = buttons[code] ?: return
-        val id = held[code]
-        if (down && id == null) {
-            val newId = nextTapId++
-            if (nextTapId > 60) nextTapId = 22
-            held[code] = newId
-            press(newId, point[0], point[1])
-        } else if (!down && id != null) {
-            held.remove(code)
-            release(id)
+    private fun changed(before: Int) {
+        val now = all()
+        val pressed = now and before.inv()
+        val released = before and now.inv()
+        if (pressed and START != 0) back()
+        if (play and 1 == 0) {
+            if (pressed and B != 0) back()
+            if (pressed and A != 0) touch(px, py)
+            if (released and A != 0) lift()
+        } else if (play and 6 == 0) {
+            // Aim: a short tap on what is in the middle of the picture locks on or lets go.
+            if (pressed and L2 != 0) touch(0.5f, 0.44f)
+            if (released and L2 != 0) lift()
+        }
+        push()
+        schedule()
+    }
+
+    private fun stick(x: Float, y: Float, set: (Float, Float) -> Unit) {
+        val m = sqrt(x * x + y * y)
+        if (m < 0.16f) return set(0f, 0f)
+        val k = ((m - 0.16f) / 0.80f).coerceAtMost(1f) / m
+        set(x * k, y * k)
+    }
+
+    private fun look(x: Float, y: Float) = stick(x, y) { a, b ->
+        val m = sqrt(a * a + b * b)      // fine near the middle, fast at the edge
+        rx = a * (0.35f + 0.65f * m); ry = b * (0.35f + 0.65f * m)
+    }
+
+    private fun push() {
+        // Digital triggers count in full.
+        val gas = if (keys and R2 != 0 && rt == 0f) 1f else rt
+        val brake = if (keys and L2 != 0 && lt == 0f) 1f else lt
+        play = runCatching {
+            GuestNatives.rioPad(on, lx, ly, rx * TURN, ry * TILT, brake, gas, (keys or hat) and 0x1fff)
+        }.getOrDefault(play)
+    }
+
+    // ---- the pointer in menus ----
+
+    private var px = 0.5f
+    private var py = 0.5f
+    private var pointer: PointerView? = null
+    private var scrolling = false
+
+    private class PointerView(context: Context) : View(context) {
+        private val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xD0FFD000.toInt() }
+        private val rim = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK; style = Paint.Style.STROKE; strokeWidth = 2f * resources.displayMetrics.density
+        }
+        override fun onDraw(canvas: Canvas) {
+            val r = width / 2f
+            canvas.drawCircle(r, r, r * 0.62f, fill)
+            canvas.drawCircle(r, r, r * 0.62f, rim)
         }
     }
 
-    private fun dead(v: Float) = if (abs(v) < 0.15f) 0f else v
+    private fun showPointer(root: View) {
+        val size = (26 * root.resources.displayMetrics.density).toInt()
+        val view = pointer ?: PointerView(activity).also {
+            it.isClickable = false
+            activity.addContentView(it, ViewGroup.LayoutParams(size, size))
+            it.elevation = 100f
+            pointer = it
+        }
+        view.visibility = View.VISIBLE
+        view.translationX = px * root.width - size / 2f
+        view.translationY = py * root.height - size / 2f
+    }
 
     private fun schedule() {
-        if (ticking) return
+        if (ticking || !on) return
         ticking = true
+        lastTick = 0L
         Choreographer.getInstance().postFrameCallback(frame)
     }
 
     private val frame = object : Choreographer.FrameCallback {
-        override fun doFrame(frameTimeNanos: Long) {
-            ticking = false
-            step()
-            if (lx != 0f || ly != 0f || rx != 0f || ry != 0f) schedule()
-        }
-    }
-
-    private fun step() {
-        // Movement: a finger held on the stick, pushed by the left stick.
-        if (lx != 0f || ly != 0f) {
-            val x = stickCentre[0] + lx * stickRadius
-            val y = stickCentre[1] + ly * stickRadius * 1.6f
-            if (fingers.containsKey(ID_MOVE)) move(ID_MOVE, x, y) else {
-                press(ID_MOVE, stickCentre[0], stickCentre[1])
-                move(ID_MOVE, x, y)
-            }
-        } else if (fingers.containsKey(ID_MOVE)) {
-            release(ID_MOVE)
-        }
-        // Look: a finger dragged by the right stick, re-centred near the edges.
-        if (rx != 0f || ry != 0f) {
-            val f = fingers[ID_LOOK]
-            if (f == null) {
-                press(ID_LOOK, lookStart[0], lookStart[1])
-            } else {
-                val x = f.x + rx * lookSpeed
-                val y = f.y + ry * lookSpeed * 1.6f
-                if (x < 0.50f || x > 0.98f || y < 0.05f || y > 0.95f) {
-                    release(ID_LOOK)
-                    press(ID_LOOK, lookStart[0], lookStart[1])
+        override fun doFrame(now: Long) {
+            if (!on) { ticking = false; return }
+            val dt = if (lastTick == 0L) 0f else ((now - lastTick) / 1e9f).coerceAtMost(0.05f)
+            lastTick = now
+            val was = play
+            push()
+            val root = activity.window?.decorView
+            if (root != null && root.width > 0) {
+                if (play and 1 == 0) {
+                    if (was and 1 != 0) lift()
+                    menu(root, dt)
                 } else {
-                    move(ID_LOOK, x, y)
+                    if (was and 1 == 0) { lift(); scrolling = false }
+                    pointer?.visibility = View.GONE
                 }
             }
-        } else if (fingers.containsKey(ID_LOOK)) {
-            release(ID_LOOK)
+            // Runs while a pad is in use: it is also how a menu opening is noticed.
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
-    private fun press(id: Int, x: Float, y: Float) {
-        val first = fingers.isEmpty()
-        fingers[id] = Finger(x, y)
-        if (first) downTime = SystemClock.uptimeMillis()
-        send(
-            if (first) MotionEvent.ACTION_DOWN
-            else MotionEvent.ACTION_POINTER_DOWN or (fingers.keys.indexOf(id) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-        )
+    private fun menu(root: View, dt: Float) {
+        val held = keys or hat
+        var dx = lx * sqrt(abs(lx)) ; var dy = ly * sqrt(abs(ly))
+        if (held and DPAD != 0) {
+            if (held and LEFT != 0) dx = -0.45f
+            if (held and RIGHT != 0) dx = 0.45f
+            if (held and UP != 0) dy = -0.45f
+            if (held and DOWN != 0) dy = 0.45f
+        }
+        if (dx != 0f || dy != 0f) {
+            px = (px + dx * dt * 0.75f).coerceIn(0.01f, 0.99f)
+            py = (py + dy * dt * 0.75f * root.width / root.height).coerceIn(0.01f, 0.99f)
+            if (finger != null && !scrolling) move(px, py)
+        }
+        showPointer(root)
+        if (rx != 0f || ry != 0f) {
+            val f = finger
+            if (f == null) { scrolling = true; touch(px, py) } else if (scrolling) {
+                val x = f[0] - rx * dt * 0.9f
+                val y = f[1] - ry * dt * 0.9f * root.width / root.height
+                if (x < 0.02f || x > 0.98f || y < 0.02f || y > 0.98f) lift() else move(x, y)
+            }
+        } else if (scrolling) { scrolling = false; lift() }
     }
 
-    private fun move(id: Int, x: Float, y: Float) {
-        val f = fingers[id] ?: return
-        f.x = x
-        f.y = y
-        send(MotionEvent.ACTION_MOVE)
+    // ---- one finger, sent through the window like a real touch ----
+
+    private var finger: FloatArray? = null
+    private var downTime = 0L
+    private var sending = false
+
+    private fun touch(x: Float, y: Float) {
+        if (finger != null) lift()
+        finger = floatArrayOf(x, y)
+        downTime = SystemClock.uptimeMillis()
+        send(MotionEvent.ACTION_DOWN)
     }
 
-    private fun release(id: Int) {
-        if (!fingers.containsKey(id)) return
-        val last = fingers.size == 1
-        send(
-            if (last) MotionEvent.ACTION_UP
-            else MotionEvent.ACTION_POINTER_UP or (fingers.keys.indexOf(id) shl MotionEvent.ACTION_POINTER_INDEX_SHIFT),
-        )
-        fingers.remove(id)
+    private fun move(x: Float, y: Float) {
+        finger?.let { it[0] = x; it[1] = y; send(MotionEvent.ACTION_MOVE) }
+    }
+
+    private fun lift() {
+        if (finger == null) return
+        send(MotionEvent.ACTION_UP)
+        finger = null
     }
 
     private fun send(action: Int) {
-        val view = target() ?: return
-        val w = view.width.toFloat()
-        val h = view.height.toFloat()
-        if (w <= 0f || h <= 0f || fingers.isEmpty()) return
-        val count = fingers.size
-        val props = Array(count) { MotionEvent.PointerProperties() }
-        val coords = Array(count) { MotionEvent.PointerCoords() }
-        var i = 0
-        for ((id, f) in fingers) {
-            props[i].id = id
-            props[i].toolType = MotionEvent.TOOL_TYPE_FINGER
-            coords[i].x = f.x * w
-            coords[i].y = f.y * h
-            coords[i].pressure = 1f
-            coords[i].size = 0.1f
-            i++
-        }
-        val ev = MotionEvent.obtain(
-            downTime, SystemClock.uptimeMillis(), action, count, props, coords,
-            0, 0, 1f, 1f, 0, 0, InputDevice.SOURCE_TOUCHSCREEN, 0,
-        )
-        runCatching { view.dispatchTouchEvent(ev) }
+        val f = finger ?: return
+        val root = activity.window?.decorView ?: return
+        val ev = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), action, f[0] * root.width, f[1] * root.height, 0)
+        ev.source = InputDevice.SOURCE_TOUCHSCREEN
+        sending = true
+        runCatching { root.dispatchTouchEvent(ev) }
+        sending = false
         ev.recycle()
     }
 }

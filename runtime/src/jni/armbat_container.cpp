@@ -1368,6 +1368,8 @@ std::uint32_t RioOnFootBeat();
 std::uint32_t RioVehicle();
 std::uint32_t RioVehicleBeat();
 int RioStickRadius();
+std::uint32_t RioPad(bool on, float lx, float ly, float rx, float ry, float lt, float rt,
+                     std::uint32_t keys);
 }
 namespace {
 std::atomic<armbat::A32Machine*> g_present_machine{nullptr};
@@ -1409,6 +1411,16 @@ Java_dev_armbat_GuestNatives_rioVehicleBeat(JNIEnv* /*env*/, jobject /*self*/) {
 extern "C" JNIEXPORT jint JNICALL
 Java_dev_armbat_GuestNatives_rioStickRadius(JNIEnv* /*env*/, jobject /*self*/) {
     return static_cast<jint>(armbat::RioStickRadius());
+}
+
+// The controller: its state for the game's next frame, and back what the game is
+// doing (1 = in play, 2 = in a vehicle, 4 = flying, 0 = menus).
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_rioPad(JNIEnv* /*env*/, jobject /*self*/, jboolean on, jfloat lx,
+                                    jfloat ly, jfloat rx, jfloat ry, jfloat lt, jfloat rt,
+                                    jint keys) {
+    return static_cast<jint>(armbat::RioPad(on == JNI_TRUE, lx, ly, rx, ry, lt, rt,
+                                            static_cast<std::uint32_t>(keys)));
 }
 
 // Revival hitch profiler: called from a watchdog while a frame is overdue.

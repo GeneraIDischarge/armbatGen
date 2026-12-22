@@ -2249,6 +2249,36 @@ void RioDrawReport(int frames) {
 int RioStickRadius() { return rio_stick_radius.load(std::memory_order_relaxed); }
 A32Machine* RioRenderMachine() { return rio_render_machine.load(std::memory_order_relaxed); }
 
+// ---- revival: the controller ----------------------------------------------
+// The app writes the state of the pad here; the game asks for it once a frame
+// (glPixelStorei 0x52490006 with the address of twelve words, see tools/pad).
+struct RioPadState {
+    std::atomic<std::uint32_t> on{0}, keys{0}, play{0};
+    std::atomic<float> lx{0}, ly{0}, rx{0}, ry{0}, lt{0}, rt{0};
+};
+RioPadState rio_pad;
+std::uint32_t RioPad(bool on, float lx, float ly, float rx, float ry, float lt, float rt,
+                     std::uint32_t keys) {
+    rio_pad.lx = lx; rio_pad.ly = ly; rio_pad.rx = rx; rio_pad.ry = ry;
+    rio_pad.lt = lt; rio_pad.rt = rt; rio_pad.keys = keys; rio_pad.on = on ? 1u : 0u;
+    return rio_pad.play.load(std::memory_order_relaxed);
+}
+void RioPadFrame(std::byte* raw) {
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.05f);
+    last = now;
+    std::uint32_t play = 0;
+    std::memcpy(&play, raw, 4);
+    rio_pad.play.store(play, std::memory_order_relaxed);
+    const std::uint32_t on = rio_pad.on, keys = rio_pad.keys;
+    const float v[6] = {rio_pad.lx, rio_pad.ly, rio_pad.rx * dt, rio_pad.ry * dt,
+                        rio_pad.lt, rio_pad.rt};   // the right stick comes in degrees a second
+    std::memcpy(raw + 4, &on, 4);
+    std::memcpy(raw + 8, v, sizeof(v));
+    std::memcpy(raw + 32, &keys, 4);
+}
+
 // ---- revival: the game clock survives a restart ---------------------------
 // The game starts every launch at 07:30 and a day takes over an hour, so night
 // was never reached in short sessions. The clock is written to the app's files
@@ -3062,6 +3092,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 std::memcpy(raw, &value, 8);
             }
             ARMBAT_LOG_INFO("RioClock", "restore %.2f h", saved / 3600000.0);
+            return;
+        }
+        if (call.Arg(0) == 0x52490006u) {
+            std::byte* raw = call.Mapped(call.Arg(1), 36);
+            if (raw != nullptr) RioPadFrame(raw);
             return;
         }
         if (call.Arg(0) == 0x52490003u) {

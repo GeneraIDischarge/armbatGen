@@ -340,6 +340,14 @@ internal object GuestNatives {
     external fun rioStickRadius(): Int
 
     /**
+     * Gangstar Rio: the controller's state for the next frame (the right stick in degrees a
+     * second). Returns what the game is doing: 1 in play, 2 in a vehicle, 4 flying, 0 menus.
+     */
+    external fun rioPad(
+        on: Boolean, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float, keys: Int,
+    ): Int
+
+    /**
      * Sets the guest Activity's mUiThread, which Activity.attach() normally does.
      * The platform denies this application's classes the reflection that field
      * needs, so native code writes it from a thread without Java frames there.
