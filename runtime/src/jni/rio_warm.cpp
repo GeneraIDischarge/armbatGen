@@ -126,11 +126,14 @@ void RioWarmFrame(A32Machine* machine) {
                 const std::uint32_t shift = game.base - saved.base;
                 while (pending.size() < kMaxBlocks && std::fread(&block, sizeof(block), 1, f) == 1) {
                     const auto pc = static_cast<std::uint32_t>(block);
-                    const bool inside = pc >= saved.base && pc < saved.end;
-                    if (shift != 0 && !inside) {
-                        continue;  // another library: it may have moved by any amount
+                    if (pc < saved.base || pc >= saved.end) {
+                        // Another library. It can sit somewhere else in every
+                        // launch, also when the game itself did not move, and
+                        // the code hash does not cover it: translating what is
+                        // there now aborted the process (22 Dec 00:20:36).
+                        continue;
                     }
-                    block = (block & 0xffffffff00000000ull) | (inside ? pc + shift : pc);
+                    block = (block & 0xffffffff00000000ull) | (pc + shift);
                     if (known.insert(block).second) {
                         pending.push_back(block);
                     }
@@ -194,6 +197,10 @@ void RioWarmFrame(A32Machine* machine) {
     collect = now;
     std::vector<std::uint64_t> fresh;
     for (const std::uint64_t block : machine->Translated()) {
+        const auto pc = static_cast<std::uint32_t>(block);
+        if (pc < header.base || pc >= header.end) {
+            continue;  // only the game's own code is the same in the next launch
+        }
         if (known.size() < kMaxBlocks && known.insert(block).second) {
             fresh.push_back(block);
         }
