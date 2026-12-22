@@ -2570,12 +2570,46 @@ struct Program {
     unsigned int id = 0;
     int location = -1;
     unsigned int hidden = 0;   // index of the uniform that the engine must not see
+    bool lamp = false;
 };
 std::vector<Program> programs;
-float light[3] = {1.0f, 1.0f, 1.0f};
+float light[4] = {1.0f, 1.0f, 1.0f, 0.0f};   // sea r g b, lamps
+constexpr const char* kLamp = "rioLamp";
 constexpr const char* kMark = "rioSeaLight";
 
+// Streets and houses: the painted night light holds lamplight (orange) and
+// moonlight (blue) in one picture, and the night's darkening took both down.
+// The orange part is lifted again, its weak edges most, so that a lamp lights
+// the road and not a spot; windows that glow by themselves glow at night.
+bool PatchLamps(std::string& source) {
+    const std::string end = "color.rgb *= lmcolor;";
+    const std::size_t at = source.find(end);
+    const std::size_t main = source.find("void main()");
+    if (at == std::string::npos || main == std::string::npos || main > at ||
+        source.find(kLamp) != std::string::npos ||
+        source.find("texture2D(LightMapSampler, vTexCoord1).rgb * lmpercentage0") ==
+            std::string::npos) {
+        return false;
+    }
+    const bool two = source.find("lmpercentage1") != std::string::npos;
+    std::string add = "color.rgb *= lmcolor + ";
+    add += two ? "mix(rioGlow(texture2D(LightMapSampler_alpha, vTexCoord1).rgb), "
+                 "rioGlow(texture2D(LightMapSampler, vTexCoord1).rgb), "
+                 "clamp(lmpercentage0.g / (lmpercentage0.g + lmpercentage1.g + 0.001), 0.0, 1.0));"
+               : "rioGlow(texture2D(LightMapSampler, vTexCoord1).rgb);";
+    if (two) add += "\n#ifdef CM\n\tcolor.rgb += Diffuse.rgb * NightColor * rioLamp * 0.8;\n#endif\n";
+    source.replace(at, end.size(), add);
+    source.insert(main,
+                  "uniform mediump float rioLamp;\n"
+                  "mediump vec3 rioGlow(mediump vec3 c) {\n"
+                  "  mediump float w = clamp((c.r - c.b) * 3.0, 0.0, 1.0);\n"
+                  "  return (sqrt(c) * 0.55 + c * 0.45) * vec3(0.95, 0.8, 0.57) * (w * (2.0 - w) * rioLamp);\n"
+                  "}\n");
+    return true;
+}
+
 bool Patch(std::string& source) {
+    if (PatchLamps(source)) return true;
     const std::size_t main = source.find("void main()");
     if (main == std::string::npos ||
         source.find("texture2D(Diffuse, vCoord0)") == std::string::npos ||
@@ -2614,6 +2648,10 @@ void Linked(unsigned int id) {
     Program program;
     program.id = id;
     program.location = location(id, kMark);
+    if (program.location < 0) {
+        program.location = location(id, kLamp);
+        program.lamp = true;
+    }
     if (program.location < 0) return;
     int count = 0;
     get_program(id, 0x8b86 /* GL_ACTIVE_UNIFORMS */, &count);
@@ -2622,10 +2660,11 @@ void Linked(unsigned int id) {
         int size = 0;
         unsigned int type = 0;
         active(id, static_cast<unsigned int>(i), sizeof(name), nullptr, &size, &type, name);
-        if (std::strcmp(name, kMark) == 0) {
+        if (std::strcmp(name, program.lamp ? kLamp : kMark) == 0) {
             program.hidden = static_cast<unsigned int>(i);
             programs.push_back(program);
-            ARMBAT_LOG_INFO("Armbat", "sea: night light in program %u", id);
+            ARMBAT_LOG_INFO("Armbat", "%s: night light in program %u",
+                            program.lamp ? "lamps" : "sea", id);
             return;
         }
     }
@@ -2636,6 +2675,11 @@ void Used(unsigned int id) {
     const Program* program = Find(id);
     if (program == nullptr) return;
     static const auto set = Gl<void (*)(int, float, float, float)>("glUniform3f");
+    if (program->lamp) {
+        static const auto one = Gl<void (*)(int, float)>("glUniform1f");
+        if (one != nullptr) one(program->location, light[3]);
+        return;
+    }
     if (set != nullptr) set(program->location, light[0], light[1], light[2]);
 }
 
@@ -4055,7 +4099,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             for (const unsigned int shader : rio_shader_cache::attached[call.Arg(0)]) {
                 const auto found = rio_shader_cache::sources.find(shader);
                 sea = sea || (found != rio_shader_cache::sources.end() &&
-                              found->second.find(rio_sea::kMark) != std::string::npos);
+                              (found->second.find(rio_sea::kMark) != std::string::npos ||
+                               found->second.find(rio_sea::kLamp) != std::string::npos));
             }
         }
         if (sea) rio_sea::Linked(call.Arg(0));
