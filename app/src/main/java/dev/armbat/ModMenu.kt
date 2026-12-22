@@ -48,6 +48,12 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         const val GOD = 1; const val AMMO = 2; const val CASH = 4; const val LOCKW = 8; const val NOCOPS = 16; const val TOUGH = 32
         const val NITRO = 64; const val STOP = 128; const val FREECAM = 256; const val NOHUD = 512; const val HIDDEN = 1024
         const val FROZEN = 2048; const val FPS = 4096; const val GUARDGOD = 8192
+        const val NOCLIP = 1 shl 14; const val FIELD = 1 shl 15; const val AURA = 1 shl 16; const val TURBO = 1 shl 17
+        const val EMPTY = 1 shl 18; const val BOMBS = 1 shl 19
+        // What a person is told to be (enum in mod.c).
+        const val PLAIN = 0; const val FRIEND = 1; const val ENEMY = 2; const val SCARED = 3; const val ZOMBIE = 4; const val DOWN = 5
+        const val FIRE = 6; const val DEAD = 7; const val GIANT = 8; const val TINY = 9; const val USUAL = 10; const val RIOT = 20
+        val KEEP = setOf("Max bodyguards", "They are", "Armed with", "How many", "Fly speed")
         const val GREEN = 0xFF22C51E.toInt(); const val PANEL = 0xE6000000.toInt(); const val DARK = 0xFF101010.toInt()
         const val DIM = 0xFF9A9A9A.toInt(); const val RED = 0xFFFF3B30.toInt()
     }
@@ -69,6 +75,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     private var move = floatArrayOf(0f, 0f, 0f); private var look = floatArrayOf(0f, 0f)
     private val picked = HashMap<String, Int>()
     private var guardLimit = 6
+    private var mood = PLAIN.toFloat(); private var gun = 0; private var crowd = 1; private var flySpeed = 2500f
     private var savedOnce = false
     private var confirming: Item? = null
     private var confirmName = ""
@@ -175,6 +182,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         push()
         badge()
         if (bit == FREECAM) if (set) openCamera() else closeCamera()
+        if (bit == NOCLIP) if (set) openFlight() else closeFlight()
     }
 
     private fun switch(icon: String, name: String, bit: Int) = Item(icon, name, value = { if (on and bit != 0) "ON" else "OFF" }) { toggle(bit) }
@@ -192,8 +200,10 @@ class ModMenu(private val activity: Activity, private val host: Host) {
 
     private fun allOff() {
         on = 0; run = 1f; slow = 1f; clock = 1f
-        picked.keys.removeAll { it != "Max bodyguards" }
+        picked.keys.removeAll { it !in KEEP }
         closeCamera()
+        closeFlight()
+        runCatching { GuestNatives.rioMenuCommand(28, 1f, 0f, 0f, null) }
         push()
         badge()
         host.toast("Everything is off")
@@ -205,8 +215,22 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         open(icon, name) { entries.map { make(it.first, it.second) } }
 
     private fun guard(name: String, code: String, times: Int = 1) = Item("👤", if (times > 1) "$name x$times" else name) {
-        for (i in 0 until times) ui.postDelayed({ send(22, guardLimit.toFloat(), name = code, done = "$name is with you") }, i * 500L)
+        for (i in 0 until times) ui.postDelayed({ send(21, FRIEND.toFloat(), guardLimit.toFloat(), i.toFloat(), code, "$name is with you") }, i * 400L)
     }
+
+    /** Somebody beside the player, the way the three lines above the list say. */
+    private fun person(name: String, code: String, how: Int? = null, weapon: String? = null, times: Int? = null, icon: String = "👤") = Item(icon, name) {
+        val what = how ?: mood.toInt()
+        val armed = (weapon ?: ModMenuData.guns[gun].second).let { if (it.isEmpty()) code else "$code|$it" }
+        for (i in 0 until (times ?: crowd)) ui.postDelayed({
+            send(21, what.toFloat(), guardLimit.toFloat(), i.toFloat(), armed, name + when (what) {
+                FRIEND -> " is with you"; ENEMY -> " is after you"; SCARED -> " runs"; else -> " is here"
+            })
+        }, i * 400L)
+    }
+
+    private fun everyone(icon: String, name: String, what: Int, done: String, red: Boolean = false) =
+        Item(icon, name, red = red) { send(22, what.toFloat(), 15f, done = done) }
 
     private fun teleport(name: String, x: Float, y: Float, z: Float) = Item("📍", name) { send(31, x, y, z, done = name) }
 
@@ -260,6 +284,43 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 switch("🛡", "They never die", GUARDGOD),
                 Item("🗑", "Dismiss all", red = true) { send(26, done = "All gone") },
             ) },
+            open("👥", "Spawn people") { listOf(
+                cycle("😈", "They are", listOf("Normal" to 0f, "Friends" to 1f, "Enemies" to 2f, "Scared" to 3f, "Zombies" to 4f, "Giants" to 8f, "Tiny" to 9f)) { mood = it },
+                cycle("🔫", "Armed with", ModMenuData.guns.mapIndexed { i, g -> g.first to i.toFloat() }) { gun = it.toInt() },
+                cycle("👥", "How many", listOf("1" to 1f, "3" to 3f, "5" to 5f, "10" to 10f)) { crowd = it.toInt() },
+            ) + ModMenuData.people.map { (name, items) -> group("👤", name, items) { n, code -> person(n, code) } } + listOf(
+                person("Ambush, 5 with AK-47", "AssnMid00", ENEMY, "AK47", 5, "💥"),
+                person("Boss with a minigun", "AssnBig00", ENEMY, "Minigun", 1, "💥"),
+                person("Zombie attack", "ZombieMale00", ENEMY, "", 6, "💀"),
+                Item("💀", "My voodoo zombies") { send(27, done = "They fight for you") },
+            ) },
+            open("👥", "Everyone near me") { listOf(
+                everyone("🛡", "Become my friends", FRIEND, "They follow you"),
+                everyone("😈", "Attack me", ENEMY, "Run!"),
+                everyone("💥", "Riot, all against all", RIOT, "Riot!"),
+                everyone("🏃", "Run away", SCARED, "Panic!"),
+                everyone("💀", "Become zombies", ZOMBIE, "Braaains"),
+                everyone("💫", "Knock out", DOWN, "Good night"),
+                everyone("🔥", "Set on fire", FIRE, "Hot"),
+                everyone("▲", "Giants", GIANT, "Giants!"),
+                everyone("▼", "Tiny", TINY, "So small"),
+                everyone("↻", "Normal size", USUAL, "Back to normal"),
+                everyone("☺", "Calm down", PLAIN, "All peaceful"),
+                everyone("🗑", "Kill", DEAD, "All gone", true),
+            ) },
+            open("🎉", "Fun") { listOf(
+                switch("🕊", "Noclip flying", NOCLIP),
+                cycle("»", "Fly speed", listOf("Normal" to 2500f, "Fast" to 6000f, "Very fast" to 14000f, "Slow" to 900f)) { flySpeed = it },
+                cycle("▲", "My size", listOf("Normal" to 1f, "Giant" to 2f, "Huge" to 4f, "Tiny" to 0.4f)) { send(28, it, done = "Done") },
+                switch("💫", "Force field", FIELD),
+                switch("🔥", "Burning aura", AURA),
+                switch("💣", "Bomb rain", BOMBS),
+                switch("🚀", "Turbo vehicles", TURBO),
+                switch("🚷", "Empty streets", EMPTY),
+                Item("🚨", "Siren (in a police car)") { send(29, done = "Wee-oo") },
+                Item("🚀", "Jetpack") { send(11, name = "Jetpack", done = "Fly!") },
+                Item("🚗", "Tank") { send(11, name = "Tank", done = "Tank: you are in") },
+            ) },
             open("🚓", "Police") { listOf(
                 switch("🚫", "Never wanted", NOCOPS),
                 Item("🗑", "Clear stars") { send(20, 0f, done = "Police are gone") },
@@ -273,6 +334,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 Item("⛅", "Evening") { send(30, 18f, done = "18:00") },
                 Item("🌙", "Night") { send(30, 23f, done = "23:00") },
                 switch("⌛", "Stop the clock", STOP),
+                cycle("⌛", "Clock speed", listOf("1x" to 1f, "10x" to 10f, "60x" to 60f)) { clock = it; push() },
                 cycle("⏱", "Game speed", listOf("1x" to 1f, "0.5x" to 0.5f, "0.25x" to 0.25f, "1.5x" to 1.5f)) { slow = it; push() },
                 Item("🏃", "Everyone panics") { send(25, done = "Panic!") },
                 Item("💥", "Blow up cars near me") { send(24, done = "Boom") },
@@ -333,7 +395,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         confirming = null
     }
 
-    fun destroy() { close(); runCatching { camera?.dismiss() }; camera = null; runCatching { mark?.dismiss() }; mark = null }
+    fun destroy() { close(); landing(); runCatching { camera?.dismiss() }; camera = null; runCatching { mark?.dismiss() }; mark = null }
 
     private val beat = object : Runnable {
         override fun run() {
@@ -445,6 +507,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     /** One step back; false when there was nothing to go back to. */
     fun back(): Boolean {
         if (inCamera && !isOpen) { toggle(FREECAM, false); return true }
+        if (flying && !isOpen) { toggle(NOCLIP, false); return true }
         if (!isOpen) return false
         confirming = null
         if (pages.size > 1) { pages.removeAt(pages.size - 1); show() } else close()
@@ -479,9 +542,83 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         }
     }
 
+    // ---- flying through everything: a stick at the left, up, down and stop at the right; the rest of the screen stays the game's ----
+
+    private val flight = ArrayList<PopupWindow>()
+    val flying get() = on and NOCLIP != 0
+
+    private fun openFlight() {
+        if (on and FREECAM != 0) toggle(FREECAM, false)
+        close()
+        landing()
+        move = floatArrayOf(0f, 0f, 0f)
+        fun window(view: View, w: Int, h: Int, gravity: Int, x: Int, y: Int) = runCatching {
+            flight += PopupWindow(view, w, h, false).apply {
+                isTouchable = true; isClippingEnabled = false; isSplitTouchEnabled = true
+                showAtLocation(activity.window.decorView, gravity, x, y)
+            }
+        }.onFailure { ArmbatLog.w("RioMenu", "flight: $it") }
+        val d = density
+        window(FlyPad(activity, true), (200 * d).toInt(), (200 * d).toInt(), Gravity.BOTTOM or Gravity.START, (20 * d).toInt(), (10 * d).toInt())
+        window(FlyPad(activity, false), (72 * d).toInt(), (216 * d).toInt(), Gravity.CENTER_VERTICAL or Gravity.END, (10 * d).toInt(), 0)
+        push(); badge()
+        host.toast("Look with your right thumb, ✕ stops flying")
+    }
+
+    private fun landing() { flight.forEach { runCatching { it.dismiss() } }; flight.clear() }
+
+    private fun closeFlight() {
+        landing()
+        on = on and NOCLIP.inv()
+        move = floatArrayOf(0f, 0f, 0f)
+        push(); badge()
+    }
+
+    /** With a controller: left stick, triggers down and up. */
+    fun flyMe(lx: Float, ly: Float, down: Float, up: Float) {
+        val now = floatArrayOf(-ly * flySpeed, lx * flySpeed, (up - down) * flySpeed * 0.6f)
+        if (!now.contentEquals(move)) { move = now; push() }
+    }
+
+    private inner class FlyPad(context: Context, private val stick: Boolean) : View(context) {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private var x = 0f; private var y = 0f
+        override fun onDraw(canvas: Canvas) {
+            val r = width / 2f
+            if (stick) {
+                paint.color = 0x55000000; canvas.drawCircle(r, r, r * 0.95f, paint)
+                paint.color = 0xBBFFFFFF.toInt(); canvas.drawCircle(r + x * r * 0.6f, r + y * r * 0.6f, r * 0.34f, paint)
+                return
+            }
+            paint.textAlign = Paint.Align.CENTER; paint.typeface = Typeface.DEFAULT_BOLD
+            for ((i, text) in listOf("✕", "▲", "▼").withIndex()) {
+                val cy = height * (i * 2 + 1) / 6f
+                paint.color = 0x77000000; canvas.drawCircle(r, cy, r * 0.9f, paint)
+                paint.color = Color.WHITE; paint.textSize = r * 0.8f; canvas.drawText(text, r, cy + r * 0.28f, paint)
+            }
+        }
+        @SuppressLint("ClickableViewAccessibility")
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            val up = ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL
+            if (stick) {
+                val r = width / 2f
+                x = if (up) 0f else ((ev.x - r) / (r * 0.8f)); y = if (up) 0f else ((ev.y - r) / (r * 0.8f))
+                val m = kotlin.math.hypot(x, y); if (m > 1f) { x /= m; y /= m }
+                move[0] = -y * flySpeed; move[1] = x * flySpeed
+            } else {
+                val at = (ev.y * 3 / height).toInt()
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN && at == 0) { ui.post { toggle(NOCLIP, false) }; return true }
+                move[2] = if (up || at == 0) 0f else (if (at == 1) 0.6f else -0.6f) * flySpeed
+            }
+            push(); invalidate()
+            return true
+        }
+    }
+
     // ---- the free camera's controls ----
 
     private fun openCamera() {
+        if (flying) closeFlight()
         close()
         runCatching {
             val view = CameraPad(activity)

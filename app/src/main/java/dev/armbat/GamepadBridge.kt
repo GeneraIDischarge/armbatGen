@@ -207,6 +207,11 @@ class GamepadBridge(
             push(); schedule()
             return
         }
+        if (menu != null && menu.flying) {
+            if (pressed and B != 0) menu.back()
+            push(); schedule()
+            return
+        }
         if (pressed and START != 0) back()
         if (play and 1 == 0) {
             if (pressed and B != 0) back()
@@ -241,8 +246,11 @@ class GamepadBridge(
         val busy = menu != null && (menu.isOpen || menu.inCamera)      // the pad steers the menu or its camera, not the player
         if (busy && menu!!.inCamera) menu.fly(lx, ly, rx, ry, brake, gas)
         val speed = menu?.padCamera ?: 1f
+        val flying = !busy && on && menu?.flying == true
+        if (flying) menu!!.flyMe(lx, ly, brake, gas)
         play = runCatching {
             if (busy) GuestNatives.rioPad(on, 0f, 0f, 0f, 0f, 0f, 0f, 0)
+            else if (flying) GuestNatives.rioPad(on, 0f, 0f, rx * TURN * speed, ry * TILT * speed, 0f, 0f, 0)
             else GuestNatives.rioPad(on, lx, ly, rx * TURN * speed, ry * TILT * speed, brake, gas, (keys or hat) and 0x1fff)
         }.getOrDefault(play)
     }

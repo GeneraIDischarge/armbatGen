@@ -63,6 +63,12 @@ internal object ModMenuData {
         ),
     )
 
+    /** What spawned people carry. */
+    val guns = listOf(
+        "Their own" to "", "Pistol" to "Beretta", "Uzi" to "Uzi", "AK-47" to "AK47", "Shotgun" to "Shotgun", "Sniper" to "Sniper",
+        "RPG" to "RPG", "Minigun" to "Minigun", "Machete" to "Machete",
+    )
+
     val guards = listOf(
         "Assassino" to "AssnMid00", "Assassino, big" to "AssnBig00", "SWAT officer" to "SWAT", "Syndicate, big" to "SyndBig00",
         "Disciple, big" to "DispBig00", "Man in black" to "MIB1", "Fumo" to "Fumo_Combat", "Zombie" to "ZombieMale00",
@@ -87,10 +93,39 @@ internal object ModMenuData {
             Place("Repair shop 1", 11761f, -37408f, 138f), Place("Repair shop 2", -36180f, -36630f, 1123f), Place("Repair shop 3", -22325f, 35139f, 1142f),
             Place("Car rental, east", 39561f, 36816f, 395f), Place("Car rental, south", -29988f, -42991f, 656f),
         ),
+        "Landmarks" to listOf(
+            Place("Sambadrome", 3906f, 25389f, 715f), Place("Sugarloaf, foot", 41474f, -37636f, 603f), Place("Sugarloaf, middle", 50680f, -32738f, 4419f),
+            Place("Sugarloaf, top", 61685f, -30408f, 8796f), Place("Stadium", -40154f, 19851f, 1883f), Place("TV tower, foot", 44910f, 32167f, 291f),
+            Place("TV tower, top", 45582f, 31793f, 1451f), Place("Mountain top, north", -7187f, 2268f, 8969f), Place("Mountain top, west", -47980f, -10411f, 8723f),
+            Place("Mountain road", -32956f, 483f, 7739f), Place("Favela, upper", 1878f, 9878f, 4443f), Place("Graveyard", 18744f, -17664f, 1100f),
+        ),
+        "Travel" to listOf(
+            Place("Airport, gate", 60411f, 17086f, 183f), Place("Airport, runway", 62770f, 25709f, 200f), Place("Airport, far end", 64732f, 33753f, 184f),
+            Place("Metro station", -35775f, 52487f, 910f), Place("Bus station", -5225f, 51065f, 690f), Place("Harbour", 47612f, 69161f, 452f),
+            Place("Aircraft carrier", 52297f, 74831f, 857f), Place("Helipad, Sugarloaf", 63109f, -32560f, 8908f), Place("Helipad, airport", 66427f, 16508f, 215f),
+            Place("Helipad, hospital roof", 35191f, -4663f, 3156f), Place("Helipad, east", 43893f, 41715f, 271f), Place("Helipad, south", -25928f, -36419f, 340f),
+        ),
         "City" to listOf(
-            Place("Sambadrome", 3906f, 25389f, 715f), Place("Nightclub", 22837f, -39564f, 433f), Place("Bank", 26647f, 50544f, 504f),
-            Place("Hospital", 34789f, -7291f, 430f), Place("Sugarloaf, foot", 41474f, -37636f, 603f), Place("Sugarloaf, middle", 50680f, -32738f, 4419f),
-            Place("Sugarloaf, top", 61685f, -30408f, 8796f), Place("TV tower, top", 45582f, 31793f, 1451f), Place("Favela, upper", 1878f, 9878f, 4443f),
+            Place("Police station", 35010f, -22083f, 275f), Place("Nightclub", 22837f, -39564f, 433f), Place("Bank", 26647f, 50544f, 504f),
+            Place("TV studio", 38492f, -20740f, 169f), Place("Refinery", -43872f, 65267f, 1384f), Place("Copacabana", -16674f, -50675f, 309f),
+            Place("South beach", -18907f, -54484f, 240f), Place("Back alley", -30267f, 23530f, 1802f),
+        ),
+        "Hospitals and food" to listOf(
+            Place("Hospital, downtown", 34789f, -7291f, 430f), Place("Hospital, south", -3585f, -46773f, 732f), Place("Hospital, west", -22401f, 21272f, 1963f),
+            Place("Burger, north", 24978f, 50332f, 540f), Place("Burger, south-west", -36699f, -52521f, 521f), Place("Burger, centre", -4637f, 19216f, 722f),
+            Place("Burger, east", 42077f, -7704f, 200f), Place("Burger, west", -26352f, 35505f, 1540f),
+        ),
+        "Stunt ramps" to listOf(
+            Place("Ramp 1", -26487f, -25825f, 563f), Place("Ramp 2", 41771f, 55342f, 222f), Place("Ramp 3", -47980f, -10411f, 8723f),
+            Place("Ramp 4", -45775f, 37926f, 1575f), Place("Ramp 5", 9457f, 64563f, 561f), Place("Ramp 6", 662f, 64378f, 1929f),
+            Place("Ramp 7", -21130f, 14417f, 5893f), Place("Ramp 8", -8657f, 57573f, 625f), Place("Ramp 9", -19961f, 41567f, 2412f),
+            Place("Ramp 10", -22384f, 64246f, 539f), Place("Ramp 11", 51698f, 5690f, 293f), Place("Ramp 12", -27354f, -29906f, 481f),
+        ),
+        "Race starts" to listOf(
+            Place("Dirt race, south", 31723f, -38722f, 537f), Place("Dirt race, mountain", -7187f, 2268f, 8969f), Place("Easy race, east", 47384f, -36771f, 155f),
+            Place("Easy race, west", -26021f, 36686f, 1537f), Place("Easy race, centre", 33707f, 7509f, 285f), Place("Easy race, stadium", -26311f, 21751f, 1948f),
+            Place("Speed race, north", 28123f, 23846f, 555f), Place("Speed race, coast", 37820f, -26868f, 114f), Place("Speed race, south-west", -35541f, -39243f, 1330f),
+            Place("Time race, airport side", 61679f, 63206f, 218f),
         ),
     )
 
