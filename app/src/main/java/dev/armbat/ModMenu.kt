@@ -75,7 +75,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     private var run = 1f; private var slow = 1f; private var clock = 1f
     private var move = floatArrayOf(0f, 0f, 0f); private var look = floatArrayOf(0f, 0f)
     private val picked = HashMap<String, Int>()
-    private var guardLimit = 6
+    private var guardLimit = 24
     private var mood = PLAIN.toFloat(); private var gun = 0; private var crowd = 1; private var flySpeed = 2500f
     private var savedOnce = false
     private var confirming: Item? = null
@@ -126,7 +126,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                         4 -> "Nothing found near you"
                         5 -> "Get out of your vehicle first"
                         6 -> "Get in a vehicle first"
-                        7 -> "You have $guardLimit bodyguards, raise the limit for more"
+                        7 -> "You have $guardLimit bodyguards" + if (guardLimit < 24) ", raise the limit for more" else ", that is the most the game can lead"
                         else -> "The game does not have this right now"
                     }
                     ArmbatLog.i("RioMenu", "command $id ${name ?: ""} -> ${info[1]}")
@@ -299,7 +299,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 Item("✋", "Stay here") { send(46, 1f, done = "They hold this place") },
                 Item("🏃", "Come with me") { send(46, 0f, done = "They are with you again") },
                 Item("🎯", "Attack the nearest person") { send(51, done = "Target marked") },
-                cycle("👥", "Max bodyguards", listOf("6" to 6f, "10" to 10f, "15" to 15f, "24" to 24f, "3" to 3f)) { guardLimit = it.toInt() },
+                cycle("👥", "Max bodyguards", listOf("24" to 24f, "3" to 3f, "6" to 6f, "10" to 10f, "15" to 15f)) { guardLimit = it.toInt() },
                 switch("🛡", "They never die", GUARDGOD),
                 Item("🗑", "Clear all bodyguards", red = true) { send(26, done = "All gone") },
             ) },
