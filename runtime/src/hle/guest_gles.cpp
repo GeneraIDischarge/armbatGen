@@ -2289,6 +2289,7 @@ RioBudget rio_budget;
 std::atomic<int> rio_budget_fixed{0};
 std::atomic<float> rio_budget_level{0.5f};
 std::string RioClockPath();
+void RioQualityWatch(float frame, float work, float target);
 void RioBudgetFrame(float target) {     // the frame thread, once a frame
     static auto last = std::chrono::steady_clock::now();
     static double cpu_last = 0;
@@ -2312,6 +2313,7 @@ void RioBudgetFrame(float target) {     // the frame thread, once a frame
         rio_budget_fixed = value;
     }
     rio_budget_level = rio_budget.level;
+    if (window) RioQualityWatch(rio_budget.last_avg, rio_budget.last_work, std::max(target, 11.0f));
     if (window && ++logged >= 5) {
         logged = 0;
         ARMBAT_LOG_INFO("RioBudget", "level=%.2f fixed=%d frame=%.1f work=%.1f target=%.1f", rio_budget.level,
@@ -2330,6 +2332,69 @@ void RioBudgetApply(std::byte* perf) {  // gPhonePerf, every frame of play: tota
         now[0] = l.total; now[1] = l.people; now[2] = l.parked; now[3] = l.driving;
     }
     std::memcpy(perf + 0x8c, now, sizeof(now));
+}
+
+// ---- revival: picture size and textures ------------------------------------
+// The game starts at full size (tools/quality.py). A device whose graphics chip cannot keep up gets a smaller
+// picture at the next start: files/rio_quality, "scale mip" (1.0 0 = everything), written by the budget below.
+std::string RioFile(const char* name) {
+    std::string path = RioClockPath();
+    return path.replace(path.rfind('/') + 1, std::string::npos, name);
+}
+std::atomic<float> rio_scale{1.0f};
+void RioQualityApply(std::byte* perf) {
+    if (perf == nullptr) return;
+    float scale = 1.0f;
+    int mip = 0;
+    if (std::FILE* f = std::fopen(RioFile("rio_quality").c_str(), "r")) {
+        if (std::fscanf(f, "%f %d", &scale, &mip) < 1) scale = 1.0f;
+        std::fclose(f);
+    }
+    scale = std::clamp(scale, 0.5f, 1.0f);
+    mip = std::clamp(mip, 0, 2);
+    std::memcpy(perf + 0x64, &scale, 4);
+    std::memcpy(perf + 0x6c, &mip, 4);
+    rio_scale = scale;
+    ARMBAT_LOG_INFO("RioQuality", "picture %.2f, textures skip %d", static_cast<double>(scale), mip);
+}
+// Late frames although the processor has time to spare: the graphics chip is the brake. After 40 such seconds in all, once a start.
+void RioQualityWatch(float frame, float work, float target) {
+    static int slow = 0;
+    static bool done = false;
+    if (done) return;
+    if (frame > 1.12f * target && work < 0.72f * frame) ++slow; else if (slow > 0 && work < 0.9f * target) --slow;
+    if (slow < 40) return;
+    done = true;
+    const float scale = std::clamp(rio_scale.load() * std::sqrt(target / frame) * 0.97f, 0.5f, 1.0f);
+    if (std::FILE* f = std::fopen(RioFile("rio_quality").c_str(), "w")) {
+        std::fprintf(f, "%.2f %d\n", static_cast<double>(scale), scale < 0.65f ? 1 : 0);
+        std::fclose(f);
+    }
+    ARMBAT_LOG_INFO("RioQuality", "graphics too slow (%.1f ms, %.1f of it work): picture %.2f from the next start", static_cast<double>(frame), static_cast<double>(work), static_cast<double>(scale));
+}
+
+// Test help: while files/rio_watch exists, the car or boat the player sits in is written down every fifth frame.
+void RioWatch(HleCall& call, std::uint32_t vehicle) {
+    static int frame = 0;
+    static bool on = false;
+    if (frame++ % 300 == 0) {
+        std::FILE* f = std::fopen(RioFile("rio_watch").c_str(), "r");
+        on = f != nullptr;
+        if (f != nullptr) std::fclose(f);
+    }
+    if (!on || vehicle == 0 || frame % 5 != 0) return;
+    const std::byte* v = call.Mapped(vehicle, 0x860);
+    if (v == nullptr) return;
+    const auto word = [](const std::byte* p, int o) { std::uint32_t x; std::memcpy(&x, p + o, 4); return x; };
+    const auto real = [](const std::byte* p, int o) { float x; std::memcpy(&x, p + o, 4); return static_cast<double>(x); };
+    const std::byte* b = word(v, 0x184) != 0 ? call.Mapped(word(v, 0x184), 0xa0) : nullptr;
+    const std::byte* w = word(v, 0x2e0) != 0 ? call.Mapped(word(v, 0x2e0), 320) : nullptr;
+    if (b == nullptr || w == nullptr) return;
+    ARMBAT_LOG_INFO("RioWatch", "t=%lld speed=%.2f hit=%u flags=%x hand=%u gas=%.2f brake=%.2f steer=%.1f v=%.2f,%.2f w=%.3f damp=%.2f,%.2f z=%.1f,%.1f,%.1f,%.1f g=%.1f,%.1f down=%u%u%u%u",
+        static_cast<long long>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() % 10000000),
+        real(v, 0x98), static_cast<unsigned>(v[0xfc]), word(v, 0x518), static_cast<unsigned>(v[0x54e]), real(v, 0x510), real(v, 0x514), real(v, 0x198), real(b, 84), real(b, 88), real(b, 92),
+        real(b, 0x98), real(b, 0x9c), real(w, 20), real(w, 100), real(w, 180), real(w, 260), real(w, 36), real(w, 196),
+        static_cast<unsigned>(w[0x34]), static_cast<unsigned>(w[0x84]), static_cast<unsigned>(w[0xd4]), static_cast<unsigned>(w[0x124]));
 }
 
 // ---- revival: the mod menu -------------------------------------------------
@@ -3463,7 +3528,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             }
             return;
         }
+        if (call.Arg(0) == 0x5249000au) {
+            RioQualityApply(call.Mapped(call.Arg(1), 0xa0));
+            return;
+        }
         if (call.Arg(0) == 0x52490002u) {
+            RioWatch(call, call.Arg(1));
             // Revival signal: sent from the game's HUD update every frame with the
             // player's current vehicle (0 = on foot).
             rio_vehicle.store(call.Arg(1), std::memory_order_relaxed);
@@ -6016,6 +6086,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 return;
             }
             pixels = staged.bytes();
+            if (call.Arg(8) == 0 && call.Arg(3) >= 512) {
+                ARMBAT_LOG_INFO("RioTarget", "picture %ux%u format %x type %x", call.Arg(3), call.Arg(4), call.Arg(6), call.Arg(7));
+            }
             function(call.Arg(0), static_cast<int>(call.Arg(1)), static_cast<int>(call.Arg(2)),
                      static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
                      static_cast<int>(call.Arg(5)), call.Arg(6), call.Arg(7), pixels);
