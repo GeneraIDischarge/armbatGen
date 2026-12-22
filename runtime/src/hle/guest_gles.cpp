@@ -1,3 +1,5 @@
+#include <unistd.h>
+#include <cmath>
 #include <chrono>
 #include <android/log.h>
 
