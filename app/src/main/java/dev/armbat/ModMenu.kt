@@ -76,7 +76,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     private var popup: PopupWindow? = null
     private var camera: PopupWindow? = null
     private val pages = ArrayList<Page>()
-    private var rows: List<Pair<Item, View>> = emptyList()
+    private var rows: List<Pair<Item, LinearLayout>> = emptyList()
     private lateinit var list: LinearLayout
     private lateinit var scroll: ScrollView
     private lateinit var title: TextView
