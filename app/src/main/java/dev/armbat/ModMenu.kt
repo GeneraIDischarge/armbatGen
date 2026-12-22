@@ -49,11 +49,12 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         const val NITRO = 64; const val STOP = 128; const val FREECAM = 256; const val NOHUD = 512; const val HIDDEN = 1024
         const val FROZEN = 2048; const val FPS = 4096; const val GUARDGOD = 8192
         const val NOCLIP = 1 shl 14; const val FIELD = 1 shl 15; const val AURA = 1 shl 16; const val TURBO = 1 shl 17
-        const val EMPTY = 1 shl 18; const val BOMBS = 1 shl 19
+        const val EMPTY = 1 shl 18; const val BOMBS = 1 shl 19; const val TORNADO = 1 shl 20; const val STILL = 1 shl 21
+        const val FIREWORKS = 1 shl 22; const val MAGNET = 1 shl 23
         // What a person is told to be (enum in mod.c).
         const val PLAIN = 0; const val FRIEND = 1; const val ENEMY = 2; const val SCARED = 3; const val ZOMBIE = 4; const val DOWN = 5
         const val FIRE = 6; const val DEAD = 7; const val RIOT = 20; const val CLEAR = 21
-        val KEEP = setOf("Max bodyguards", "They are", "Armed with", "How many", "Fly speed")
+        val KEEP = setOf("Max bodyguards", "They are", "Armed with", "How many", "Fly speed", "Formation")
         const val GREEN = 0xFF22C51E.toInt(); const val PANEL = 0xE6000000.toInt(); const val DARK = 0xFF101010.toInt()
         const val DIM = 0xFF9A9A9A.toInt(); const val RED = 0xFFFF3B30.toInt()
     }
@@ -228,6 +229,12 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         }, i * 400L)
     }
 
+    /** Several bodyguards of different kinds, the first one is the protector; a car for them if named. */
+    private fun team(icon: String, name: String, who: List<String>, car: String? = null) = Item(icon, name) {
+        if (car != null) send(11, name = car, done = "$name: get in, they come along")
+        who.forEachIndexed { i, code -> ui.postDelayed({ send(21, FRIEND.toFloat(), maxOf(guardLimit, who.size).toFloat(), i.toFloat(), code, "$name is with you") }, (i + 1) * 400L) }
+    }
+
     private fun everyone(icon: String, name: String, what: Int, done: String, red: Boolean = false) =
         Item(icon, name, red = red) { send(22, what.toFloat(), 15f, done = done) }
 
@@ -268,6 +275,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             open("🔫", "Weapons") { listOf(
                 Item("🔫", "Give all weapons") { send(6, done = "All weapons are yours") },
                 switch("∞", "Endless ammo", AMMO),
+                Item("🎲", "Surprise me") { ModMenuData.weapons.flatMap { it.second }.random().let { (n, code) -> send(7, name = code, done = "$n in your hands") } },
             ) + ModMenuData.weapons.map { (name, items) -> group("🔫", name, items) { n, code -> Item("🔫", n) { send(7, name = code, done = "$n in your hands") } } } },
             open("🚗", "Vehicles") { ModMenuData.vehicles.map { (name, items) -> group("🚗", name, items, ::drive) } + listOf(
                 switch("🛡", "Unbreakable", TOUGH),
@@ -275,11 +283,23 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 Item("🔥", "Nitro") { send(14, done = "Nitro") },
                 Item("»", "Speed boost") { send(16, 1.6f, done = "Whoosh") },
                 Item("🔧", "Repair") { send(12, done = "Good as new") },
+                Item("🎲", "Surprise me") { ModMenuData.vehicles[0].second.random().let { (n, code) -> send(11, name = code, done = "$n: you are in") } },
+                Item("🚗", "Take the nearest car") { send(49, done = "It is yours") },
+                Item("💫", "Spin") { send(50, 9f, done = "Wheee") },
+                Item("✋", "Stop dead") { send(16, 0f, done = "Stopped") },
                 Item("↻", "Flip upright") { send(15, done = "Upright again") },
             ) },
             open("🛡", "Bodyguards") { ModMenuData.guards.map { guard(it.first, it.second) } + listOf(
-                guard("SWAT team", "SWAT", 4),
-                cycle("👥", "Max bodyguards", listOf("6" to 6f, "10" to 10f, "15" to 15f, "3" to 3f)) { guardLimit = it.toInt() },
+                team("🛡", "SWAT team, 5", List(5) { "SWAT" }),
+                team("🛡", "Agents, 4", listOf("MIB1|Uzi", "MIB1|Uzi", "MIB1|M16", "MIB1|M16")),
+                team("🛡", "President's guard, 9", listOf("MIB1|Uzi", "MIB1|M16", "MIB1|Uzi", "SWAT|M16", "SWAT|M16", "MIB1|Uzi", "MIB1|Uzi", "SWAT|M16", "SWAT|M16")),
+                team("🚗", "Limousine and 4 agents", listOf("MIB1|Uzi", "MIB1|Uzi", "MIB1|M16", "MIB1|M16"), "Limo"),
+                team("💥", "Heavy squad, 3", listOf("AssnBig00|Minigun", "SyndBig00|RPG", "SWAT|Sniper")),
+                cycle("📐", "Formation", listOf("Auto" to 0f, "Circle" to 1f, "Wedge" to 2f, "Two rows" to 3f, "Line" to 4f, "Loose" to 5f)) { send(45, it, done = "Formation changed") },
+                Item("✋", "Stay here") { send(46, 1f, done = "They hold this place") },
+                Item("🏃", "Come with me") { send(46, 0f, done = "They are with you again") },
+                Item("🎯", "Attack the nearest person") { send(51, done = "Target marked") },
+                cycle("👥", "Max bodyguards", listOf("6" to 6f, "10" to 10f, "15" to 15f, "24" to 24f, "3" to 3f)) { guardLimit = it.toInt() },
                 switch("🛡", "They never die", GUARDGOD),
                 Item("🗑", "Clear all bodyguards", red = true) { send(26, done = "All gone") },
             ) },
@@ -312,6 +332,13 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 switch("💫", "Force field", FIELD),
                 switch("🔥", "Burning aura", AURA),
                 switch("💣", "Bomb rain", BOMBS),
+                Item("💣", "Bombing run ahead") { send(47, done = "Take cover!") },
+                switch("🎆", "Fireworks", FIREWORKS),
+                switch("🌪", "Car tornado", TORNADO),
+                switch("🧲", "Car magnet", MAGNET),
+                switch("❄", "Freeze all cars", STILL),
+                Item("👋", "Push cars away") { send(48, 32f, done = "Out of my way") },
+                Item("🎉", "Crowd around me, 12") { val all = ModMenuData.people[2].second; for (i in 0 until 12) ui.postDelayed({ send(21, 0f, 15f, i.toFloat(), all.random().second, "Hello everybody") }, i * 300L) },
                 switch("🚀", "Turbo vehicles", TURBO),
                 switch("🚷", "Empty streets", EMPTY),
                 Item("🚨", "Siren (in a police car)") { send(29, done = "Wee-oo") },
@@ -322,14 +349,23 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 switch("🚫", "Never wanted", NOCOPS),
                 Item("🗑", "Clear stars") { send(20, 0f, done = "Police are gone") },
             ) + (1..5).map { n -> Item("⭐", "$n star${if (n > 1) "s" else ""}") { send(20, n.toFloat(), done = "$n stars") } } +
-                switch("🔒", "Keep my stars", LOCKW) },
-            open("📍", "Teleport") { listOf(open("⭐", "My places") { myPlaces() }) +
+                switch("🔒", "Keep my stars", LOCKW) + listOf(
+                    Item("🚨", "Big chase: 5 stars and a fast car") { send(11, name = "Lambo", done = "Go, go, go!"); ui.postDelayed({ send(20, 5f, done = "They are coming") }, 1500L) },
+                    Item("🛡", "Two officers on my side") { for (i in 0 until 2) ui.postDelayed({ send(21, FRIEND.toFloat(), maxOf(guardLimit, 2).toFloat(), i.toFloat(), "SWAT|M16", "They work for you") }, i * 400L) },
+                    Item("🏁", "Police car") { send(11, name = "CopCar", done = "You are the police") },
+                ) },
+            open("📍", "Teleport") { listOf(
+                open("⭐", "My places") { myPlaces() },
+                Item("🎲", "Surprise me") { ModMenuData.places.flatMap { it.second }.random().let { send(31, it.x, it.y, it.z + 30f, done = it.name) } },
+            ) +
                 ModMenuData.places.map { (name, items) -> open("📍", name) { items.map { teleport(it.name, it.x, it.y, it.z + 30f) } } } },
             open("🌙", "World") { listOf(
                 Item("☀", "Morning") { send(30, 7f, done = "07:00") },
                 Item("🌞", "Midday") { send(30, 12f, done = "12:00") },
                 Item("⛅", "Evening") { send(30, 18f, done = "18:00") },
                 Item("🌙", "Night") { send(30, 23f, done = "23:00") },
+                Item("⛅", "Sunrise") { send(30, 6f, done = "06:00") },
+                Item("⌛", "One hour later") { if (read()) { val h = (number(5) + 1f) % 24f; send(30, h.toInt().toFloat(), (h % 1f) * 60f, done = "%02d:%02d".format(h.toInt(), ((h % 1f) * 60f).toInt())) } },
                 switch("⌛", "Stop the clock", STOP),
                 cycle("⌛", "Clock speed", listOf("1x" to 1f, "10x" to 10f, "60x" to 60f)) { clock = it; push() },
                 cycle("⏱", "Game speed", listOf("1x" to 1f, "0.5x" to 0.5f, "0.25x" to 0.25f, "1.5x" to 1.5f)) { slow = it; push() },
