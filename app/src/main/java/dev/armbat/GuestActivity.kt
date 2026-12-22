@@ -476,6 +476,7 @@ class GuestActivity : ComponentActivity() {
     private fun showDevPanel() {
         ArmbatLog.i("DevPanel", "opened")
         val items = arrayOf(
+            "Test scenarios (police, time, traffic...)",
             "Share full log",
             "Test A: game picture on top",
             "Test B: game picture behind (normal)",
@@ -492,31 +493,84 @@ class GuestActivity : ComponentActivity() {
                 .setTitle("Gangstar Rio dev panel")
                 .setItems(items) { _, which ->
                     when (which) {
-                        0 -> { guest.devInfo(); LogShare.share(this) }
-                        1 -> { guest.devZOrder(true); toast("Test A applied") }
-                        2 -> { guest.devZOrder(false); toast("Test B applied") }
-                        3 -> { val on = guest.devToggleAlign(); toast("Alignment " + (if (on) "ON" else "OFF")) }
-                        4 -> { guest.devReattach(); toast("Test D applied") }
-                        5 -> { guest.devInfo(); toast("Logged") }
-                        6 -> {
+                        0 -> showScenarios()
+                        1 -> { guest.devInfo(); LogShare.share(this) }
+                        2 -> { guest.devZOrder(true); toast("Test A applied") }
+                        3 -> { guest.devZOrder(false); toast("Test B applied") }
+                        4 -> { val on = guest.devToggleAlign(); toast("Alignment " + (if (on) "ON" else "OFF")) }
+                        5 -> { guest.devReattach(); toast("Test D applied") }
+                        6 -> { guest.devInfo(); toast("Logged") }
+                        7 -> {
                             val prefs = getSharedPreferences("rio_dev", MODE_PRIVATE)
                             val ultra = !prefs.getBoolean("ultra", true)
                             prefs.edit().putBoolean("ultra", ultra).commit()
                             toast("Ultra " + (if (ultra) "ON" else "OFF") + " - restarting")
                             restartGame()
                         }
-                        7 -> {
+                        8 -> {
                             val prefs = getSharedPreferences("rio_dev", MODE_PRIVATE)
                             val diag = !prefs.getBoolean("diag", false)
                             prefs.edit().putBoolean("diag", diag).commit()
                             toast("Diagnostics " + (if (diag) "ON" else "OFF") + " - restarting")
                             restartGame()
                         }
-                        8 -> restartGame()
+                        9 -> restartGame()
                     }
                 }
                 .show()
         }.onFailure { ArmbatLog.w("DevPanel", "dialog: $it"); LogShare.share(this) }
+    }
+
+    /** What the scenario list has switched, for its labels. A restart of the game puts everything back. */
+    private val scenarioOff = HashSet<String>()
+    private var scenarioCount = 0
+
+    /**
+     * Sends live keys to the game once (its RioCmd reads and deletes the file). Written under
+     * another name first, so the game never reads half of it.
+     */
+    private fun gameCommand(line: String, said: String) {
+        runCatching {
+            val part = File(filesDir, "rio_cmd.part")
+            part.writeText(line)
+            check(part.renameTo(File(filesDir, "rio_cmd.txt")))
+            ArmbatLog.i("DevPanel", "command $line")
+            toast(said)
+        }.onFailure { ArmbatLog.w("DevPanel", "command: $it"); toast("Did not work: $it") }
+    }
+
+    /** Test scenarios, for trying a change without having to play up to it. */
+    private fun showScenarios() {
+        // The clock only takes an hour that differs from the last one sent.
+        fun hour(h: Int): String = "4103 " + (h + (++scenarioCount % 50) * 0.002f)
+        fun switch(name: String, off: String, on: String, key: String): Pair<String, () -> Unit> {
+            val isOff = name in scenarioOff
+            return "$name: ${if (isOff) "OFF" else "ON"} (tap to switch)" to {
+                if (isOff) scenarioOff.remove(name) else scenarioOff.add(name)
+                gameCommand("$key ${if (isOff) on else off}", "$name ${if (isOff) "ON" else "OFF"}")
+            }
+        }
+        val list = listOf<Pair<String, () -> Unit>>(
+            "Police after me: 1 star" to { gameCommand("4196 1", "1 star") },
+            "Police after me: 3 stars" to { gameCommand("4196 3", "3 stars") },
+            "Police after me: 5 stars" to { gameCommand("4196 5", "5 stars") },
+            "Police: leave me alone" to { gameCommand("4196 0", "Wanted level cleared") },
+            "Full health and armour" to { gameCommand("4198 1", "Health and armour full") },
+            "Put an empty police car in front of me" to { gameCommand("4197 1", "Police car") },
+            "Put a car in front of me (block a road for a jam)" to { gameCommand("4199 1", "Car") },
+            "Time: midday" to { gameCommand(hour(12), "12:00") },
+            "Time: sunset" to { gameCommand(hour(18), "18:00") },
+            "Time: night" to { gameCommand(hour(23), "23:00") },
+            switch("Police and jam rules", "-1", "0", "4125"),
+            switch("Smooth motion", "-1", "0", "4123"),
+            switch("New sprint start", "-1", "0", "4124"),
+        )
+        runCatching {
+            android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Test scenarios")
+                .setItems(list.map { it.first }.toTypedArray()) { _, which -> list[which].second() }
+                .show()
+        }.onFailure { ArmbatLog.w("DevPanel", "scenarios: $it") }
     }
 
     override fun dispatchGenericMotionEvent(ev: android.view.MotionEvent): Boolean {
@@ -688,4 +742,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 51
+private const val RIO_BUILD = 52
