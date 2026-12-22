@@ -337,7 +337,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             listOf(
                 Title("Travel (your vehicle comes along)"),
                 Page("places", "Go to a place") {
-                    grouped(ModMenuData.places.map { (group, items) -> group to items.map { p -> Action("go_${p.name}", p.name) { teleport(p.name, p.x, p.y, p.z + 30f) } } })
+                    grouped(ModMenuData.places.map { (group, items) -> group to items.map { p -> Action("go_" + p.name.replace(",", ""), p.name) { teleport(p.name, p.x, p.y, p.z + 30f) } } })
                 },
                 Page("mine", "My own places") { myPlaces() },
                 Title("Time and light"),
@@ -603,11 +603,12 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 val at = chosen[item.id] ?: -1
                 add(line(item.name, item.hint, label(if (at < 0) "choose" else item.options[at].first, 13f, if (at > 0) GREEN else DIM, true)), item) {
                     used(item)
+                    query = null
                     pages += Page(item.id, item.name) { item.options.mapIndexed { i, (name, value) -> Action("", name) { chosen[item.id] = i; pages.removeLastOrNull(); item.pick(value); badge(); show() } } }
                     focus = 0; show(false)
                 }
             }
-            is Page -> add(line(item.name, item.hint, label("›", 18f, DIM)), item) { used(item); pages += item; focus = 1; show(false) }
+            is Page -> add(line(item.name, item.hint, label("›", 18f, DIM)), item) { used(item); query = null; pages += item; focus = 1; show(false) }
             is Action -> {
                 val sure = confirming == item.id && item.ask != null
                 add(line(item.name, if (sure) item.ask!! else item.hint, if (sure) label("SURE?", 13f, GOLD, true) else null), item.takeIf { it.id.isNotEmpty() }) {
