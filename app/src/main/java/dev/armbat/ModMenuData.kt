@@ -94,15 +94,15 @@ internal object ModMenuData {
             Place("Car rental, east", 39561f, 36816f, 395f), Place("Car rental, south", -29988f, -42991f, 656f),
         ),
         "Landmarks" to listOf(
-            Place("Sambadrome", 3906f, 25389f, 715f), Place("Sugarloaf, foot", 41474f, -37636f, 603f), Place("Sugarloaf, middle", 50680f, -32738f, 4419f),
-            Place("Sugarloaf, top", 61685f, -30408f, 8796f), Place("Stadium", -40154f, 19851f, 1883f), Place("TV tower, foot", 44910f, 32167f, 291f),
-            Place("TV tower, top", 45582f, 31793f, 1451f), Place("Mountain top, north", -7187f, 2268f, 8969f), Place("Mountain top, west", -47980f, -10411f, 8723f),
-            Place("Mountain road", -32956f, 483f, 7739f), Place("Favela, upper", 1878f, 9878f, 4443f), Place("Graveyard", 18744f, -17664f, 1100f),
+            Place("Sambadrome", 3906f, 25389f, 715f), Place("Sugarloaf, foot", 41474f, -37636f, 603f), Place("Sugarloaf, middle", 50621f, -32112f, 4430f),
+            Place("Sugarloaf, top", 63109f, -32560f, 8908f), Place("Stadium", -40154f, 19851f, 1883f), Place("Globolube building", 44910f, 32167f, 291f),
+            Place("Hilltop village", -7187f, 2268f, 8969f), Place("Mountain ramp", -47980f, -10411f, 8723f),
+            Place("Mountain cabin", -32956f, 483f, 7739f), Place("Favela, upper", 1878f, 9878f, 4443f), Place("Graveyard", 18744f, -17664f, 1100f),
         ),
         "Travel" to listOf(
             Place("Airport, gate", 60411f, 17086f, 183f), Place("Airport, runway", 62770f, 25709f, 200f), Place("Airport, far end", 64732f, 33753f, 184f),
-            Place("Metro station", -35775f, 52487f, 910f), Place("Bus station", -5225f, 51065f, 690f), Place("Harbour", 47612f, 69161f, 452f),
-            Place("Aircraft carrier", 52297f, 74831f, 857f), Place("Helipad, Sugarloaf", 63109f, -32560f, 8908f), Place("Helipad, airport", 66427f, 16508f, 215f),
+            Place("Metro line", -35775f, 52487f, 910f), Place("Bus station", -5225f, 51065f, 690f), Place("Harbour yard", 47612f, 69161f, 452f),
+            Place("Aircraft carrier", 52297f, 74831f, 857f), Place("Helipad, airport", 66427f, 16508f, 215f),
             Place("Helipad, hospital roof", 35191f, -4663f, 3156f), Place("Helipad, east", 43893f, 41715f, 271f), Place("Helipad, south", -25928f, -36419f, 340f),
         ),
         "City" to listOf(
