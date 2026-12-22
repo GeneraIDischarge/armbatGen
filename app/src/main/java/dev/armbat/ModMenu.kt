@@ -52,7 +52,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         const val EMPTY = 1 shl 18; const val BOMBS = 1 shl 19
         // What a person is told to be (enum in mod.c).
         const val PLAIN = 0; const val FRIEND = 1; const val ENEMY = 2; const val SCARED = 3; const val ZOMBIE = 4; const val DOWN = 5
-        const val FIRE = 6; const val DEAD = 7; const val GIANT = 8; const val TINY = 9; const val USUAL = 10; const val RIOT = 20
+        const val FIRE = 6; const val DEAD = 7; const val RIOT = 20; const val CLEAR = 21
         val KEEP = setOf("Max bodyguards", "They are", "Armed with", "How many", "Fly speed")
         const val GREEN = 0xFF22C51E.toInt(); const val PANEL = 0xE6000000.toInt(); const val DARK = 0xFF101010.toInt()
         const val DIM = 0xFF9A9A9A.toInt(); const val RED = 0xFFFF3B30.toInt()
@@ -203,7 +203,6 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         picked.keys.removeAll { it !in KEEP }
         closeCamera()
         closeFlight()
-        runCatching { GuestNatives.rioMenuCommand(28, 1f, 0f, 0f, null) }
         push()
         badge()
         host.toast("Everything is off")
@@ -223,7 +222,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         val what = how ?: mood.toInt()
         val armed = (weapon ?: ModMenuData.guns[gun].second).let { if (it.isEmpty()) code else "$code|$it" }
         for (i in 0 until (times ?: crowd)) ui.postDelayed({
-            send(21, what.toFloat(), guardLimit.toFloat(), i.toFloat(), armed, name + when (what) {
+            send(21, what.toFloat(), guardLimit.toFloat(), i.toFloat(), armed, if (how != null) "They are coming!" else name + when (what) {
                 FRIEND -> " is with you"; ENEMY -> " is after you"; SCARED -> " runs"; else -> " is here"
             })
         }, i * 400L)
@@ -282,16 +281,17 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 guard("SWAT team", "SWAT", 4),
                 cycle("👥", "Max bodyguards", listOf("6" to 6f, "10" to 10f, "15" to 15f, "3" to 3f)) { guardLimit = it.toInt() },
                 switch("🛡", "They never die", GUARDGOD),
-                Item("🗑", "Dismiss all", red = true) { send(26, done = "All gone") },
+                Item("🗑", "Clear all bodyguards", red = true) { send(26, done = "All gone") },
             ) },
             open("👥", "Spawn people") { listOf(
-                cycle("😈", "They are", listOf("Normal" to 0f, "Friends" to 1f, "Enemies" to 2f, "Scared" to 3f, "Zombies" to 4f, "Giants" to 8f, "Tiny" to 9f)) { mood = it },
+                cycle("😈", "They are", listOf("Normal" to 0f, "Friends" to 1f, "Enemies" to 2f, "Scared" to 3f, "Zombies" to 4f)) { mood = it },
                 cycle("🔫", "Armed with", ModMenuData.guns.mapIndexed { i, g -> g.first to i.toFloat() }) { gun = it.toInt() },
                 cycle("👥", "How many", listOf("1" to 1f, "3" to 3f, "5" to 5f, "10" to 10f)) { crowd = it.toInt() },
             ) + ModMenuData.people.map { (name, items) -> group("👤", name, items) { n, code -> person(n, code) } } + listOf(
                 person("Ambush, 5 with AK-47", "AssnMid00", ENEMY, "AK47", 5, "💥"),
                 person("Boss with a minigun", "AssnBig00", ENEMY, "Minigun", 1, "💥"),
                 person("Zombie attack", "ZombieMale00", ENEMY, "", 6, "💀"),
+                everyone("🗑", "Clear all people", CLEAR, "All gone", true),
                 Item("💀", "My voodoo zombies") { send(27, done = "They fight for you") },
             ) },
             open("👥", "Everyone near me") { listOf(
@@ -302,16 +302,13 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 everyone("💀", "Become zombies", ZOMBIE, "Braaains"),
                 everyone("💫", "Knock out", DOWN, "Good night"),
                 everyone("🔥", "Set on fire", FIRE, "Hot"),
-                everyone("▲", "Giants", GIANT, "Giants!"),
-                everyone("▼", "Tiny", TINY, "So small"),
-                everyone("↻", "Normal size", USUAL, "Back to normal"),
                 everyone("☺", "Calm down", PLAIN, "All peaceful"),
-                everyone("🗑", "Kill", DEAD, "All gone", true),
+                everyone("💥", "Kill", DEAD, "All dead", true),
+                everyone("🗑", "Clear all people", CLEAR, "All gone", true),
             ) },
             open("🎉", "Fun") { listOf(
                 switch("🕊", "Noclip flying", NOCLIP),
                 cycle("»", "Fly speed", listOf("Normal" to 2500f, "Fast" to 6000f, "Very fast" to 14000f, "Slow" to 900f)) { flySpeed = it },
-                cycle("▲", "My size", listOf("Normal" to 1f, "Giant" to 2f, "Huge" to 4f, "Tiny" to 0.4f)) { send(28, it, done = "Done") },
                 switch("💫", "Force field", FIELD),
                 switch("🔥", "Burning aura", AURA),
                 switch("💣", "Bomb rain", BOMBS),
