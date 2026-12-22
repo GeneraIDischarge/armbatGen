@@ -2622,10 +2622,39 @@ bool Patch(std::string& source) {
         source.find("FrameBufferScale") != std::string::npos) {
         return false;
     }
-    source.replace(main, 11, "uniform lowp vec3 rioSeaLight;\nvoid rioSea()");
+    // Waves: the picture of the water sways, and the same picture, larger and
+    // drifting two ways across itself, gives crests, troughs and glints. Only
+    // bounded movement for the picture itself: foam uses this shader too.
+    for (const char* sampler : {"texture2D(Diffuse, vCoord0)", "texture2D(Diffuse_alpha, vCoord0)"}) {
+        for (std::size_t at = main; (at = source.find(sampler, at)) != std::string::npos;) {
+            const std::size_t length = std::strlen(sampler);
+            source.replace(at + length - 8, 7, "rioUv()");
+            at += length;
+        }
+    }
+    source.replace(main, 11, R"(uniform highp vec4 rioSeaLight;
+highp vec2 rioUv() {
+  highp float t = rioSeaLight.w;
+  return vCoord0 + 0.03 * vec2(sin(vCoord0.y * 6.2832 + t * 1.1) + 0.6 * sin(vCoord0.x * 8.7 - t * 0.7),
+                               sin(vCoord0.x * 5.1 + t * 0.9) + 0.6 * sin(vCoord0.y * 9.9 + t * 1.3));
+}
+void rioSea())");
     // The driver and the engine both hand over text that may end in a zero.
     while (!source.empty() && source.back() == '\0') source.pop_back();
-    source += "\nvoid main() { rioSea(); gl_FragColor.rgb *= rioSeaLight; }\n";
+    source += R"(
+void main() {
+  rioSea();
+  highp float t = rioSeaLight.w;
+  mediump float a = texture2D(Diffuse, vCoord0 * 0.37 + vec2(t * 0.020, t * 0.013)).r;
+  mediump float b = texture2D(Diffuse, vec2(-vCoord0.y, vCoord0.x) * 0.61 + vec2(-t * 0.024, t * 0.017)).r;
+  mediump float c = texture2D(Diffuse, vec2(vCoord0.y, vCoord0.x) * 0.09 + vec2(t * 0.006, -t * 0.004)).r;
+  mediump float mean = texture2D(Diffuse, vCoord0, 9.0).r;
+  mediump float h = a + b + c - 3.0 * mean;
+  mediump vec3 light = rioSeaLight.rgb;
+  gl_FragColor.rgb = gl_FragColor.rgb * light * mix(vec3(0.50, 0.74, 0.86), vec3(1.0, 1.04, 1.06), clamp(0.55 + 1.5 * h, 0.0, 1.0))
+      + vec3(1.0, 0.96, 0.86) * max(light, vec3(0.12, 0.14, 0.18)) * (smoothstep(0.24, 0.55, h) * 0.38);
+}
+)";
     return true;
 }
 
@@ -2680,13 +2709,22 @@ void Used(unsigned int id) {
     if (programs.empty()) return;
     const Program* program = Find(id);
     if (program == nullptr) return;
-    static const auto set = Gl<void (*)(int, float, float, float)>("glUniform3f");
+    static const auto set = Gl<void (*)(int, float, float, float, float)>("glUniform4f");
     if (program->lamp) {
         static const auto one = Gl<void (*)(int, float)>("glUniform1f");
         if (one != nullptr) one(program->location, light[3]);
         return;
     }
-    if (set != nullptr) set(program->location, light[0], light[1], light[2]);
+    if (set == nullptr) return;
+    // files/rio_sea_still = no waves
+    static const bool still = [] {
+        std::string path = RioClockPath();
+        path.replace(path.rfind('/') + 1, std::string::npos, "rio_sea_still");
+        return ::access(path.c_str(), F_OK) == 0;
+    }();
+    static const auto begin = std::chrono::steady_clock::now();
+    const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - begin).count();
+    set(program->location, light[0], light[1], light[2], still ? 0.0f : std::fmod(t, 6000.0f));
 }
 
 }  // namespace rio_sea
