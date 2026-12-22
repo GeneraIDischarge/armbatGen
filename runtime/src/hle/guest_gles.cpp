@@ -2328,7 +2328,7 @@ void RioBudgetApply(std::byte* perf) {  // gPhonePerf, every frame of play: tota
     const int fixed = rio_budget_fixed;
     int now[4] = {own[0], own[1], own[2], own[3]};
     if (fixed >= 0) {
-        const auto l = RioBudget::For(fixed > 0 ? fixed / 100.0f : rio_budget_level.load());
+        const auto l = RioBudget::For(fixed > 0 ? fixed / 100.0f : rio_budget_level.load(), rio_vehicle.load(std::memory_order_relaxed) != 0);
         now[0] = l.total; now[1] = l.people; now[2] = l.parked; now[3] = l.driving;
     }
     std::memcpy(perf + 0x8c, now, sizeof(now));
@@ -2492,6 +2492,133 @@ void RioMenuFrame(std::byte* raw) {
     for (float& v : state.look) v *= dt;
     static_assert(sizeof(RioMenuState) == 36);
     std::memcpy(raw + 60, &state, sizeof(state));
+}
+
+// ---- revival: force field and ring of fire ---------------------------------
+// Drawn here, behind the world and under the buttons (glPixelStorei 0x5249000b from field() in tools/mod/mod.c, 160 bytes: what, middle, radius, camera,
+// view and projection matrix). No depth test: he stands in the middle of it and the camera is outside; what would be under his feet is left out.
+// Every GL state it touches is put back, because the engine remembers what it set.
+void RioField(const std::byte* raw) {
+    struct { std::uint32_t on; float at[3], r, cam[3], view[16], proj[16]; } d;
+    static_assert(sizeof(d) == 160);
+    std::memcpy(&d, raw, sizeof(d));
+    static const auto get = Gl<void (*)(unsigned, int*)>("glGetIntegerv");
+    static const auto is = Gl<unsigned char (*)(unsigned)>("glIsEnabled");
+    static const auto enable = Gl<void (*)(unsigned)>("glEnable");
+    static const auto disable = Gl<void (*)(unsigned)>("glDisable");
+    static const auto use = Gl<void (*)(unsigned)>("glUseProgram");
+    static const auto create = Gl<unsigned (*)(unsigned)>("glCreateShader");
+    static const auto source = Gl<void (*)(unsigned, int, const char* const*, const int*)>("glShaderSource");
+    static const auto compile = Gl<void (*)(unsigned)>("glCompileShader");
+    static const auto program = Gl<unsigned (*)()>("glCreateProgram");
+    static const auto attach = Gl<void (*)(unsigned, unsigned)>("glAttachShader");
+    static const auto bind_name = Gl<void (*)(unsigned, unsigned, const char*)>("glBindAttribLocation");
+    static const auto link = Gl<void (*)(unsigned)>("glLinkProgram");
+    static const auto linked = Gl<void (*)(unsigned, unsigned, int*)>("glGetProgramiv");
+    static const auto place = Gl<int (*)(unsigned, const char*)>("glGetUniformLocation");
+    static const auto matrix = Gl<void (*)(int, int, unsigned char, const float*)>("glUniformMatrix4fv");
+    static const auto vec4 = Gl<void (*)(int, float, float, float, float)>("glUniform4f");
+    static const auto bind = Gl<void (*)(unsigned, unsigned)>("glBindBuffer");
+    static const auto on_attr = Gl<void (*)(unsigned)>("glEnableVertexAttribArray");
+    static const auto off_attr = Gl<void (*)(unsigned)>("glDisableVertexAttribArray");
+    static const auto attr = Gl<void (*)(unsigned, int, unsigned, unsigned char, int, const void*)>("glVertexAttribPointer");
+    static const auto attr_is = Gl<void (*)(unsigned, unsigned, int*)>("glGetVertexAttribiv");
+    static const auto attr_at = Gl<void (*)(unsigned, unsigned, void**)>("glGetVertexAttribPointerv");
+    static const auto blend = Gl<void (*)(unsigned, unsigned, unsigned, unsigned)>("glBlendFuncSeparate");
+    static const auto draw = Gl<void (*)(unsigned, int, int)>("glDrawArrays");
+    static const auto depth_write = Gl<void (*)(unsigned char)>("glDepthMask");
+    if (get == nullptr || attr_is == nullptr || blend == nullptr || draw == nullptr) return;
+    int was_program = 0;
+    get(0x8B8D, &was_program);
+    static unsigned prog = 0;
+    static int u_view, u_proj, u_at, u_eye;
+    static bool bad = false;
+    static std::vector<float> ball, ring;
+    if (bad) return;
+    if (prog == 0) {
+        static const char* const vs = R"(attribute vec3 p; uniform mat4 V, P; uniform vec4 at, eye; varying vec3 n, w; varying float up;
+void main(){ n = p; vec3 q = at.xyz + p * at.w; if (eye.w > 150000.0) { q = at.xyz + vec3(p.xy * at.w, p.z * 150.0 - 80.0); } w = q; up = p.z; gl_Position = P * (V * vec4(q, 1.0)); })";
+        static const char* const fs = R"(precision highp float; uniform vec4 at, eye; varying vec3 n, w; varying float up;
+float hash(vec2 x){ return fract(sin(dot(x, vec2(12.99, 78.23))) * 43758.5); }
+float noise(vec2 x){ vec2 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+void main(){
+  float t = 0.0; bool fire = eye.w > 150000.0; t = fire ? eye.w - 200000.0 : eye.w;
+  if (fire) {
+    float a = atan(n.y, n.x) * 6.0; float f = noise(vec2(a, up * 2.5 - t * 3.5)) * 0.65 + noise(vec2(a * 2.3, up * 6.0 - t * 6.0)) * 0.35;
+    float k = clamp((f - up * 0.95) * 2.2, 0.0, 1.0);
+    gl_FragColor = vec4(mix(vec3(1.0, 0.25, 0.02), vec3(1.0, 0.85, 0.35), k * k) * k * 0.9, k * 0.35);
+  } else {
+    if (w.z < at.z - 78.0) discard;
+    float e = 1.0 - abs(dot(normalize(eye.xyz - w), normalize(n)));
+    float wave = 0.5 + 0.5 * sin(n.z * 26.0 - t * 5.0);
+    float k = 0.10 + 0.62 * e * e * e + 0.07 * wave * e;
+    gl_FragColor = vec4(vec3(0.18, 0.55, 1.0) * k, k * 0.45);
+  }
+})";
+        const auto shader = [&](unsigned kind, const char* text) { const unsigned h = create(kind); source(h, 1, &text, nullptr); compile(h); return h; };
+        prog = program();
+        attach(prog, shader(0x8B31, vs));
+        attach(prog, shader(0x8B30, fs));
+        bind_name(prog, 0, "p");
+        link(prog);
+        int ok = 0;
+        linked(prog, 0x8B82, &ok);
+        ARMBAT_LOG_INFO("RioField", "shader %s; projection %.4f %.4f %.4f %.4f, camera %.0f %.0f %.0f, middle %.0f %.0f %.0f", ok ? "ready" : "FAILED", static_cast<double>(d.proj[10]), static_cast<double>(d.proj[11]),
+            static_cast<double>(d.proj[14]), static_cast<double>(d.proj[15]), static_cast<double>(d.cam[0]), static_cast<double>(d.cam[1]), static_cast<double>(d.cam[2]), static_cast<double>(d.at[0]), static_cast<double>(d.at[1]), static_cast<double>(d.at[2]));
+        if (!ok) { bad = true; return; }
+        u_view = place(prog, "V"); u_proj = place(prog, "P"); u_at = place(prog, "at"); u_eye = place(prog, "eye");
+        const auto put = [](std::vector<float>& v, float a, float b, bool flat) {      // a turn, height angle
+            if (flat) { v.insert(v.end(), {std::cos(a), std::sin(a), b}); return; }
+            v.insert(v.end(), {std::cos(a) * std::cos(b), std::sin(a) * std::cos(b), std::sin(b)});
+        };
+        constexpr float pi = 3.14159265f;
+        const auto grid = [&](std::vector<float>& v, int n, int m, float lo, float hi, bool flat) {
+            for (int j = 0; j < m; j++) for (int i = 0; i < n; i++) {
+                const float a0 = 2 * pi * i / n, a1 = 2 * pi * (i + 1) / n, b0 = lo + (hi - lo) * j / m, b1 = lo + (hi - lo) * (j + 1) / m;
+                put(v, a0, b0, flat); put(v, a1, b0, flat); put(v, a1, b1, flat); put(v, a0, b0, flat); put(v, a1, b1, flat); put(v, a0, b1, flat);
+            }
+        };
+        grid(ball, 40, 20, -pi / 2, pi / 2, false);
+        grid(ring, 40, 1, 0, 1, true);
+    }
+    int array = 0, src_rgb = 0, dst_rgb = 0, src_a = 0, dst_a = 0, mask = 0, a_on = 0, a_size = 0, a_type = 0, a_norm = 0, a_stride = 0, a_buffer = 0;
+    void* a_ptr = nullptr;
+    get(0x8894, &array); get(0x80C9, &src_rgb); get(0x80C8, &dst_rgb); get(0x80CB, &src_a); get(0x80CA, &dst_a); get(0x0B72, &mask);
+    attr_is(0, 0x8622, &a_on); attr_is(0, 0x8623, &a_size); attr_is(0, 0x8625, &a_type); attr_is(0, 0x886A, &a_norm); attr_is(0, 0x8624, &a_stride); attr_is(0, 0x889F, &a_buffer);
+    attr_at(0, 0x8645, &a_ptr);
+    const bool b_on = is(0x0BE2) != 0, d_on = is(0x0B71) != 0, c_on = is(0x0B44) != 0, s_on = is(0x0C11) != 0, st_on = is(0x0B90) != 0;
+    enable(0x0BE2); disable(0x0B71); disable(0x0B44); disable(0x0C11); disable(0x0B90);
+    depth_write(0);
+    blend(1, 0x0303, 0, 1);                        // ONE, ONE_MINUS_SRC_ALPHA; the picture's own alpha stays
+    use(prog);
+    matrix(u_view, 1, 0, d.view);
+    matrix(u_proj, 1, 0, d.proj);
+    bind(0x8892, 0);
+    on_attr(0);
+    const float t = static_cast<float>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() % 600000) * 0.001f;
+    if ((d.on & 1u) != 0) {
+        vec4(u_at, d.at[0], d.at[1], d.at[2], d.r);
+        vec4(u_eye, d.cam[0], d.cam[1], d.cam[2], t);
+        attr(0, 3, 0x1406, 0, 12, ball.data());
+        draw(4, 0, static_cast<int>(ball.size() / 3));
+    }
+    if ((d.on & 2u) != 0) {
+        vec4(u_eye, d.cam[0], d.cam[1], d.cam[2], 200000.0f + t);
+        attr(0, 3, 0x1406, 0, 12, ring.data());
+        for (int i = 0; i < 3; i++) { vec4(u_at, d.at[0], d.at[1], d.at[2], d.r * (0.42f + 0.16f * static_cast<float>(i))); draw(4, 0, static_cast<int>(ring.size() / 3)); }
+    }
+    bind(0x8892, static_cast<unsigned>(a_buffer));
+    if (a_size >= 1 && a_size <= 4 && a_type != 0) attr(0, a_size, static_cast<unsigned>(a_type), static_cast<unsigned char>(a_norm), a_stride, a_ptr);
+    if (a_on == 0) off_attr(0);
+    bind(0x8892, static_cast<unsigned>(array));
+    use(static_cast<unsigned>(was_program));
+    blend(static_cast<unsigned>(src_rgb), static_cast<unsigned>(dst_rgb), static_cast<unsigned>(src_a), static_cast<unsigned>(dst_a));
+    depth_write(static_cast<unsigned char>(mask != 0));
+    if (!b_on) disable(0x0BE2);
+    if (d_on) enable(0x0B71);
+    if (c_on) enable(0x0B44);
+    if (s_on) enable(0x0C11);
+    if (st_on) enable(0x0B90);
 }
 
 // ---- revival: the game clock survives a restart ---------------------------
@@ -3490,6 +3617,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (call.Arg(0) == 0x52490009u) {
             std::byte* raw = call.Mapped(call.Arg(1), 144);
             if (raw != nullptr) RioMenuFrame(raw);
+            return;
+        }
+        if (call.Arg(0) == 0x5249000bu) {
+            const std::byte* raw = call.Mapped(call.Arg(1), 160);
+            if (raw != nullptr) RioField(raw);
             return;
         }
         if (call.Arg(0) == 0x52490008u) {

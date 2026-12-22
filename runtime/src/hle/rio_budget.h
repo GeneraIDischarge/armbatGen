@@ -25,7 +25,8 @@ struct RioBudget {
         if (avg > 1.06f * target && late > 0.08f) {
             good_ = 0;
             // Still 57 a second or more: the middle is as low as it goes. Emptier streets are for real trouble.
-            const float floor = avg < 17.5f && target < 16.0f ? 0.5f : 0.0f;
+            // Between 40 and 57 a little less, below that half of the middle: an empty city is worse than a few pictures less (the user, 22 Dec, on the highway).
+            const float floor = target < 16.0f ? (avg < 17.5f ? 0.5f : avg < 25.0f ? 0.4f : 0.25f) : 0.1f;
             if (++bad_ >= 2 && level > floor) {
                 bad_ = 0;
                 level = std::max(level - (avg > 1.4f * target ? 0.2f : 0.1f), floor);
@@ -34,17 +35,22 @@ struct RioBudget {
         } else {
             bad_ = 0;
             if (avg < 1.04f * target && work < 0.80f * target) ++good_; else good_ = 0;
-            if (good_ >= 5) { good_ = 0; level = std::max(level, std::min({level + 0.05f, ceiling_, 1.0f})); }
+            if (level < 0.5f && avg < std::max(1.06f * target, 14.5f)) { good_ = std::max(good_, 0) + 1; if (good_ >= 2) { good_ = 0; level = std::min(level + 0.1f, 0.5f); } }   // back to the middle soon
+            else if (good_ >= 5) { good_ = 0; level = std::max(level, std::min({level + 0.05f, ceiling_, 1.0f})); }
         }
         return true;
     }
-    static Limits For(float level) {
+    static Limits For(float level, bool driving = false) {
         level = std::clamp(level, 0.0f, 1.0f);
         const auto mix = [&](int low, int middle, int high) {
             const float v = level < 0.5f ? low + (middle - low) * level * 2 : middle + (high - middle) * (level * 2 - 1);
             return static_cast<int>(std::lround(v));
         };
         Limits l{0, mix(10, 20, 30), mix(4, 10, 12), std::min(mix(6, 11, 16), kMostDriving)};
+        if (driving) {                             // from behind the wheel the road counts, not the pavement: the same number, more of them cars
+            const int more = std::min({kMostDriving - l.driving, l.people / 3, 5});
+            l.driving += more; l.people -= more;
+        }
         l.total = l.people + l.parked + l.driving + 2;
         return l;
     }

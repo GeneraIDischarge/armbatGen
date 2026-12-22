@@ -275,6 +275,8 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             open("🔫", "Weapons") { listOf(
                 Item("🔫", "Give all weapons") { send(6, done = "All weapons are yours") },
                 switch("∞", "Endless ammo", AMMO),
+                Item("✋", "Put weapon away (on a bike too)") { send(9, done = "Hands empty") },
+                Item("🗑", "Clear inventory and save", red = true, ask = true) { send(8, done = "All weapons gone, saved") },
                 Item("🎲", "Surprise me") { ModMenuData.weapons.flatMap { it.second }.random().let { (n, code) -> send(7, name = code, done = "$n in your hands") } },
             ) + ModMenuData.weapons.map { (name, items) -> group("🔫", name, items) { n, code -> Item("🔫", n) { send(7, name = code, done = "$n in your hands") } } } },
             open("🚗", "Vehicles") { ModMenuData.vehicles.map { (name, items) -> group("🚗", name, items, ::drive) } + listOf(
@@ -329,7 +331,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             open("🎉", "Fun") { listOf(
                 switch("🕊", "Noclip flying", NOCLIP),
                 cycle("»", "Fly speed", listOf("Normal" to 2500f, "Fast" to 6000f, "Very fast" to 14000f, "Slow" to 900f)) { flySpeed = it },
-                switch("💫", "Force field", FIELD),
+                switch("🔵", "Force field", FIELD),
                 switch("🔥", "Burning aura", AURA),
                 switch("💣", "Bomb rain", BOMBS),
                 Item("💣", "Bombing run ahead") { send(47, done = "Take cover!") },
