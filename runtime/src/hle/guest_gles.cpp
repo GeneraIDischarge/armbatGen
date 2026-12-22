@@ -2322,6 +2322,12 @@ void RioMenuFrame(std::byte* raw) {
     last = now;
     const std::lock_guard lock(rio_menu_mutex);
     std::memcpy(rio_menu_info, raw + 96, sizeof(rio_menu_info));
+    static auto crowd = now;                        // how full the streets are, for the log
+    if (rio_menu_info[0] != 0 && now - crowd > std::chrono::seconds(5)) {
+        crowd = now;
+        const std::uint32_t c = rio_menu_info[11];
+        ARMBAT_LOG_INFO("RioCrowd", "people=%u far=%u vehicles=%u driving=%u", c & 255, c >> 8 & 255, c >> 16 & 255, c >> 24);
+    }
     RioMenuCommand command;
     // At the title screen commands are thrown away, not kept for later.
     if (rio_menu_info[0] == 0) rio_menu_queue.clear();
