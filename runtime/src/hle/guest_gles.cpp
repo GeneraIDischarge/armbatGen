@@ -2637,7 +2637,7 @@ bool Patch(std::string& source) {
     source.replace(main, 11, R"(uniform highp vec4 rioSeaLight;
 highp vec2 rioUv() {
   highp float t = rioSeaLight.w;
-  return vCoord0 + 0.03 * vec2(sin(vCoord0.y * 6.2832 + t * 1.1) + 0.6 * sin(vCoord0.x * 8.7 - t * 0.7),
+  return vCoord0 + 0.018 * vec2(sin(vCoord0.y * 6.2832 + t * 1.1) + 0.6 * sin(vCoord0.x * 8.7 - t * 0.7),
                                sin(vCoord0.x * 5.1 + t * 0.9) + 0.6 * sin(vCoord0.y * 9.9 + t * 1.3));
 }
 void rioSea())");
@@ -2656,8 +2656,8 @@ void main() {
   mediump float e = texture2D(Diffuse, vec2(vCoord0.y, -vCoord0.x) * 8.7 + vec2(-t * 0.16, t * 0.12)).r;
   mediump float h = a + b + c + 0.9 * (d + e) - 4.8 * mean;
   mediump vec3 light = rioSeaLight.rgb;
-  gl_FragColor.rgb = gl_FragColor.rgb * light * mix(vec3(0.50, 0.74, 0.86), vec3(1.0, 1.04, 1.06), clamp(0.55 + 1.5 * h, 0.0, 1.0))
-      + vec3(1.0, 0.96, 0.86) * max(light, vec3(0.12, 0.14, 0.18)) * (smoothstep(0.24, 0.55, h) * 0.38);
+  gl_FragColor.rgb = gl_FragColor.rgb * light * mix(vec3(0.62, 0.82, 0.90), vec3(1.0, 1.03, 1.04), clamp(0.6 + 1.0 * h, 0.0, 1.0))
+      + vec3(1.0, 0.96, 0.86) * max(light, vec3(0.12, 0.14, 0.18)) * (smoothstep(0.30, 0.62, h) * 0.22);
 }
 )";
     return true;
@@ -2721,15 +2721,26 @@ void Used(unsigned int id) {
         return;
     }
     if (set == nullptr) return;
-    // files/rio_sea_still = no waves
-    static const bool still = [] {
+    // files/rio_sea = how fast the sea moves (a number, 0 = not at all), read every two seconds
+    using Clock = std::chrono::steady_clock;
+    static auto last = Clock::now();
+    static auto checked = last - std::chrono::seconds(3);
+    static float speed = 0.25f, t = 0;
+    const auto now = Clock::now();
+    if (now - checked > std::chrono::seconds(2)) {
+        checked = now;
         std::string path = RioClockPath();
-        path.replace(path.rfind('/') + 1, std::string::npos, "rio_sea_still");
-        return ::access(path.c_str(), F_OK) == 0;
-    }();
-    static const auto begin = std::chrono::steady_clock::now();
-    const float t = std::chrono::duration<float>(std::chrono::steady_clock::now() - begin).count();
-    set(program->location, light[0], light[1], light[2], still ? 0.0f : std::fmod(t, 6000.0f));
+        path.replace(path.rfind('/') + 1, std::string::npos, "rio_sea");
+        speed = 0.25f;
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+            float value = 0;
+            if (std::fscanf(f, "%f", &value) == 1 && value >= 0 && value <= 4) speed = value;
+            std::fclose(f);
+        }
+    }
+    t = std::fmod(t + std::min(std::chrono::duration<float>(now - last).count(), 0.1f) * speed, 6000.0f);
+    last = now;
+    set(program->location, light[0], light[1], light[2], t);
 }
 
 }  // namespace rio_sea
