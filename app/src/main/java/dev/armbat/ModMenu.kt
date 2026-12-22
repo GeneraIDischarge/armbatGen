@@ -244,15 +244,15 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             ) },
             open("🔫", "Weapons") { listOf(
                 Item("🔫", "Give all weapons") { send(6, done = "All weapons are yours") },
-                switch("♾", "Endless ammo", AMMO),
+                switch("∞", "Endless ammo", AMMO),
             ) + ModMenuData.weapons.map { (name, items) -> group("🔫", name, items) { n, code -> Item("🔫", n) { send(7, name = code, done = "$n in your hands") } } } },
             open("🚗", "Vehicles") { ModMenuData.vehicles.map { (name, items) -> group("🚗", name, items, ::drive) } + listOf(
                 switch("🛡", "Unbreakable", TOUGH),
                 switch("🔥", "Endless nitro", NITRO),
                 Item("🔥", "Nitro") { send(14, done = "Nitro") },
-                Item("⏩", "Speed boost") { send(16, 1.6f, done = "Whoosh") },
+                Item("»", "Speed boost") { send(16, 1.6f, done = "Whoosh") },
                 Item("🔧", "Repair") { send(12, done = "Good as new") },
-                Item("🔄", "Flip upright") { send(15, done = "Upright again") },
+                Item("↻", "Flip upright") { send(15, done = "Upright again") },
             ) },
             open("🛡", "Bodyguards") { ModMenuData.guards.map { guard(it.first, it.second) } + listOf(
                 guard("SWAT team", "SWAT", 4),
@@ -268,34 +268,34 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             open("📍", "Teleport") { listOf(open("⭐", "My places") { myPlaces() }) +
                 ModMenuData.places.map { (name, items) -> open("📍", name) { items.map { teleport(it.name, it.x, it.y, it.z + 30f) } } } },
             open("🌙", "World") { listOf(
-                Item("🌅", "Morning") { send(30, 7f, done = "07:00") },
+                Item("☀", "Morning") { send(30, 7f, done = "07:00") },
                 Item("🌞", "Midday") { send(30, 12f, done = "12:00") },
-                Item("🌇", "Evening") { send(30, 18f, done = "18:00") },
+                Item("⛅", "Evening") { send(30, 18f, done = "18:00") },
                 Item("🌙", "Night") { send(30, 23f, done = "23:00") },
-                switch("⏸", "Stop the clock", STOP),
+                switch("⌛", "Stop the clock", STOP),
                 cycle("⏱", "Game speed", listOf("1x" to 1f, "0.5x" to 0.5f, "0.25x" to 0.25f, "1.5x" to 1.5f)) { slow = it; push() },
                 Item("🏃", "Everyone panics") { send(25, done = "Panic!") },
                 Item("💥", "Blow up cars near me") { send(24, done = "Boom") },
                 Item("🗑", "Remove cars near me", red = true) { send(23, done = "Streets are clear") },
             ) },
             open("🎬", "Missions") { listOf(
-                Item("⏩", "Next checkpoint") { send(41, done = "You are there") },
+                Item("»", "Next checkpoint") { send(41, done = "You are there") },
                 Item("🗑", "Stop this mission", red = true, ask = true) { send(42, done = "Mission stopped") },
             ) + ModMenuData.missions.map { (name, items) -> open("🎬", name) {
-                items.map { (n, id) -> Item("▶", n, ask = true) { backup("mission"); send(40, id.toFloat(), done = n) } }
+                items.map { (n, id) -> Item("►", n, ask = true) { backup("mission"); send(40, id.toFloat(), done = n) } }
             } } },
             open("⚙", "Settings") { listOf(
                 switch("🎥", "Free camera", FREECAM),
                 switch("👁", "Hide game buttons", NOHUD),
-                switch("📊", "Show fps", FPS),
+                switch("🎯", "Show fps", FPS),
                 cycle("📱", "Frame rate", listOf("Auto" to 0f, "60" to 60f, "30" to 30f)) { host.frameRate(if (it == 0f) null else it.toInt()) },
                 Item("📐", "Menu size", value = { if (prefs.getFloat("size2", 1f) > 1f) "Big" else "Normal" }) {
                     prefs.edit().putFloat("size2", if (prefs.getFloat("size2", 1f) > 1f) 1f else 1.25f).apply(); reopen()
                 },
                 Item("💾", "Save game") { send(43, done = "Saved") },
-                Item("🔄", "Undo cheats, old save", ask = true) { restore("before") },
+                Item("↻", "Undo cheats, old save", ask = true) { restore("before") },
                 Item("📤", "Share log") { close(); host.shareLog() },
-                Item("🔄", "Restart game", ask = true) { host.restart() },
+                Item("↻", "Restart game", ask = true) { host.restart() },
             ) },
             Item("🗑", "Turn everything off", red = true) { allOff() },
         )
@@ -396,7 +396,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         val page = here
         title.text = page.name.uppercase(Locale.US)
         titleIcon.text = page.icon
-        val items = (if (pages.size > 1) listOf(Item("◀", "Back") { back() }) else emptyList()) + page.items()
+        val items = (if (pages.size > 1) listOf(Item("←", "Back") { back() }) else emptyList()) + page.items()
         page.at = page.at.coerceIn(0, maxOf(items.size - 1, 0))
         rows = items.mapIndexed { i, item ->
             val view = LinearLayout(activity).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(14), dp(9), dp(14), dp(9)) }
