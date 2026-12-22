@@ -674,6 +674,35 @@ bool FastFloatEnabled() {
     return g_fast_float.load(std::memory_order_relaxed);
 }
 
+namespace {
+// Revival: which of dynarmic's shortcuts (Dynarmic::A32::RevivalFast) this launch uses. files/rio_jit holds the sum
+// of the bits; without the file it is all of them, and 0 is the translation as it was up to b64.
+std::uint32_t RevivalFastBits() {
+    static const std::uint32_t bits = [] {
+        std::uint32_t value = 63;
+        char cmdline[256] = {};
+        if (FILE* f = std::fopen("/proc/self/cmdline", "rb")) {
+            std::fread(cmdline, 1, sizeof(cmdline) - 1, f);
+            std::fclose(f);
+        }
+        std::string package(cmdline);
+        if (const auto colon = package.find(':'); colon != std::string::npos) {
+            package.resize(colon);
+        }
+        if (FILE* f = std::fopen(("/data/data/" + package + "/files/rio_jit").c_str(), "rb")) {
+            unsigned read = 0;
+            if (std::fscanf(f, "%u", &read) == 1) {
+                value = read & 63u;
+            }
+            std::fclose(f);
+        }
+        ARMBAT_LOG_INFO("RioJit", "fast translation bits: %u", value);
+        return value;
+    }();
+    return bits;
+}
+}  // namespace
+
 struct A32Machine::Impl {
     // dynarmic drops its whole translation cache when less than a megabyte is
     // left, and re-translates everything the guest touches afterwards. A game
@@ -762,6 +791,7 @@ struct A32Machine::Impl {
         // the one that faulted. The check costs three host instructions on the
         // path that already made a host call, and only there.
         user_config.check_halt_on_memory_access = true;
+        user_config.revival_fast = RevivalFastBits();
         if (config.fastmem && arena.Ok() && !armbat::DebugSlowMemory()) {
             user_config.fastmem_pointer = reinterpret_cast<std::uintptr_t>(arena.Base());
         }

@@ -70,6 +70,26 @@ if(warm_check EQUAL 0)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
         COMMAND_ERROR_IS_FATAL ANY)
 endif()
+# Revival: UserConfig::revival_fast, faster translated code (see the patch). Goes on top of the one above.
+execute_process(
+    COMMAND git apply --check "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-fast.patch"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+    RESULT_VARIABLE fast_check OUTPUT_QUIET ERROR_QUIET)
+if(fast_check EQUAL 0)
+    execute_process(
+        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-fast.patch"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+        COMMAND_ERROR_IS_FATAL ANY)
+else()
+    execute_process(
+        COMMAND git apply --check -R "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-fast.patch"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
+        RESULT_VARIABLE fast_applied OUTPUT_QUIET ERROR_QUIET)
+    if(NOT fast_applied EQUAL 0)
+        message(FATAL_ERROR "third_party/dynarmic holds another version of dynarmic-fast.patch: "
+                            "run 'git -C third_party/dynarmic checkout .' and configure again")
+    endif()
+endif()
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)
