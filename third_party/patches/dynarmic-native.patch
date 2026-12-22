@@ -1,0 +1,373 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 60c2b5c..edc0654 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -164,7 +164,8 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+ }
+ 
+ // Revival: the kernel's compare-and-swap helper as armbat installs it, and libgcc's add and subtract built on it.
+-// Returns 1 (cmpxchg), 2 (add), 3 (sub), 4 (a hash table's find), 5 (the loop of the transparent nodes' heapsort) or 0.
++// Returns 1 (cmpxchg), 2 (add), 3 (sub), 4 (a hash table's find), 5 (the loop of the transparent nodes' heapsort),
++// 6 (memcpy), 7 and 8 (the skinning loops for two and for four streams) or 0.
+ // The words must match exactly.
+ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     static constexpr std::array<u32, 8> cmpxchg{0xE1923F9F, 0xE1530000, 0x1A000002, 0xE1823F91, 0xE3530000, 0x03A00000, 0x13A00001, 0xE12FFF1E};
+@@ -173,7 +174,7 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     static constexpr std::array<u32, 28> lookup{0xE92D41F0, 0xE5925000, 0xE5917018, 0xE1A04000, 0xE5916014, 0xE1A00005, 0xE1A01007, 0xEBFDD317, 0xE7963101, 0xE0861101, 0xE3530000, 0x0A000005, 0xE5132008, 0xE1550002, 0x0A000008, 0xE5933000, 0xE3530000, 0x1AFFFFF9, 0xE0863107, 0xE5843000, 0xE7963107, 0xE1A00004, 0xE5843004, 0xE8BD81F0, 0xE5841000, 0xE1A00004, 0xE5843004, 0xE8BD81F0};
+     static constexpr std::array<u32, 6> uidivmod{0xE3510000, 0x0AFFFFD7, 0xE733F110, 0xE0610193, 0xE1A00003, 0xE12FFF1E};
+     const A32::LocationDescriptor location{descriptor};
+-    constexpr u32 any = A32::RevivalAtomics | A32::RevivalLookups | A32::RevivalSort;
++    constexpr u32 any = A32::RevivalAtomics | A32::RevivalLookups | A32::RevivalSort | A32::RevivalMemcpy | A32::RevivalSkin;
+     if ((conf.revival_fast & any) == 0 || !conf.fastmem_pointer || location.TFlag() || location.EFlag()
+         || location.SingleStepping() || !fastmem_manager.SupportsFastmem() || !fastmem_manager.ShouldFastmem({descriptor, 0})) {
+         return 0;
+@@ -181,6 +182,25 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     const u32 pc = location.PC();
+     const auto word = [&](size_t i) { return conf.callbacks->MemoryReadCode(pc + static_cast<u32>(i * 4)).value_or(0); };
+     const u32 first = word(0);
++    const auto hash_of = [&](u32 start, size_t words) {
++        u64 hash = 0xCBF29CE484222325;
++        for (size_t i = 0; i < words; i++) {
++            hash = (hash ^ conf.callbacks->MemoryReadCode(start + static_cast<u32>(i * 4)).value_or(0)) * 0x100000001B3;
++        }
++        return hash;
++    };
++
++    if ((conf.revival_fast & A32::RevivalMemcpy) != 0 && first == 0xE92D4011 && word(1) == 0xE24DD01C && word(2) == 0xF5D0F000) {
++        return hash_of(pc, 199) == 0xC0F09DF421665B4D ? 6 : 0;
++    }
++    if ((conf.revival_fast & A32::RevivalSkin) != 0) {
++        if (first == 0xE5913004 && word(1) == 0xE2467004 && word(2) == 0xE1A01006) {
++            return hash_of(pc - 0x830, 862) == 0x990B6DA87586F0E1 ? 7 : 0;
++        }
++        if (first == 0xEDDC7A00 && word(1) == 0xEEF57A40 && word(2) == 0xEEF1FA10) {
++            return hash_of(pc - 0x3F0, 862) == 0x990B6DA87586F0E1 ? 8 : 0;
++        }
++    }
+ 
+     if ((conf.revival_fast & A32::RevivalLookups) != 0 && first == lookup[0] && word(1) == lookup[1]) {
+         for (size_t i = 2; i < lookup.size(); i++) {
+@@ -233,7 +253,7 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+ 
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     next_intrinsic = FindIntrinsic(descriptor);
+-    if (next_intrinsic != 0 && next_intrinsic != 5) {
++    if (next_intrinsic != 0 && next_intrinsic < 5) {  // the others go in front of the block as it was
+         // EmitA32Intrinsic does the work in front of this block, which is only the return.
+         const A32::LocationDescriptor location{descriptor};
+         next_intrinsic_pc = location.PC();
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 6eeff2e..d3aac08 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -8,8 +8,13 @@
+ #    include <sys/auxv.h>
+ #endif
+ 
++#if defined(__aarch64__)
++#    include <arm_neon.h>
++#endif
++
+ #include <array>
+ #include <cstring>
++#include <memory>
+ #include <vector>
+ 
+ #include <mcl/bit/bit_field.hpp>
+@@ -921,6 +926,258 @@ done:
+     }
+ }
+ 
++// Revival: the vertex loops of glitch::collada::detail::CSoftwareSkinTechnique::skin at their heads, 0x7c0710 (position
++// and normal) and 0x7c02d0 (those, tangent and binormal). Every vertex is the sum over its bones of weight * (bone
++// matrix * vector). This does all vertices but the last, which the guest's own loop does, so that all its registers end
++// up as always. The first vertex was the guest's as well: the head is only branched to from the end of the loop. The
++// operations and their order are the original's, three of them at a time; products are not fused with sums, as the
++// translated code does not either.
++#if defined(__aarch64__)
++static inline float32x4_t Times(float32x4_t a, float32x4_t b) {
++    float32x4_t result;  // written out so that no compiler fuses it with the addition behind it
++    asm("fmul %0.4s, %1.4s, %2.4s" : "=w"(result) : "w"(a), "w"(b));
++    return result;
++}
++
++template<size_t streams>
++static void SkinVertices(u8* memory, u32* regs) {
++    struct Stream {
++        u32 from, from_step, to, to_step;
++    };
++    u8* const frame = memory + regs[13];
++    const auto slot = [&](u32 offset) -> u32& { return *reinterpret_cast<u32*>(frame + offset); };
++    const auto word = [&](u32 address) {
++        u32 value;
++        std::memcpy(&value, memory + address, 4);
++        return value;
++    };
++
++    constexpr bool four = streams == 4;
++    u32& index = slot(four ? 0x70 : 0x08);
++    const u32 end = slot(0x64);
++    if (index >= end || end - index < 2) {
++        return;
++    }
++    const u32 count = end - index - 1;
++    const u32 self = four ? slot(0x94) : regs[1];
++    const u32 influences = memory[word(self + 4) + 0x70];
++    const u32 weight_step = slot(0x6C);
++    const u8* const bones = memory + word(word(slot(0x58) + slot(four ? 0xA4 : 0x18)));
++    u32 weights = four ? regs[4] + 4 : regs[6];  // a byte for each bone's number stands in the four bytes before them
++
++    std::array<Stream, streams> s;
++    if constexpr (four) {
++        s = {{{slot(0x4C), slot(0x60), regs[10], slot(0x5C)},
++              {slot(0x54), slot(0x8C), regs[9], slot(0x90)},
++              {regs[7], slot(0x84), regs[11], slot(0x88)},
++              {slot(0x50), slot(0x7C), regs[8], slot(0x80)}}};
++    } else {
++        s = {{{regs[8], slot(0x60), regs[10], slot(0x5C)},
++              {regs[11], slot(0x0C), regs[9], slot(0x14)}}};
++    }
++
++    for (u32 n = 0; n < count; n++) {
++        std::array<std::array<float32x4_t, 3>, streams> in;
++        std::array<float32x4_t, streams> sum;
++        for (size_t i = 0; i < streams; i++) {
++            std::array<float, 3> v;
++            std::memcpy(v.data(), memory + s[i].from, 12);
++            in[i] = {vdupq_n_f32(v[0]), vdupq_n_f32(v[1]), vdupq_n_f32(v[2])};
++            sum[i] = vdupq_n_f32(0.0f);
++        }
++        const u8* const number = memory + weights - 4;
++        for (u32 bone = 0; bone < influences; bone++) {
++            float weight;
++            std::memcpy(&weight, memory + weights + bone * 4, 4);
++            if (weight == 0.0f) {
++                break;
++            }
++            const float32x4_t w = vdupq_n_f32(weight);
++            const float* const m = reinterpret_cast<const float*>(bones + number[bone] * 68u);
++            const float32x4_t m0 = vld1q_f32(m), m1 = vld1q_f32(m + 4), m2 = vld1q_f32(m + 8), m3 = vld1q_f32(m + 12);
++            float32x4_t t = vaddq_f32(Times(in[0][1], m1), Times(in[0][0], m0));
++            t = vaddq_f32(t, m3);
++            t = vaddq_f32(t, Times(in[0][2], m2));
++            sum[0] = vaddq_f32(sum[0], Times(w, t));
++            for (size_t i = 1; i < streams; i++) {
++                t = vaddq_f32(Times(in[i][0], m0), Times(in[i][1], m1));
++                t = vaddq_f32(t, Times(in[i][2], m2));
++                sum[i] = vaddq_f32(sum[i], Times(w, t));
++            }
++        }
++        for (size_t i = 0; i < streams; i++) {
++            float* const to = reinterpret_cast<float*>(memory + s[i].to);
++            vst1_f32(to, vget_low_f32(sum[i]));
++            vst1q_lane_f32(to + 2, sum[i], 2);
++            s[i].from += s[i].from_step;
++            s[i].to += s[i].to_step;
++        }
++        weights += weight_step;
++    }
++
++    index += count;
++    regs[10] = s[0].to;
++    regs[9] = s[1].to;
++    if constexpr (four) {
++        slot(0x4C) = s[0].from;
++        slot(0x54) = s[1].from;
++        regs[7] = s[2].from;
++        regs[11] = s[2].to;
++        slot(0x50) = s[3].from;
++        regs[8] = s[3].to;
++        regs[4] = weights - 4;
++        regs[1] = weights;
++        regs[12] = weights;
++    } else {
++        regs[8] = s[0].from;
++        regs[11] = s[1].from;
++        regs[6] = weights;
++    }
++}
++#endif
++
++// Revival: memcpy(r0, r1, r2) of the guest's bionic, in front of the original. Reads and writes nothing outside the two
++// ranges. Overlapping ranges, where the order of the steps would show, and memory that cannot be reached directly are
++// left to the original, which starts over: until the return nothing of the guest's registers has changed.
++static void EmitMemcpy(oaknut::CodeGenerator& code, EmitContext& ctx) {
++    constexpr size_t regs = offsetof(A32JitState, regs);
++    auto original = std::make_shared<oaknut::Label>();
++    std::vector<CodePtr> accesses;
++    const auto guest_access = [&] { accesses.push_back(code.xptr<CodePtr>()); };
++    oaknut::Label below16, below8, below4, to32, to64, loop, tail, done;
++
++    code.LDP(W0, W1, Xstate, regs);
++    code.LDR(W2, Xstate, regs + 2 * sizeof(u32));
++    code.SUB(W3, W0, W1);
++    code.CMP(W3, W2);
++    code.B(LO, *original);
++    code.SUB(W3, W1, W0);
++    code.CMP(W3, W2);
++    code.B(LO, *original);
++    code.ADD(X0, Xfastmem, X0);
++    code.ADD(X1, Xfastmem, X1);
++    code.ADD(X3, X0, X2);  // the ends
++    code.ADD(X4, X1, X2);
++    code.CMP(X2, 16);
++    code.B(LO, below16);
++    code.CMP(X2, 32);
++    code.B(LS, to32);
++    code.CMP(X2, 64);
++    code.B(LS, to64);
++
++    code.l(loop);
++    guest_access();
++    code.LDP(Q0, Q1, X1);
++    guest_access();
++    code.LDP(Q2, Q3, X1, 32);
++    code.ADD(X1, X1, 64);
++    guest_access();
++    code.STP(Q0, Q1, X0);
++    guest_access();
++    code.STP(Q2, Q3, X0, 32);
++    code.ADD(X0, X0, 64);
++    code.SUB(X2, X2, 64);
++    code.CMP(X2, 64);
++    code.B(HI, loop);
++    // 1 to 64 bytes are left; there are at least 64 before the end
++    guest_access();
++    code.LDP(Q0, Q1, X4, -64);
++    guest_access();
++    code.LDP(Q2, Q3, X4, -32);
++    guest_access();
++    code.STP(Q0, Q1, X3, -64);
++    guest_access();
++    code.STP(Q2, Q3, X3, -32);
++    code.B(done);
++
++    code.l(to64);
++    guest_access();
++    code.LDP(Q0, Q1, X1);
++    guest_access();
++    code.LDP(Q2, Q3, X4, -32);
++    guest_access();
++    code.STP(Q0, Q1, X0);
++    guest_access();
++    code.STP(Q2, Q3, X3, -32);
++    code.B(done);
++
++    code.l(to32);
++    guest_access();
++    code.LDR(Q0, X1);
++    guest_access();
++    code.LDUR(Q1, X4, -16);
++    guest_access();
++    code.STR(Q0, X0);
++    guest_access();
++    code.STUR(Q1, X3, -16);
++    code.B(done);
++
++    code.l(below16);
++    code.CMP(X2, 8);
++    code.B(LO, below8);
++    guest_access();
++    code.LDR(X5, X1);
++    guest_access();
++    code.LDUR(X6, X4, -8);
++    guest_access();
++    code.STR(X5, X0);
++    guest_access();
++    code.STUR(X6, X3, -8);
++    code.B(done);
++
++    code.l(below8);
++    code.CMP(X2, 4);
++    code.B(LO, below4);
++    guest_access();
++    code.LDR(W5, X1);
++    guest_access();
++    code.LDUR(W6, X4, -4);
++    guest_access();
++    code.STR(W5, X0);
++    guest_access();
++    code.STUR(W6, X3, -4);
++    code.B(done);
++
++    code.l(below4);
++    code.CBZ(X2, done);
++    code.LSR(X7, X2, 1);
++    guest_access();
++    code.LDRB(W5, X1);
++    guest_access();
++    code.LDRB(W6, X1, X7);
++    guest_access();
++    code.LDURB(W8, X4, -1);
++    guest_access();
++    code.STRB(W5, X0);
++    guest_access();
++    code.STRB(W6, X0, X7);
++    guest_access();
++    code.STURB(W8, X3, -1);
++
++    code.l(done);  // bx lr
++    const A32::LocationDescriptor location{ctx.block.Location()};
++    code.LDR(W0, Xstate, regs + 14 * sizeof(u32));
++    code.MOV(Wscratch0, static_cast<u32>(location.UniqueHash() >> 32));
++    code.AND(Wscratch1, W0, 0xFFFFFFFE);
++    code.BFXIL(Wscratch0, W0, 0, 1);
++    code.STP(Wscratch1, Wscratch0, Xstate, regs + 15 * sizeof(u32));
++    EmitA32Terminal(code, ctx, IR::Term::PopRSBHint{}, location, false);
++    code.l(*original);
++
++    ctx.deferred_emits.emplace_back([&code, &ctx, accesses, original] {
++        for (const CodePtr place : accesses) {
++            ctx.ebi.fastmem_patch_info.emplace(
++                place - ctx.ebi.entry_point,
++                FastmemPatchInfo{
++                    .marker = DoNotFastmemMarker{ctx.block.Location(), 0},
++                    .fc = FakeCall{.call_pc = mcl::bit_cast<u64>(code.xptr<void*>())},
++                    .recompile = false,  // only this call
++                });
++        }
++        code.B(*original);
++    });
++}
++
+ // Revival: the reference counts of the game. Every one went through __kuser_cmpxchg, which cost two calls out of the
+ // emitted code (LDREX and STREX) and four blocks. The registers and flags the guest gets back are the same.
+ void EmitA32Intrinsic(oaknut::CodeGenerator& code, EmitContext& ctx) {
+@@ -930,11 +1187,22 @@ void EmitA32Intrinsic(oaknut::CodeGenerator& code, EmitContext& ctx) {
+     CodePtr access = nullptr;
+     std::vector<CodePtr> accesses;
+ 
+-    if (kind == 5) {
++    if (kind == 6) {
++        EmitMemcpy(code, ctx);
++        return;
++    }
++    if (kind >= 5) {
+         // Nothing is allocated yet at the start of a block, and the block itself follows as it always was.
+         code.MOV(X0, Xfastmem);
+         code.ADD(X1, Xstate, regs);
+-        code.MOV(Xscratch0, mcl::bit_cast<u64>(&SortTransparentNodes));
++#if defined(__aarch64__)
++        const u64 routine = kind == 5   ? mcl::bit_cast<u64>(&SortTransparentNodes)
++                            : kind == 7 ? mcl::bit_cast<u64>(&SkinVertices<2>)
++                                        : mcl::bit_cast<u64>(&SkinVertices<4>);
++#else
++        const u64 routine = mcl::bit_cast<u64>(&SortTransparentNodes);
++#endif
++        code.MOV(Xscratch0, routine);
+         code.BLR(Xscratch0);
+         return;
+     }
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index 3bb047f..50cc551 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -128,6 +128,8 @@ enum RevivalFast : std::uint32_t {
+     RevivalReturns = 32,    ///< the return stack's position lives in a host register, not in memory (not with cycle counting)
+     RevivalLookups = 64,    ///< boost::unordered find() with an integer key is one piece of host code
+     RevivalSort = 128,      ///< glitch's heapsort of the transparent nodes runs natively, see SortTransparentNodes
++    RevivalMemcpy = 256,    ///< bionic's memcpy runs as host code
++    RevivalSkin = 512,      ///< the vertex loops of glitch's CSoftwareSkinTechnique::skin run natively, see SkinVertices
+     RevivalLongBlocks = 16, ///< ARM blocks run on past forward conditional branches and predicated instructions
+ };
+ 
