@@ -2367,7 +2367,34 @@ void RioMenuInfo(std::uint32_t* out) {
     const std::lock_guard lock(rio_menu_mutex);
     std::memcpy(out, rio_menu_info, sizeof(rio_menu_info));
 }
+// Test scripts give their commands in files/rio_do instead of tapping through the menu: lines "id a b c name",
+// or "on bits" for the switches (added to the menu's own; "on 0" takes them back). Read twice a second and removed.
+std::atomic<std::uint32_t> rio_do_on{0};
+void RioDoFile() {
+    static auto checked = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    if (now - checked < std::chrono::milliseconds(500)) return;
+    checked = now;
+    static const std::string path = [] {
+        std::string p = RioClockPath();
+        return p.replace(p.rfind('/') + 1, std::string::npos, "rio_do");
+    }();
+    std::FILE* f = std::fopen(path.c_str(), "r");
+    if (f == nullptr) return;
+    char line[160];
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        unsigned bits = 0;
+        int id = 0;
+        float a = 0, b = 0, c = 0;
+        char name[44] = {};
+        if (std::sscanf(line, "on %u", &bits) == 1) rio_do_on = bits;
+        else if (std::sscanf(line, "%d %f %f %f %43[^\n]", &id, &a, &b, &c, name) >= 1 && id > 0) RioMenuCommandAdd(id, a, b, c, name);
+    }
+    std::fclose(f);
+    std::remove(path.c_str());
+}
 void RioMenuFrame(std::byte* raw) {
+    RioDoFile();
     static auto last = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     const float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.05f);
@@ -2392,6 +2419,7 @@ void RioMenuFrame(std::byte* raw) {
     static_assert(sizeof(RioMenuCommand) == 60);
     std::memcpy(raw, &command, sizeof(command));
     RioMenuState state = rio_menu;
+    state.on |= rio_do_on.load(std::memory_order_relaxed);
     for (float& v : state.move) v *= dt;
     for (float& v : state.look) v *= dt;
     static_assert(sizeof(RioMenuState) == 36);
