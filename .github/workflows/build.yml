@@ -183,14 +183,21 @@ jobs:
         # variant for debug only, so the tests stay on debug; the native build
         # still happens once, for the release variant that ships.
         run: |
+          set -o pipefail
           ccache --zero-stats
           # The revival branch only needs the APK; the tests build a second variant.
           tests=":app:testDebugUnitTest"
           if [ "$GITHUB_REF_NAME" = "rio-standalone" ]; then tests=""; fi
-          ./gradlew --no-daemon $tests \
-            :app:assembleRelease \
-            -ParmbatChannel="$ARMBAT_CHANNEL" \
-            -ParmbatBuildId="$GITHUB_SHA"
+          # The plugin server sometimes does not answer; that is over a moment later. A real error fails again.
+          for try in 1 2 3; do
+            ./gradlew --no-daemon $tests \
+              :app:assembleRelease \
+              -ParmbatChannel="$ARMBAT_CHANNEL" \
+              -ParmbatBuildId="$GITHUB_SHA" 2>&1 | tee gradle.log && exit 0
+            grep -q "was not found in any of the following sources" gradle.log || exit 1
+            sleep 20
+          done
+          exit 1
 
       - name: Compiler cache stats
         # The hit rate is the only evidence that the cache is doing anything;
