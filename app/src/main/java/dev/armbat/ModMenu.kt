@@ -338,6 +338,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 switch("🧲", "Car magnet", MAGNET),
                 switch("❄", "Freeze all cars", STILL),
                 Item("👋", "Push cars away") { send(48, 32f, done = "Out of my way") },
+                Item("🚁", "Fly-by") { send(52, done = "Look up") },
                 Item("🎉", "Crowd around me, 12") { val all = ModMenuData.people[2].second; for (i in 0 until 12) ui.postDelayed({ send(21, 0f, 15f, i.toFloat(), all.random().second, "Hello everybody") }, i * 300L) },
                 switch("🚀", "Turbo vehicles", TURBO),
                 switch("🚷", "Empty streets", EMPTY),
