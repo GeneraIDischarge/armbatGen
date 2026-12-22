@@ -60,36 +60,39 @@ endif()
 # --- Dynarmic (pinned fork, A32 frontend, arm64 backend) ---------------------
 # Revival: Jit::TakeNewBlocks / Jit::Precompile, used to translate at start-up
 # what earlier launches needed. Applied once to the pinned submodule.
-execute_process(
-    COMMAND git apply --check "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-warm-start.patch"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
-    RESULT_VARIABLE warm_check OUTPUT_QUIET ERROR_QUIET)
-if(warm_check EQUAL 0)
+# Revival: UserConfig::revival_fast, faster translated code (dynarmic-fast), and native hash lookups and sorting on top
+# of it (dynarmic-lookups). The patches build on each other, so only the last one can be recognised as applied.
+set(rio_patches dynarmic-warm-start dynarmic-fast dynarmic-lookups)
+set(rio_patch_dir "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches")
+set(rio_patch_left ${rio_patches})
+list(REVERSE rio_patches)
+foreach(patch IN LISTS rio_patches)  # newest first: everything up to the one that comes off cleanly is there
     execute_process(
-        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-warm-start.patch"
+        COMMAND git apply --check -R "${rio_patch_dir}/${patch}.patch"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
-        COMMAND_ERROR_IS_FATAL ANY)
-endif()
-# Revival: UserConfig::revival_fast, faster translated code (see the patch). Goes on top of the one above.
-execute_process(
-    COMMAND git apply --check "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-fast.patch"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
-    RESULT_VARIABLE fast_check OUTPUT_QUIET ERROR_QUIET)
-if(fast_check EQUAL 0)
+        RESULT_VARIABLE rio_applied OUTPUT_QUIET ERROR_QUIET)
+    if(rio_applied EQUAL 0)
+        list(FIND rio_patch_left ${patch} rio_index)
+        math(EXPR rio_index "${rio_index} + 1")
+        list(LENGTH rio_patch_left rio_count)
+        if(rio_index LESS rio_count)
+            list(SUBLIST rio_patch_left ${rio_index} -1 rio_patch_left)
+        else()
+            set(rio_patch_left)
+        endif()
+        break()
+    endif()
+endforeach()
+foreach(patch IN LISTS rio_patch_left)
     execute_process(
-        COMMAND git apply "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-fast.patch"
+        COMMAND git apply "${rio_patch_dir}/${patch}.patch"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
-        COMMAND_ERROR_IS_FATAL ANY)
-else()
-    execute_process(
-        COMMAND git apply --check -R "${CMAKE_CURRENT_SOURCE_DIR}/third_party/patches/dynarmic-fast.patch"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/third_party/dynarmic"
-        RESULT_VARIABLE fast_applied OUTPUT_QUIET ERROR_QUIET)
-    if(NOT fast_applied EQUAL 0)
-        message(FATAL_ERROR "third_party/dynarmic holds another version of dynarmic-fast.patch: "
+        RESULT_VARIABLE rio_applied)
+    if(NOT rio_applied EQUAL 0)
+        message(FATAL_ERROR "${patch}.patch does not fit third_party/dynarmic, which probably holds another version of it: "
                             "run 'git -C third_party/dynarmic checkout .' and configure again")
     endif()
-endif()
+endforeach()
 set(DYNARMIC_FRONTENDS "A32" CACHE STRING "" FORCE)
 set(DYNARMIC_TESTS OFF CACHE BOOL "" FORCE)
 set(DYNARMIC_USE_BUNDLED_EXTERNALS ON CACHE BOOL "" FORCE)

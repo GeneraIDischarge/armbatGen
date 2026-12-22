@@ -1,0 +1,295 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index 3397ac0..60c2b5c 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -164,18 +164,53 @@ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+ }
+ 
+ // Revival: the kernel's compare-and-swap helper as armbat installs it, and libgcc's add and subtract built on it.
+-// Returns 1 (cmpxchg), 2 (add), 3 (sub) or 0. The words must match exactly.
++// Returns 1 (cmpxchg), 2 (add), 3 (sub), 4 (a hash table's find), 5 (the loop of the transparent nodes' heapsort) or 0.
++// The words must match exactly.
+ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+     static constexpr std::array<u32, 8> cmpxchg{0xE1923F9F, 0xE1530000, 0x1A000002, 0xE1823F91, 0xE3530000, 0x03A00000, 0x13A00001, 0xE12FFF1E};
+     static constexpr std::array<u32, 14> add{0xE92D41F0, 0xE59F7028, 0xE1A05000, 0xE1A06001, 0xE5950000, 0xE1A02005, 0xE0864000,
+                                              0xE1A01004, 0xE12FFF37, 0xE3500000, 0x1AFFFFF8, 0xE1A00004, 0xE8BD81F0, 0xFFFF0FC0};
++    static constexpr std::array<u32, 28> lookup{0xE92D41F0, 0xE5925000, 0xE5917018, 0xE1A04000, 0xE5916014, 0xE1A00005, 0xE1A01007, 0xEBFDD317, 0xE7963101, 0xE0861101, 0xE3530000, 0x0A000005, 0xE5132008, 0xE1550002, 0x0A000008, 0xE5933000, 0xE3530000, 0x1AFFFFF9, 0xE0863107, 0xE5843000, 0xE7963107, 0xE1A00004, 0xE5843004, 0xE8BD81F0, 0xE5841000, 0xE1A00004, 0xE5843004, 0xE8BD81F0};
++    static constexpr std::array<u32, 6> uidivmod{0xE3510000, 0x0AFFFFD7, 0xE733F110, 0xE0610193, 0xE1A00003, 0xE12FFF1E};
+     const A32::LocationDescriptor location{descriptor};
+-    if ((conf.revival_fast & A32::RevivalAtomics) == 0 || !conf.fastmem_pointer || location.TFlag() || location.EFlag()
++    constexpr u32 any = A32::RevivalAtomics | A32::RevivalLookups | A32::RevivalSort;
++    if ((conf.revival_fast & any) == 0 || !conf.fastmem_pointer || location.TFlag() || location.EFlag()
+         || location.SingleStepping() || !fastmem_manager.SupportsFastmem() || !fastmem_manager.ShouldFastmem({descriptor, 0})) {
+         return 0;
+     }
+     const u32 pc = location.PC();
+     const auto word = [&](size_t i) { return conf.callbacks->MemoryReadCode(pc + static_cast<u32>(i * 4)).value_or(0); };
++    const u32 first = word(0);
++
++    if ((conf.revival_fast & A32::RevivalLookups) != 0 && first == lookup[0] && word(1) == lookup[1]) {
++        for (size_t i = 2; i < lookup.size(); i++) {
++            if (i != 7 && word(i) != lookup[i]) {
++                return 0;
++            }
++        }
++        const u32 call = word(7);  // must be a call of __aeabi_uidivmod
++        if ((call >> 24) != 0xEB) {
++            return 0;
++        }
++        const u32 divide = pc + 7 * 4 + 8 + static_cast<u32>(static_cast<s32>(call << 8) >> 6);
++        for (size_t i = 0; i < uidivmod.size(); i++) {
++            if (conf.callbacks->MemoryReadCode(divide + static_cast<u32>(i * 4)).value_or(0) != uidivmod[i]) {
++                return 0;
++            }
++        }
++        return 4;
++    }
++    if ((conf.revival_fast & A32::RevivalSort) != 0 && first == 0xE59D402C && word(1) == 0xE28D809C && word(2) == 0xE59D6020) {
++        u64 hash = 0xCBF29CE484222325;
++        for (size_t i = 0; i < 227; i++) {
++            hash = (hash ^ word(i)) * 0x100000001B3;
++        }
++        return hash == 0xD37E8BA8C1D08F5B ? 5 : 0;
++    }
++    if ((conf.revival_fast & A32::RevivalAtomics) == 0) {
++        return 0;
++    }
++
+     if (pc == 0xFFFF0FC0) {
+         for (size_t i = 0; i < cmpxchg.size(); i++) {
+             if (word(i) != cmpxchg[i]) {
+@@ -198,7 +233,7 @@ u32 A32AddressSpace::FindIntrinsic(IR::LocationDescriptor descriptor) const {
+ 
+ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+     next_intrinsic = FindIntrinsic(descriptor);
+-    if (next_intrinsic != 0) {
++    if (next_intrinsic != 0 && next_intrinsic != 5) {
+         // EmitA32Intrinsic does the work in front of this block, which is only the return.
+         const A32::LocationDescriptor location{descriptor};
+         next_intrinsic_pc = location.PC();
+@@ -206,11 +241,11 @@ IR::Block A32AddressSpace::GenerateIR(IR::LocationDescriptor descriptor) const {
+         A32::IREmitter ir{block, location, conf.arch_version};
+         const auto target = ir.GetRegister(A32::Reg::R14);
+         if (next_intrinsic != 1) {
+-            ir.SetRegister(A32::Reg::R14, ir.Imm32(location.PC() + 0x24));  // what the BLX inside leaves there
++            ir.SetRegister(A32::Reg::R14, ir.Imm32(location.PC() + (next_intrinsic == 4 ? 0x20 : 0x24)));  // what the call inside leaves there
+         }
+         ir.BXWritePC(target);
+         ir.SetTerm(IR::Term::PopRSBHint{});
+-        block.SetEndLocation(location.AdvancePC(next_intrinsic == 1 ? 32 : 56));
++        block.SetEndLocation(location.AdvancePC(next_intrinsic == 1 ? 32 : next_intrinsic == 4 ? 112 : 56));
+         block.CycleCount() = 1;
+         Optimization::NamingPass(block);
+         return block;
+diff --git a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+index 372375a..6eeff2e 100644
+--- a/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
++++ b/src/dynarmic/backend/arm64/emit_arm64_a32.cpp
+@@ -8,6 +8,10 @@
+ #    include <sys/auxv.h>
+ #endif
+ 
++#include <array>
++#include <cstring>
++#include <vector>
++
+ #include <mcl/bit/bit_field.hpp>
+ #include <mcl/bit_cast.hpp>
+ #include <oaknut/oaknut.hpp>
+@@ -831,15 +835,150 @@ static bool HostHasAtomics() {
+ #endif
+ }
+ 
++// Revival: the second half of glitch::core::heapsort<CSceneManager::STransparentNodeEntry>, at the head of its outer
++// loop (libgl2jni.so 0x48ee60). Every turn moves the first entry of the heap to the end and repairs the heap. This does
++// as many turns as it can, in exactly the steps of the original, and leaves the guest's own loop to do the next one:
++// the last ones always, and any turn that meets two entries of the same priority and distance with a material each,
++// whose order only the engine's own comparison knows. Such a turn has written nothing when this returns.
++// At this point every guest register but SP is dead; the loop's state is in the frame.
++static void SortTransparentNodes(u8* memory, const u32* guest_regs) {
++    struct Entry {
++        u32 node;
++        u32 data;
++        u32 material;
++        s32 priority;
++        float distance;
++    };
++    static_assert(sizeof(Entry) == 20);
++    enum class Order { Before, NotBefore, AskGuest };
++    const auto compare = [](const Entry& a, const Entry& b) {
++        if (a.priority != b.priority) {
++            return a.priority > b.priority ? Order::Before : Order::NotBefore;
++        }
++        if (a.distance > b.distance) {
++            return Order::Before;
++        }
++        if (a.distance != b.distance) {  // also when one is not a number, like the original
++            return Order::NotBefore;
++        }
++        if (a.material != 0 && b.material != 0) {
++            return Order::AskGuest;
++        }
++        if (a.material != b.material) {
++            return b.material > a.material ? Order::Before : Order::NotBefore;
++        }
++        return a.node < b.node ? Order::Before : Order::NotBefore;
++    };
++
++    u8* const frame = memory + guest_regs[13];
++    u32 base, count, last;
++    std::memcpy(&base, frame + 0x2C, 4);
++    std::memcpy(&count, frame + 0x24, 4);
++    std::memcpy(&last, frame + 0x1C, 4);
++    if ((base & 3) != 0 || static_cast<s32>(count) < 3 || last != base + (count - 1) * sizeof(Entry)) {
++        return;
++    }
++    Entry* const heap = reinterpret_cast<Entry*>(memory + base) - 1;  // counted from 1
++    const u32 before = count;
++    while (count > 2) {
++        const Entry moving = heap[count];
++        std::array<u32, 32> path;
++        size_t depth = 0;
++        u32 at = 1;
++        for (u32 child = 2; child < count; child = at * 2) {
++            if (child + 1 < count) {
++                const Order order = compare(heap[child], heap[child + 1]);
++                if (order == Order::AskGuest) {
++                    goto done;
++                }
++                child += order == Order::Before;
++            }
++            const Order order = compare(moving, heap[child]);
++            if (order == Order::AskGuest) {
++                goto done;
++            }
++            if (order == Order::NotBefore) {
++                break;
++            }
++            path[depth++] = child;
++            at = child;
++        }
++        const Entry first = heap[1];
++        at = 1;
++        for (size_t i = 0; i < depth; i++) {
++            heap[at] = heap[path[i]];
++            at = path[i];
++        }
++        heap[at] = moving;
++        heap[count] = first;
++        count--;
++    }
++done:
++    if (count != before) {
++        last = base + (count - 1) * static_cast<u32>(sizeof(Entry));
++        std::memcpy(frame + 0x24, &count, 4);
++        std::memcpy(frame + 0x1C, &last, 4);
++    }
++}
++
+ // Revival: the reference counts of the game. Every one went through __kuser_cmpxchg, which cost two calls out of the
+ // emitted code (LDREX and STREX) and four blocks. The registers and flags the guest gets back are the same.
+ void EmitA32Intrinsic(oaknut::CodeGenerator& code, EmitContext& ctx) {
+     constexpr size_t regs = offsetof(A32JitState, regs);
+     const u32 kind = ctx.conf.intrinsic;
+     const bool lse = HostHasAtomics();
+-    CodePtr access;
+-
+-    if (kind == 1) {
++    CodePtr access = nullptr;
++    std::vector<CodePtr> accesses;
++
++    if (kind == 5) {
++        // Nothing is allocated yet at the start of a block, and the block itself follows as it always was.
++        code.MOV(X0, Xfastmem);
++        code.ADD(X1, Xstate, regs);
++        code.MOV(Xscratch0, mcl::bit_cast<u64>(&SortTransparentNodes));
++        code.BLR(Xscratch0);
++        return;
++    }
++    if (kind == 4) {
++        // find(result = r0, table = r1, key = r2): table[5] buckets, table[6] their number; a node's key is 8 bytes
++        // in front of it. Nothing is written before the last access that can fail.
++        const auto guest_access = [&] { accesses.push_back(code.xptr<CodePtr>()); };
++        oaknut::Label again, found, missing;
++        code.LDP(W0, W1, Xstate, regs);
++        code.LDR(W2, Xstate, regs + 2 * sizeof(u32));
++        code.ADD(X6, Xfastmem, X1);
++        code.ADD(X5, Xfastmem, X2);
++        guest_access();
++        code.LDP(W6, W7, X6, 0x14);
++        guest_access();
++        code.LDR(W5, X5);
++        code.UDIV(W8, W5, W7);
++        code.MSUB(W8, W8, W7, W5);
++        code.ADD(W12, W6, W8, LSL, 2);
++        code.MOV(W9, W12);
++        guest_access();
++        code.LDR(W3, Xfastmem, X12);
++        code.CBZ(W3, missing);
++        code.l(again);
++        code.ADD(X11, Xfastmem, X3);
++        guest_access();
++        code.LDUR(W2, X11, -8);
++        code.CMP(W2, W5);
++        code.B(EQ, found);
++        guest_access();
++        code.LDR(W3, X11);
++        code.CBNZ(W3, again);
++        code.l(missing);
++        code.ADD(W9, W6, W7, LSL, 2);
++        guest_access();
++        code.LDR(W3, Xfastmem, X9);
++        code.l(found);
++        code.ADD(X10, Xfastmem, X0);
++        guest_access();
++        code.STP(W9, W3, X10);
++        code.STP(W0, W12, Xstate, regs);
++        code.STP(W2, W3, Xstate, regs + 2 * sizeof(u32));
++        code.MOV(W6, 0x60000000);  // both ways out end on a comparison that found equality
++    } else if (kind == 1) {
+         code.LDP(W0, W1, Xstate, regs);
+         code.LDR(W2, Xstate, regs + 2 * sizeof(u32));
+         code.ADD(X4, Xfastmem, X2);
+@@ -890,16 +1029,21 @@ void EmitA32Intrinsic(oaknut::CodeGenerator& code, EmitContext& ctx) {
+     }
+     code.STR(W6, Xstate, offsetof(A32JitState, cpsr_nzcv));
+ 
+-    ctx.deferred_emits.emplace_back([&code, &ctx, access] {
++    if (access) {
++        accesses.push_back(access);
++    }
++    ctx.deferred_emits.emplace_back([&code, &ctx, accesses] {
+         // Memory the arena cannot serve: nothing has changed yet, so this block is dropped for good and the
+         // guest's own instructions run instead and report it.
+-        ctx.ebi.fastmem_patch_info.emplace(
+-            access - ctx.ebi.entry_point,
+-            FastmemPatchInfo{
+-                .marker = DoNotFastmemMarker{ctx.block.Location(), 0},
+-                .fc = FakeCall{.call_pc = mcl::bit_cast<u64>(code.xptr<void*>())},
+-                .recompile = true,
+-            });
++        for (const CodePtr place : accesses) {
++            ctx.ebi.fastmem_patch_info.emplace(
++                place - ctx.ebi.entry_point,
++                FastmemPatchInfo{
++                    .marker = DoNotFastmemMarker{ctx.block.Location(), 0},
++                    .fc = FakeCall{.call_pc = mcl::bit_cast<u64>(code.xptr<void*>())},
++                    .recompile = true,
++                });
++        }
+         code.MOV(Wscratch0, ctx.conf.intrinsic_pc);
+         code.STR(Wscratch0, Xstate, offsetof(A32JitState, regs) + sizeof(u32) * 15);
+         EmitRelocation(code, ctx, LinkTarget::ReturnToDispatcher);
+diff --git a/src/dynarmic/interface/A32/config.h b/src/dynarmic/interface/A32/config.h
+index c3418f1..3bb047f 100644
+--- a/src/dynarmic/interface/A32/config.h
++++ b/src/dynarmic/interface/A32/config.h
+@@ -126,6 +126,8 @@ enum RevivalFast : std::uint32_t {
+     RevivalFloatMem = 4,    ///< single floats go between memory and FP registers without a stop in an integer register
+     RevivalAtomics = 8,     ///< __kuser_cmpxchg and libgcc's atomic add/sub become one host atomic
+     RevivalReturns = 32,    ///< the return stack's position lives in a host register, not in memory (not with cycle counting)
++    RevivalLookups = 64,    ///< boost::unordered find() with an integer key is one piece of host code
++    RevivalSort = 128,      ///< glitch's heapsort of the transparent nodes runs natively, see SortTransparentNodes
+     RevivalLongBlocks = 16, ///< ARM blocks run on past forward conditional branches and predicated instructions
+ };
+ 
