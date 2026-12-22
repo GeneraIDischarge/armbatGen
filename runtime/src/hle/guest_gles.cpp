@@ -2498,6 +2498,88 @@ void Link(unsigned int program, void (*link)(unsigned int)) {
 
 }  // namespace rio_shader_cache
 
+// Revival: the sea's shader only shows its texture, so it stayed bright
+// turquoise at night. It gets one more factor, the light on the sky, which the
+// game sends once a frame (glPixelStorei 0x52490007, address of three floats).
+// The engine never sees the new uniform: it would take it for one of its own
+// material parameters. GL thread only.
+namespace rio_sea {
+
+struct Program {
+    unsigned int id = 0;
+    int location = -1;
+    unsigned int hidden = 0;   // index of the uniform that the engine must not see
+};
+std::vector<Program> programs;
+float light[3] = {1.0f, 1.0f, 1.0f};
+constexpr const char* kMark = "rioSeaLight";
+
+bool Patch(std::string& source) {
+    const std::size_t main = source.find("void main()");
+    if (main == std::string::npos ||
+        source.find("texture2D(Diffuse, vCoord0)") == std::string::npos ||
+        source.find("FrameBufferScale") != std::string::npos) {
+        return false;
+    }
+    source.replace(main, 11, "uniform lowp vec3 rioSeaLight;\nvoid rioSea()");
+    // The driver and the engine both hand over text that may end in a zero.
+    while (!source.empty() && source.back() == '\0') source.pop_back();
+    source += "\nvoid main() { rioSea(); gl_FragColor.rgb *= rioSeaLight; }\n";
+    return true;
+}
+
+Program* Find(unsigned int id) {
+    for (Program& program : programs) {
+        if (program.id == id) return &program;
+    }
+    return nullptr;
+}
+
+void Forget(unsigned int id) {
+    programs.erase(std::remove_if(programs.begin(), programs.end(),
+                                  [id](const Program& p) { return p.id == id; }),
+                   programs.end());
+}
+
+void Linked(unsigned int id) {
+    static const auto location = Gl<int (*)(unsigned int, const char*)>("glGetUniformLocation");
+    static const auto get_program =
+        Gl<void (*)(unsigned int, unsigned int, int*)>("glGetProgramiv");
+    static const auto active =
+        Gl<void (*)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*)>(
+            "glGetActiveUniform");
+    Forget(id);
+    if (location == nullptr || get_program == nullptr || active == nullptr) return;
+    Program program;
+    program.id = id;
+    program.location = location(id, kMark);
+    if (program.location < 0) return;
+    int count = 0;
+    get_program(id, 0x8b86 /* GL_ACTIVE_UNIFORMS */, &count);
+    for (int i = 0; i < count; ++i) {
+        char name[64] = {};
+        int size = 0;
+        unsigned int type = 0;
+        active(id, static_cast<unsigned int>(i), sizeof(name), nullptr, &size, &type, name);
+        if (std::strcmp(name, kMark) == 0) {
+            program.hidden = static_cast<unsigned int>(i);
+            programs.push_back(program);
+            ARMBAT_LOG_INFO("Armbat", "sea: night light in program %u", id);
+            return;
+        }
+    }
+}
+
+void Used(unsigned int id) {
+    if (programs.empty()) return;
+    const Program* program = Find(id);
+    if (program == nullptr) return;
+    static const auto set = Gl<void (*)(int, float, float, float)>("glUniform3f");
+    if (set != nullptr) set(program->location, light[0], light[1], light[2]);
+}
+
+}  // namespace rio_sea
+
 // Runs after every link and costs one status query when it succeeded. When the
 // driver refused it and the attached shaders declare one uniform at different
 // precisions, declares it at the highest of them the fragment stage supports and
@@ -3092,6 +3174,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 std::memcpy(raw, &value, 8);
             }
             ARMBAT_LOG_INFO("RioClock", "restore %.2f h", saved / 3600000.0);
+            return;
+        }
+        if (call.Arg(0) == 0x52490007u) {
+            const std::byte* raw = call.Mapped(call.Arg(1), sizeof(rio_sea::light));
+            if (raw != nullptr) std::memcpy(rio_sea::light, raw, sizeof(rio_sea::light));
             return;
         }
         if (call.Arg(0) == 0x52490006u) {
@@ -3731,10 +3818,19 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             sizes[static_cast<std::size_t>(i)] =
                 static_cast<int>(copies[static_cast<std::size_t>(i)].size());
         }
-        function(call.Arg(0), count, strings.data(), sizes.data());
+        // The engine may send its defines and the text apart: look at the whole.
+        std::string whole;
+        for (const std::string& part : copies) whole += part;
+        int pieces = count;
+        if (rio_sea::Patch(whole)) {
+            pieces = 1;
+            strings.assign(1, whole.data());
+            sizes.assign(1, static_cast<int>(whole.size()));
+        }
+        function(call.Arg(0), pieces, strings.data(), sizes.data());
         {
             std::string joined;
-            for (int i = 0; i < count; ++i) {
+            for (int i = 0; i < pieces; ++i) {
                 joined.append(strings[static_cast<std::size_t>(i)],
                               static_cast<std::size_t>(sizes[static_cast<std::size_t>(i)]));
             }
@@ -3881,6 +3977,16 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         rio_shader_cache::Link(call.Arg(0), function);
+        bool sea = false;
+        {
+            std::lock_guard lock(rio_shader_cache::mutex);
+            for (const unsigned int shader : rio_shader_cache::attached[call.Arg(0)]) {
+                const auto found = rio_shader_cache::sources.find(shader);
+                sea = sea || (found != rio_shader_cache::sources.end() &&
+                              found->second.find(rio_sea::kMark) != std::string::npos);
+            }
+        }
+        if (sea) rio_sea::Linked(call.Arg(0));
     });
     registry.Add("glValidateProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glValidateProgram");
@@ -3890,6 +3996,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         static const auto function = Gl<void (*)(unsigned int)>("glUseProgram");
         rio_render_machine.store(&call.Machine(), std::memory_order_relaxed);
         if (function != nullptr) function(call.Arg(0));
+        rio_sea::Used(call.Arg(0));
     });
     registry.Add("glDeleteShader", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glDeleteShader");
@@ -3901,6 +4008,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     registry.Add("glDeleteProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glDeleteProgram");
         if (function != nullptr) function(call.Arg(0));
+        rio_sea::Forget(call.Arg(0));
         std::lock_guard lock(rio_shader_cache::mutex);
         rio_shader_cache::attached.erase(call.Arg(0));
         rio_shader_cache::bindings.erase(call.Arg(0));
@@ -4001,6 +4109,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         function(program, name, out);
+        if (name == 0x8b86 /* GL_ACTIVE_UNIFORMS */ && *out > 0 &&
+            rio_sea::Find(program) != nullptr) {
+            --*out;
+        }
         if (name == 0x8b86 /* GL_ACTIVE_UNIFORMS */ || name == 0x8b89 /* GL_ACTIVE_ATTRIBUTES */
             || program == 0) {
             static std::atomic<unsigned> counted{0};
@@ -4319,7 +4431,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             if (name.bytes != nullptr) static_cast<char*>(name.bytes)[0] = '\0';
             return;
         }
-        function(call.Arg(0), call.Arg(1), size, length, components, type,
+        const rio_sea::Program* sea = rio_sea::Find(call.Arg(0));
+        const unsigned int index =
+            call.Arg(1) + (sea != nullptr && call.Arg(1) >= sea->hidden ? 1u : 0u);
+        function(call.Arg(0), index, size, length, components, type,
                  static_cast<char*>(name.bytes));
         // A render thread was seen re-entering this call and glGetUniformLocation
         // in a tight loop, which is what an enumeration with a bogus bound looks
