@@ -125,7 +125,7 @@ class GuestActivity : ComponentActivity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (GameBundle.present(this)) {
             ArmbatLog.i("DevPanel", "build $RIO_BUILD")
-            android.widget.Toast.makeText(this, "Gangstar Rio build $RIO_BUILD", android.widget.Toast.LENGTH_LONG).show()
+            ArmbatLog.i("RioBuild", "Gangstar Rio build $RIO_BUILD")
             mods = ModMenu(this, modHost)
             window.decorView.postDelayed({ showDevButton() }, 1500)
             window.decorView.postDelayed({ StickOverlay.attach(this) }, 1500)
@@ -774,4 +774,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 63
+private const val RIO_BUILD = 64

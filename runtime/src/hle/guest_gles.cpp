@@ -2651,7 +2651,10 @@ void main() {
   mediump float b = texture2D(Diffuse, vec2(-vCoord0.y, vCoord0.x) * 0.61 + vec2(-t * 0.024, t * 0.017)).r;
   mediump float c = texture2D(Diffuse, vec2(vCoord0.y, vCoord0.x) * 0.09 + vec2(t * 0.006, -t * 0.004)).r;
   mediump float mean = texture2D(Diffuse, vCoord0, 9.0).r;
-  mediump float h = a + b + c - 3.0 * mean;
+  // small ripples: up close only, further out their smaller copies are flat
+  mediump float d = texture2D(Diffuse, vCoord0 * 5.3 + vec2(t * 0.11, t * 0.07)).r;
+  mediump float e = texture2D(Diffuse, vec2(vCoord0.y, -vCoord0.x) * 8.7 + vec2(-t * 0.16, t * 0.12)).r;
+  mediump float h = a + b + c + 0.9 * (d + e) - 4.8 * mean;
   mediump vec3 light = rioSeaLight.rgb;
   gl_FragColor.rgb = gl_FragColor.rgb * light * mix(vec3(0.50, 0.74, 0.86), vec3(1.0, 1.04, 1.06), clamp(0.55 + 1.5 * h, 0.0, 1.0))
       + vec3(1.0, 0.96, 0.86) * max(light, vec3(0.12, 0.14, 0.18)) * (smoothstep(0.24, 0.55, h) * 0.38);
