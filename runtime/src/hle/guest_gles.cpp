@@ -3176,6 +3176,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             ARMBAT_LOG_INFO("RioClock", "restore %.2f h", saved / 3600000.0);
             return;
         }
+        if (call.Arg(0) == 0x52490008u) {
+            // Revival: the game found a street light picture of the wrong hour.
+            const std::uint32_t n = call.Arg(1);
+            if (n <= 20 || n % 50 == 0) ARMBAT_LOG_INFO("RioClock", "light set corrected, %u so far", n);
+            return;
+        }
         if (call.Arg(0) == 0x52490007u) {
             const std::byte* raw = call.Mapped(call.Arg(1), sizeof(rio_sea::light));
             if (raw != nullptr) std::memcpy(rio_sea::light, raw, sizeof(rio_sea::light));
