@@ -49,7 +49,10 @@ class GuestActivity : ComponentActivity() {
     private lateinit var guest: GuestLauncher
 
     /** Controllers: straight into the game, and a pointer for its menus. */
-    private val gamepad by lazy { GamepadBridge(this) { guest.pressBack() } }
+    private val gamepad by lazy { GamepadBridge(this, { mods }) { guest.pressBack() } }
+
+    /** The mod menu, once the game is up. */
+    private var mods: ModMenu? = null
 
     /** The stage the boot screen shows while the archive is prepared. */
     private var stage by mutableStateOf(LaunchStage.PREPARE)
@@ -101,6 +104,7 @@ class GuestActivity : ComponentActivity() {
             this,
             object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
+                    if (mods?.back() == true) return
                     if (guest.pressBack()) {
                         return
                     }
@@ -122,6 +126,7 @@ class GuestActivity : ComponentActivity() {
         if (GameBundle.present(this)) {
             ArmbatLog.i("DevPanel", "build $RIO_BUILD")
             android.widget.Toast.makeText(this, "Gangstar Rio build $RIO_BUILD", android.widget.Toast.LENGTH_LONG).show()
+            mods = ModMenu(this, modHost)
             window.decorView.postDelayed({ showDevButton() }, 1500)
             window.decorView.postDelayed({ StickOverlay.attach(this) }, 1500)
             gamepad.start()
@@ -437,14 +442,15 @@ class GuestActivity : ComponentActivity() {
         if (isFinishing || devButton != null) return
         runCatching {
             val label = TextView(this).apply {
-                text = "DEV"
+                text = "MOD"
                 setTextColor(Color.WHITE)
                 textSize = 9f
                 alpha = 0.5f
                 typeface = Typeface.DEFAULT_BOLD
                 setPadding(24, 4, 24, 4)
                 setBackgroundColor(0x44000000)
-                setOnClickListener { showDevPanel() }
+                setOnClickListener { mods?.toggleOpen() ?: showDevPanel() }
+                setOnLongClickListener { showDevPanel(); true }
             }
             val popup = android.widget.PopupWindow(
                 label,
@@ -575,6 +581,28 @@ class GuestActivity : ComponentActivity() {
         }.onFailure { ArmbatLog.w("DevPanel", "scenarios: $it") }
     }
 
+    private val modHost = object : ModMenu.Host {
+        override fun toast(text: String) = this@GuestActivity.toast(text)
+        override fun tune(line: String) = sendKey(line)
+        override fun restart() = restartGame()
+        override fun shareLog() { guest.devInfo(); LogShare.share(this@GuestActivity) }
+        override fun screenTests() = showDevPanel()
+        override fun frameRate(rate: Int?) {
+            val file = File(filesDir, "rio_fps")
+            runCatching { if (rate == null) file.delete() else file.writeText(rate.toString()) }
+            wantedRate()
+            lockRefreshRate()
+        }
+    }
+
+    private fun sendKey(line: String) {
+        runCatching {
+            val part = File(filesDir, "rio_cmd.part")
+            part.writeText(line)
+            check(part.renameTo(File(filesDir, "rio_cmd.txt")))
+        }.onFailure { ArmbatLog.w("DevPanel", "command: $it") }
+    }
+
     override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
         gamepad.onTouch()
         return super.dispatchTouchEvent(ev)
@@ -590,7 +618,7 @@ class GuestActivity : ComponentActivity() {
         if (gamepad.onKey(event)) return true
         if (event.keyCode == KeyEvent.KEYCODE_BACK) {
             if (event.action == KeyEvent.ACTION_DOWN) {
-                backKeyDelivered = guest.pressBack()
+                backKeyDelivered = mods?.back() == true || guest.pressBack()
                 if (backKeyDelivered) {
                     return true
                 }
@@ -604,6 +632,7 @@ class GuestActivity : ComponentActivity() {
 
     override fun onDestroy() {
         runCatching { devButton?.dismiss() }
+        mods?.destroy()
         StickOverlay.detach()
         devButton = null
         if (isFinishing) runCatching { java.io.File(filesDir, "game_running").delete() }
@@ -741,4 +770,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 54
+private const val RIO_BUILD = 55

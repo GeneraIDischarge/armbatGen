@@ -1370,6 +1370,9 @@ std::uint32_t RioVehicleBeat();
 int RioStickRadius();
 std::uint32_t RioPad(bool on, float lx, float ly, float rx, float ry, float lt, float rt,
                      std::uint32_t keys);
+void RioMenuCommandAdd(int id, float a, float b, float c, const char* name);
+void RioMenuSet(std::uint32_t on, const float* v);
+void RioMenuInfo(std::uint32_t* out);
 }
 namespace {
 std::atomic<armbat::A32Machine*> g_present_machine{nullptr};
@@ -1421,6 +1424,32 @@ Java_dev_armbat_GuestNatives_rioPad(JNIEnv* /*env*/, jobject /*self*/, jboolean 
                                     jint keys) {
     return static_cast<jint>(armbat::RioPad(on == JNI_TRUE, lx, ly, rx, ry, lt, rt,
                                             static_cast<std::uint32_t>(keys)));
+}
+
+// The mod menu: a command for the game, the state of the switches, and what the
+// game reports back (twelve words, see tools/mod/mod.c).
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_rioMenuCommand(JNIEnv* env, jobject /*self*/, jint id, jfloat a,
+                                            jfloat b, jfloat c, jstring name) {
+    const char* text = name != nullptr ? env->GetStringUTFChars(name, nullptr) : nullptr;
+    armbat::RioMenuCommandAdd(id, a, b, c, text);
+    if (text != nullptr) env->ReleaseStringUTFChars(name, text);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_rioMenuSet(JNIEnv* env, jobject /*self*/, jint on, jfloatArray values) {
+    float v[8] = {1, 1, 1, 0, 0, 0, 0, 0};
+    if (values != nullptr && env->GetArrayLength(values) >= 8) env->GetFloatArrayRegion(values, 0, 8, v);
+    armbat::RioMenuSet(static_cast<std::uint32_t>(on), v);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_rioMenuInfo(JNIEnv* env, jobject /*self*/, jintArray out) {
+    std::uint32_t words[12] = {};
+    armbat::RioMenuInfo(words);
+    if (out != nullptr && env->GetArrayLength(out) >= 12) {
+        env->SetIntArrayRegion(out, 0, 12, reinterpret_cast<const jint*>(words));
+    }
 }
 
 // Revival hitch profiler: called from a watchdog while a frame is overdue.

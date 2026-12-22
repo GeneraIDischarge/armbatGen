@@ -347,6 +347,15 @@ internal object GuestNatives {
         on: Boolean, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float, keys: Int,
     ): Int
 
+    /** Mod menu: one command for the game, run on its next frame (numbers in tools/mod/mod.c). */
+    external fun rioMenuCommand(id: Int, a: Float, b: Float, c: Float, name: String?)
+
+    /** Mod menu: the switches as bits, and run, world and clock speed, camera move x3 and turn x2. */
+    external fun rioMenuSet(on: Int, values: FloatArray)
+
+    /** Mod menu: play, last result, x, y, z, hour, speed, wanted, cash, commands done, in a vehicle (floats as bits). */
+    external fun rioMenuInfo(out: IntArray)
+
     /**
      * Sets the guest Activity's mUiThread, which Activity.attach() normally does.
      * The platform denies this application's classes the reflection that field

@@ -27,9 +27,15 @@ import kotlin.math.sqrt
  * In menus the left stick or the d-pad moves a pointer, A taps, B goes back and
  * the right stick scrolls.
  *
+ * Both sticks pressed together open the mod menu, which the pad then steers.
+ *
  * Switched off by a file named rio_pad_off in the app's files folder.
  */
-class GamepadBridge(private val activity: Activity, private val back: () -> Boolean) {
+class GamepadBridge(
+    private val activity: Activity,
+    private val mods: () -> ModMenu?,
+    private val back: () -> Boolean,
+) {
 
     private companion object {
         const val A = 1; const val B = 2; const val X = 4; const val Y = 8
@@ -51,6 +57,7 @@ class GamepadBridge(private val activity: Activity, private val back: () -> Bool
     private var lt = 0f; private var rt = 0f
     private var ticking = false
     private var lastTick = 0L
+    private var nextStep = 0L
 
     private val codes = mapOf(
         KeyEvent.KEYCODE_BUTTON_A to A, KeyEvent.KEYCODE_BUTTON_B to B,
@@ -181,6 +188,25 @@ class GamepadBridge(private val activity: Activity, private val back: () -> Bool
         val now = all()
         val pressed = now and before.inv()
         val released = before and now.inv()
+        val menu = mods()
+        if (menu != null && pressed and (L3 or R3) != 0 && now and L3 != 0 && now and R3 != 0) {
+            lift(); menu.toggleOpen(); push(); schedule()
+            return
+        }
+        if (menu != null && menu.isOpen) {
+            if (pressed and (B or START) != 0) menu.back() else menu.pad(
+                (if (pressed and DOWN != 0) 1 else 0) - (if (pressed and UP != 0) 1 else 0),
+                (if (pressed and (RB or RIGHT) != 0) 1 else 0) - (if (pressed and (LB or LEFT) != 0) 1 else 0),
+                pressed and A != 0, pressed and X != 0,
+            )
+            push(); schedule()
+            return
+        }
+        if (menu != null && menu.inCamera) {
+            if (pressed and (B or START) != 0) menu.back()
+            push(); schedule()
+            return
+        }
         if (pressed and START != 0) back()
         if (play and 1 == 0) {
             if (pressed and B != 0) back()
@@ -211,8 +237,13 @@ class GamepadBridge(private val activity: Activity, private val back: () -> Bool
         // Digital triggers count in full.
         val gas = if (keys and R2 != 0 && rt == 0f) 1f else rt
         val brake = if (keys and L2 != 0 && lt == 0f) 1f else lt
+        val menu = mods()
+        val busy = menu != null && (menu.isOpen || menu.inCamera)      // the pad steers the menu or its camera, not the player
+        if (busy && menu!!.inCamera) menu.fly(lx, ly, rx, ry, brake, gas)
+        val speed = menu?.padCamera ?: 1f
         play = runCatching {
-            GuestNatives.rioPad(on, lx, ly, rx * TURN, ry * TILT, brake, gas, (keys or hat) and 0x1fff)
+            if (busy) GuestNatives.rioPad(on, 0f, 0f, 0f, 0f, 0f, 0f, 0)
+            else GuestNatives.rioPad(on, lx, ly, rx * TURN * speed, ry * TILT * speed, brake, gas, (keys or hat) and 0x1fff)
         }.getOrDefault(play)
     }
 
@@ -263,7 +294,15 @@ class GamepadBridge(private val activity: Activity, private val back: () -> Bool
             val was = play
             push()
             val root = activity.window?.decorView
-            if (root != null && root.width > 0) {
+            val menu = mods()
+            if (menu != null && menu.isOpen) {
+                pointer?.visibility = View.GONE
+                val way = if (ly > 0.5f) 1 else if (ly < -0.5f) -1 else 0
+                if (way == 0) nextStep = 0L else if (now >= nextStep) {
+                    nextStep = now + (if (nextStep == 0L) 350_000_000L else 130_000_000L)
+                    menu.pad(way, 0, false, false)
+                }
+            } else if (root != null && root.width > 0) {
                 if (play and 1 == 0) {
                     if (was and 1 != 0) lift()
                     menu(root, dt)

@@ -15,6 +15,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <string>
@@ -2279,6 +2280,66 @@ void RioPadFrame(std::byte* raw) {
     std::memcpy(raw + 32, &keys, 4);
 }
 
+// ---- revival: the mod menu -------------------------------------------------
+// Switches and one command a frame from the app's menu to the game, and back
+// what the game is doing (glPixelStorei 0x52490009, struct M of tools/mod/mod.c).
+struct RioMenuCommand {
+    std::uint32_t id = 0;
+    float a = 0, b = 0, c = 0;
+    char name[44] = {};
+};
+struct RioMenuState {
+    std::uint32_t on = 0;
+    float run = 1, slow = 1, clock = 1;
+    float move[3] = {}, look[2] = {};   // free camera: cm and degrees a second
+};
+std::mutex rio_menu_mutex;
+std::deque<RioMenuCommand> rio_menu_queue;
+RioMenuState rio_menu;
+std::uint32_t rio_menu_info[12] = {};
+void RioMenuCommandAdd(int id, float a, float b, float c, const char* name) {
+    RioMenuCommand command;
+    command.id = static_cast<std::uint32_t>(id);
+    command.a = a; command.b = b; command.c = c;
+    if (name != nullptr) std::strncpy(command.name, name, sizeof(command.name) - 1);
+    const std::lock_guard lock(rio_menu_mutex);
+    if (rio_menu_queue.size() < 16) rio_menu_queue.push_back(command);
+}
+void RioMenuSet(std::uint32_t on, const float* v) {
+    const std::lock_guard lock(rio_menu_mutex);
+    rio_menu.on = on; rio_menu.run = v[0]; rio_menu.slow = v[1]; rio_menu.clock = v[2];
+    std::memcpy(rio_menu.move, v + 3, sizeof(rio_menu.move));
+    std::memcpy(rio_menu.look, v + 6, sizeof(rio_menu.look));
+}
+void RioMenuInfo(std::uint32_t* out) {
+    const std::lock_guard lock(rio_menu_mutex);
+    std::memcpy(out, rio_menu_info, sizeof(rio_menu_info));
+}
+void RioMenuFrame(std::byte* raw) {
+    static auto last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::min(std::chrono::duration<float>(now - last).count(), 0.05f);
+    last = now;
+    const std::lock_guard lock(rio_menu_mutex);
+    std::memcpy(rio_menu_info, raw + 96, sizeof(rio_menu_info));
+    RioMenuCommand command;
+    // At the title screen commands are thrown away, not kept for later.
+    if (rio_menu_info[0] == 0) rio_menu_queue.clear();
+    if (!rio_menu_queue.empty()) {
+        command = rio_menu_queue.front();
+        rio_menu_queue.pop_front();
+        ARMBAT_LOG_INFO("RioMenu", "command %u %g %g %g %s", command.id, command.a, command.b,
+                        command.c, command.name);
+    }
+    static_assert(sizeof(RioMenuCommand) == 60);
+    std::memcpy(raw, &command, sizeof(command));
+    RioMenuState state = rio_menu;
+    for (float& v : state.move) v *= dt;
+    for (float& v : state.look) v *= dt;
+    static_assert(sizeof(RioMenuState) == 36);
+    std::memcpy(raw + 60, &state, sizeof(state));
+}
+
 // ---- revival: the game clock survives a restart ---------------------------
 // The game starts every launch at 07:30 and a day takes over an hour, so night
 // was never reached in short sessions. The clock is written to the app's files
@@ -3174,6 +3235,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 std::memcpy(raw, &value, 8);
             }
             ARMBAT_LOG_INFO("RioClock", "restore %.2f h", saved / 3600000.0);
+            return;
+        }
+        if (call.Arg(0) == 0x52490009u) {
+            std::byte* raw = call.Mapped(call.Arg(1), 144);
+            if (raw != nullptr) RioMenuFrame(raw);
             return;
         }
         if (call.Arg(0) == 0x52490008u) {
