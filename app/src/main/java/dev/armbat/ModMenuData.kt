@@ -106,7 +106,7 @@ internal object ModMenuData {
             Place("Helipad, hospital roof", 35191f, -4663f, 3156f), Place("Helipad, east", 43893f, 41715f, 271f), Place("Helipad, south", -25928f, -36419f, 340f),
         ),
         "City" to listOf(
-            Place("Police station", 35010f, -22083f, 275f), Place("Nightclub", 22837f, -39564f, 433f), Place("Bank", 26647f, 50544f, 504f),
+            Place("Police station", 35010f, -22083f, 275f), Place("Nightclub (inside)", 22837f, -39564f, 433f), Place("Bank (inside)", 26647f, 50544f, 504f),
             Place("TV studio", 38492f, -20740f, 169f), Place("Refinery", -43872f, 65267f, 1384f), Place("Copacabana", -16674f, -50675f, 309f),
             Place("South beach", -18907f, -54484f, 240f), Place("Back alley", -30267f, 23530f, 1802f),
         ),

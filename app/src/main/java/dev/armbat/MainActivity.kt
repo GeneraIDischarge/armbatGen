@@ -1030,6 +1030,11 @@ class MainActivity : ComponentActivity() {
             )
             return
         }
+        if (bundleMode && storageReady && GameSplash.get(this) != null && notice?.text?.startsWith("Preparing") != false) {
+            // Only the first start after an update has something to unpack; then the percentage shows.
+            GameSplashScreen(note = notice?.text)
+            return
+        }
         if (bundleMode) {
             BundleScreen(
                 text = notice?.let { listOfNotNull(it.title, it.text).joinToString("\n\n") }

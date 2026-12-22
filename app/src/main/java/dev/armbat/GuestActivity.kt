@@ -180,6 +180,10 @@ class GuestActivity : ComponentActivity() {
 
     @Composable
     private fun Boot() {
+        if (GameSplash.get(this) != null) {
+            GameSplashScreen()
+            return
+        }
         LaunchScreen(
             label = label,
             iconPath = iconPath,
@@ -770,4 +774,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 61
+private const val RIO_BUILD = 62

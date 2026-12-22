@@ -23,6 +23,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.res.stringResource
@@ -159,4 +160,38 @@ private fun statusOf(stage: LaunchStage): Int = when (stage) {
     LaunchStage.NATIVE -> R.string.launch_native
     LaunchStage.RESOURCES -> R.string.launch_resources
     LaunchStage.SURFACE, LaunchStage.ACTIVITY, LaunchStage.READY -> R.string.launch_starting
+}
+
+/**
+ * The game's own start picture, carried by a single-game build (`assets/bundle/splash.jpg`,
+ * cut from the game's files when the build is packed; not part of this source).
+ */
+object GameSplash {
+    private var read = false
+    private var picture: androidx.compose.ui.graphics.ImageBitmap? = null
+
+    @Synchronized
+    fun get(context: android.content.Context): androidx.compose.ui.graphics.ImageBitmap? {
+        if (!read) {
+            read = true
+            picture = runCatching {
+                context.assets.open("bundle/splash.jpg").use { android.graphics.BitmapFactory.decodeStream(it) }?.asImageBitmap()
+            }.getOrNull()
+        }
+        return picture
+    }
+}
+
+/** Nothing but the game's start picture, so its own loading screen follows without a cut. False when the build has none. */
+@Composable
+fun GameSplashScreen(modifier: Modifier = Modifier, note: String? = null) {
+    val picture = GameSplash.get(androidx.compose.ui.platform.LocalContext.current)
+    Box(modifier.fillMaxSize().background(androidx.compose.ui.graphics.Color.Black), contentAlignment = Alignment.BottomCenter) {
+        if (picture != null) {
+            androidx.compose.foundation.Image(picture, null, Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.FillBounds)
+        }
+        if (note != null) {
+            Text(note, color = androidx.compose.ui.graphics.Color.White, fontSize = 12.sp, modifier = Modifier.padding(bottom = 14.dp))
+        }
+    }
 }
