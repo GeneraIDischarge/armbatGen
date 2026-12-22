@@ -317,6 +317,7 @@ class GuestActivity : ComponentActivity() {
                 // frame evenly, while 120/165 Hz would show 90 fps as uneven
                 // 1-2 vsync steps (judder). Take the mode closest to 90 Hz.
                 .minByOrNull { kotlin.math.abs(it.refreshRate - wantedRate()) } ?: return
+            GuestPresent.panelNanos = (1e9 / best.refreshRate).toLong()
             val attrs = window.attributes
             if (attrs.preferredDisplayModeId != best.modeId) {
                 attrs.preferredDisplayModeId = best.modeId
@@ -774,4 +775,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 65
+private const val RIO_BUILD = 66

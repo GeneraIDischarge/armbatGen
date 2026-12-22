@@ -30,6 +30,7 @@ object GuestPresent {
     @JvmStatic
     fun present() {
         nativePresent()
+        GuestNatives.rioBudget(maxOf(paceNanos, panelNanos) / 1e6f)
         FrameStats.frame(pace())
     }
 
@@ -41,6 +42,11 @@ object GuestPresent {
     @JvmField
     @Volatile
     var paceNanos = 0L
+
+    /** Time one picture stays on the panel; set by GuestActivity. */
+    @JvmField
+    @Volatile
+    var panelNanos = 11_111_111L
 
     /** When the last paced frame was due; render thread only. */
     private var deadline = 0L

@@ -96,7 +96,7 @@ internal object ModMenuData {
         "Landmarks" to listOf(
             Place("Sambadrome", 3906f, 25389f, 715f), Place("Sugarloaf, foot", 41474f, -37636f, 603f), Place("Sugarloaf, middle", 50621f, -32112f, 4430f),
             Place("Sugarloaf, top", 63109f, -32560f, 8908f), Place("Stadium", -40154f, 19851f, 1883f), Place("Globolube building", 44910f, 32167f, 291f),
-            Place("Hilltop village", -7187f, 2268f, 8969f), Place("Mountain ramp", -47980f, -10411f, 8723f),
+            Place("Rooftop, west", -30267f, 23530f, 1802f), Place("Hilltop village", -7187f, 2268f, 8969f), Place("Mountain ramp", -47980f, -10411f, 8723f),
             Place("Mountain cabin", -32956f, 483f, 7739f), Place("Favela, upper", 1878f, 9878f, 4443f), Place("Graveyard", 18744f, -17664f, 1100f),
         ),
         "Travel" to listOf(
@@ -108,7 +108,7 @@ internal object ModMenuData {
         "City" to listOf(
             Place("Police station", 35010f, -22083f, 275f), Place("Nightclub (inside)", 22837f, -39564f, 433f), Place("Bank (inside)", 26647f, 50544f, 504f),
             Place("TV studio", 38492f, -20740f, 169f), Place("Refinery", -43872f, 65267f, 1384f), Place("Copacabana", -16674f, -50675f, 309f),
-            Place("South beach", -18907f, -54484f, 240f), Place("Back alley", -30267f, 23530f, 1802f),
+            Place("South beach", -18907f, -54484f, 240f),
         ),
         "Hospitals and food" to listOf(
             Place("Hospital, downtown", 34789f, -7291f, 430f), Place("Hospital, south", -3585f, -46773f, 732f), Place("Hospital, west", -22401f, 21272f, 1963f),

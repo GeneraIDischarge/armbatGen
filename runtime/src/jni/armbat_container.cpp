@@ -1371,6 +1371,7 @@ int RioStickRadius();
 std::uint32_t RioPad(bool on, float lx, float ly, float rx, float ry, float lt, float rt,
                      std::uint32_t keys);
 void RioMenuCommandAdd(int id, float a, float b, float c, const char* name);
+void RioBudgetFrame(float target);
 void RioMenuSet(std::uint32_t on, const float* v);
 void RioMenuInfo(std::uint32_t* out);
 }
@@ -1388,6 +1389,12 @@ Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
     armbat::image::PresentNow();
     armbat::RioWarmFrame(armbat::RioRenderMachine());
     armbat::RioProfFrame(armbat::RioRenderMachine());
+}
+
+// How full the streets may be: once a frame, with the time a frame should take (ms).
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_rioBudget(JNIEnv* /*env*/, jobject /*self*/, jfloat target) {
+    armbat::RioBudgetFrame(target);
 }
 
 // Guest instructions the calling (frame) thread has translated so far.

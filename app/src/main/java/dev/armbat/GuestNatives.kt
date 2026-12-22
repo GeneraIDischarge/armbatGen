@@ -347,6 +347,9 @@ internal object GuestNatives {
         on: Boolean, lx: Float, ly: Float, rx: Float, ry: Float, lt: Float, rt: Float, keys: Int,
     ): Int
 
+    /** How full the streets may be: once a frame, on the frame thread, with the time a frame should take in ms. */
+    external fun rioBudget(target: Float)
+
     /** Mod menu: one command for the game, run on its next frame (numbers in tools/mod/mod.c). */
     external fun rioMenuCommand(id: Int, a: Float, b: Float, c: Float, name: String?)
 

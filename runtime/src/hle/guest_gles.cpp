@@ -3,6 +3,7 @@
 #include <chrono>
 #include <android/log.h>
 
+#include "rio_budget.h"
 #include "armbat/log.h"
 #include <dlfcn.h>
 #include <dirent.h>
@@ -2282,6 +2283,55 @@ void RioPadFrame(std::byte* raw) {
     std::memcpy(raw + 32, &keys, 4);
 }
 
+// ---- revival: how full the streets are -------------------------------------
+// files/rio_budget: no file or 0 = automatic, 1 to 100 = fixed (50 = middle), below 0 = the game's own limits.
+RioBudget rio_budget;
+std::atomic<int> rio_budget_fixed{0};
+std::atomic<float> rio_budget_level{0.5f};
+std::string RioClockPath();
+void RioBudgetFrame(float target) {     // the frame thread, once a frame
+    static auto last = std::chrono::steady_clock::now();
+    static double cpu_last = 0;
+    static float checked = 1e9f, logged = 0;
+    const auto now = std::chrono::steady_clock::now();
+    timespec ts{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    const double cpu = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+    const float dt = std::chrono::duration<float, std::milli>(now - last).count();
+    const bool window = rio_budget.Frame(dt, static_cast<float>(cpu - cpu_last), std::max(target, 11.0f));
+    last = now; cpu_last = cpu;
+    if ((checked += dt) > 2000.0f) {
+        checked = 0;
+        std::string path = RioClockPath();
+        path.replace(path.rfind('/') + 1, std::string::npos, "rio_budget");
+        int value = 0;
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+            if (std::fscanf(f, "%d", &value) != 1) value = 0;
+            std::fclose(f);
+        }
+        rio_budget_fixed = value;
+    }
+    rio_budget_level = rio_budget.level;
+    if (window && ++logged >= 5) {
+        logged = 0;
+        ARMBAT_LOG_INFO("RioBudget", "level=%.2f fixed=%d frame=%.1f work=%.1f target=%.1f", rio_budget.level,
+                        rio_budget_fixed.load(), rio_budget.last_avg, rio_budget.last_work, target);
+    }
+}
+void RioBudgetApply(std::byte* perf) {  // gPhonePerf, every frame of play: total, people, parked, driving at +0x8c
+    static int own[4];
+    static bool known = false;
+    if (perf == nullptr) return;
+    if (!known) { std::memcpy(own, perf + 0x8c, sizeof(own)); known = true; }
+    const int fixed = rio_budget_fixed;
+    int now[4] = {own[0], own[1], own[2], own[3]};
+    if (fixed >= 0) {
+        const auto l = RioBudget::For(fixed > 0 ? fixed / 100.0f : rio_budget_level.load());
+        now[0] = l.total; now[1] = l.people; now[2] = l.parked; now[3] = l.driving;
+    }
+    std::memcpy(perf + 0x8c, now, sizeof(now));
+}
+
 // ---- revival: the mod menu -------------------------------------------------
 // Switches and one command a frame from the app's menu to the game, and back
 // what the game is doing (glPixelStorei 0x52490009, struct M of tools/mod/mod.c).
@@ -3361,6 +3411,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             std::byte* raw = call.Mapped(call.Arg(1), 36);
             if (raw != nullptr) RioPadFrame(raw);
             return;
+        }
+        if (call.Arg(0) == 0x52490003u && call.Arg(1) != 0) {
+            RioBudgetApply(call.Mapped(call.Arg(1), 0xa0));
         }
         if (call.Arg(0) == 0x52490003u) {
             // Revival: the game's performance profile (gPhonePerf). Logged once,
