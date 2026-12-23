@@ -92,6 +92,12 @@ class GuestActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         runCatching { java.io.File(filesDir, "game_running").writeText("1") }
+        // The game library's own first-start file still asks for near models from far away (4096 0.75); 1.0 is the value of 22 Dec.
+        runCatching {
+            val tune = java.io.File(filesDir, "rio_tune.txt")
+            if (!tune.exists()) { tune.writeText("4096 1.0\n76 81000000\n276 291573378\n4099 0\n4100 1\n"); java.io.File(filesDir, "rio_tune_v5").createNewFile() }
+            else if (tune.readLines().contains("4096 0.75")) tune.writeText(tune.readLines().joinToString("\n", postfix = "\n") { if (it == "4096 0.75") "4096 1.0" else it })
+        }
         guest = GuestLauncher(this)
         // The archive has no activity left, so the task is over. A world that
         // was built never gets here: destroying it ends the process (see
@@ -775,4 +781,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 78
+private const val RIO_BUILD = 79
