@@ -2289,6 +2289,7 @@ RioBudget rio_budget;
 std::atomic<int> rio_budget_fixed{0};
 std::atomic<float> rio_budget_level{0.5f};
 std::string RioClockPath();
+std::string RioFile(const char* name);
 void RioQualityWatch(float frame, float work, float target);
 void RioBudgetFrame(float target) {     // the frame thread, once a frame
     static auto last = std::chrono::steady_clock::now();
@@ -2299,6 +2300,8 @@ void RioBudgetFrame(float target) {     // the frame thread, once a frame
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
     const double cpu = ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
     const float dt = std::chrono::duration<float, std::milli>(now - last).count();
+    static float extra = 0, slow = 0;      // files/rio_slow: this many percent more work a frame, to see here what a slower phone does
+    const float real = static_cast<float>(cpu - cpu_last) - extra;
     const bool window = rio_budget.Frame(dt, static_cast<float>(cpu - cpu_last), std::max(target, 11.0f));
     last = now; cpu_last = cpu;
     if ((checked += dt) > 2000.0f) {
@@ -2311,6 +2314,11 @@ void RioBudgetFrame(float target) {     // the frame thread, once a frame
             std::fclose(f);
         }
         rio_budget_fixed = value;
+        slow = 0;
+        if (std::FILE* f = std::fopen(RioFile("rio_slow").c_str(), "r")) {
+            if (std::fscanf(f, "%f", &slow) != 1) slow = 0;
+            std::fclose(f);
+        }
     }
     rio_budget_level = rio_budget.level;
     if (window) RioQualityWatch(rio_budget.last_avg, rio_budget.last_work, std::max(target, 11.0f));
@@ -2318,6 +2326,12 @@ void RioBudgetFrame(float target) {     // the frame thread, once a frame
         logged = 0;
         ARMBAT_LOG_INFO("RioBudget", "level=%.2f fixed=%d frame=%.1f work=%.1f target=%.1f", rio_budget.level,
                         rio_budget_fixed.load(), rio_budget.last_avg, rio_budget.last_work, target);
+    }
+    extra = 0;
+    if (slow > 0 && real > 0 && real < 100.0f) {
+        extra = real * std::min(slow, 400.0f) / 100.0f;
+        timespec t{};
+        do clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); while (t.tv_sec * 1e3 + t.tv_nsec / 1e6 < cpu + extra);
     }
 }
 void RioBudgetApply(std::byte* perf) {  // gPhonePerf, every frame of play: total, people, parked, driving at +0x8c

@@ -142,11 +142,11 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     /**
      * Picture quality. files/rio_quality, "scale mip who", is read when the game starts; "hand" or "max" = chosen here, so the game does not
      * change it by itself, no file = automatic. detail (key 4096) is the distance factor for near models, smaller = further; pool (key 88) is
-     * the room for them. Both live in files/rio_tune.txt. All of it stays until something else is picked.
+     * the room for them, 76 how far small things are drawn, 4127 the trees (-1 = as in 2011). They live in files/rio_tune.txt. All of it stays until something else is picked.
      */
-    private class Quality(val name: String, val file: String?, val detail: String, val pool: Int)
+    private class Quality(val name: String, val file: String?, val detail: String, val pool: Int, val small: String = "81000000", val trees: String = "0")
     private val qualities = listOf(
-        Quality("Auto", null, "1.0", 7680), Quality("Low", "0.6 1 hand", "1.3", 7680), Quality("Medium", "0.8 0 hand", "1.0", 7680),
+        Quality("Auto", null, "1.0", 7680), Quality("Low", "0.6 1 hand", "1.5", 7680, "18000000", "-1"), Quality("Medium", "0.8 0 hand", "1.0", 7680),
         Quality("High", "1.0 0 hand", "1.0", 7680), Quality("Max", "1.0 0 max", "0.6", 15360),
     )
     private fun quality(): Quality {
@@ -156,9 +156,9 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     private fun quality(to: Quality) {
         val done = runCatching {
             val tune = File(activity.filesDir, "rio_tune.txt")
-            val rest = if (tune.exists()) tune.readLines().filter { it.trim().substringBefore(' ') !in setOf("4096", "88") } else emptyList()
+            val rest = if (tune.exists()) tune.readLines().filter { it.trim().substringBefore(' ') !in setOf("4096", "88", "76", "4127") } else emptyList()
             val part = File(activity.filesDir, "rio_tune.part")
-            part.writeText((rest + "4096 ${to.detail}" + "88 ${to.pool}").joinToString("\n", postfix = "\n"))
+            part.writeText((rest + "4096 ${to.detail}" + "88 ${to.pool}" + "76 ${to.small}" + "4127 ${to.trees}").joinToString("\n", postfix = "\n"))
             check(part.renameTo(tune))
             val file = File(activity.filesDir, "rio_quality")
             if (to.file == null) file.delete() else file.writeText(to.file + "\n")

@@ -367,6 +367,12 @@ class GuestActivity : ComponentActivity() {
                 val scale = intent.getIntExtra(android.os.BatteryManager.EXTRA_SCALE, 100)
                 batteryLevel = if (level >= 0 && scale > 0) level * 100 / scale else -1
                 charging = intent.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) != 0
+                val now = getSystemService(android.os.BatteryManager::class.java)
+                ArmbatLog.i("RioPower", "level=$batteryLevel charging=$charging current=" +
+                    now?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CURRENT_NOW) + " charge=" +
+                    now?.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CHARGE_COUNTER) + " mV=" +
+                    intent.getIntExtra(android.os.BatteryManager.EXTRA_VOLTAGE, 0) + " heat=" +
+                    intent.getIntExtra(android.os.BatteryManager.EXTRA_TEMPERATURE, 0) / 10f + " rate=$lastRate")
             }
             val before = lastRate
             if (wantedRate() != before) {
@@ -781,4 +787,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 80
+private const val RIO_BUILD = 81
