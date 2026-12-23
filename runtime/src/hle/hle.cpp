@@ -601,7 +601,9 @@ bool HleRegistry::Dispatch(std::uint32_t svc, A32Machine& machine) {
             machine.SetReg(0, 0);
             return true;
         }
-        std::uint32_t packed = 0;
+        // 64 bits: the name's address above, the index below. As a 32-bit number (until b79) the address was cut off, no entry ever matched
+        // and every call copied, hashed and compared its name under a lock.
+        std::uint64_t packed = 0;
         {
             const std::lock_guard lock(name_cache_mutex_);
             const auto it = by_name_.find(name);
@@ -667,7 +669,7 @@ void HleRegistry::CensusCall(std::uint32_t index) const {
         return;
     }
     const std::string& name = names_[index];
-    if (name.rfind("gl", 0) != 0 && name.rfind("egl", 0) != 0) {
+    if ((name[0] != 'g' && name[0] != 'e') || (name.rfind("gl", 0) != 0 && name.rfind("egl", 0) != 0)) {
         return;
     }
     const std::uint32_t count = counts_[index].fetch_add(1, std::memory_order_relaxed) + 1;
