@@ -1025,6 +1025,56 @@ bool ValidateDrawArrays(HleCall& call, const std::shared_ptr<GlesState>& state,
            check(state->legacy_normal) && check(state->legacy_texcoord);
 }
 
+// The parts of a picture, timed (tools/clock, a library for measuring only): in and out come from the game, what lies inside a part is taken off it.
+class RioParts2 {
+public:
+    static constexpr int kGl = 61, kGather = 62;
+    void In(int id) {
+        if (id == 0 && depth_ == 0) Frame();
+        if (depth_ >= 60) return;
+        way_[depth_++] = {id, Now(), 0};
+    }
+    void Out(int id) {
+        while (depth_ > 0) {
+            const Part p = way_[--depth_];
+            const long long all = Now() - p.at;
+            all_[p.id] += all; own_[p.id] += all - p.inside; ++times_[p.id];
+            if (depth_ > 0) way_[depth_ - 1].inside += all;
+            if (p.id == id) break;
+        }
+    }
+    bool on = false;
+
+private:
+    struct Part { int id; long long at, inside; };
+    static long long Now() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    void Frame() {
+        const long long now = Now();
+        if (since_ == 0) since_ = now;
+        if (++frames_ < 60 || now - since_ < 8000000000ll) return;
+        static const char* const kNames[] = {"picture draw", "update", "world update", "menus update", "flash advance", "flash display", "hud update", "minimap draw", "3d draw", "2d draw", "scene draw", "culling", "render lists", "city piece", "mesh node", "scene update", "custom scene update", "positions", "animate root", "skin", "skin box", "person", "player", "npc", "car", "vehicle", "vehicle step", "car step", "ai", "box2d", "physics boxes", "static collisions", "physics height", "test ray", "cover", "person node", "motion", "anim of person", "spawn", "spawn zones", "garbage", "scripts", "sound", "texture stream", "city stream", "streaming update", "camera", "trains", "present", "blur", "post", "checkpoint", "scene nodes", "despawn check", "menus draw", "sun", "daytime"};
+        std::vector<int> order;
+        for (int i = 0; i < 64; ++i) if (times_[i] > 0) order.push_back(i);
+        std::sort(order.begin(), order.end(), [this](int a, int b) { return own_[a] > own_[b]; });
+        ARMBAT_LOG_INFO("RioClock2", "pictures %d in %.1f s", frames_, (now - since_) / 1e9);
+        for (int i : order) {
+            const char* name = i == kGl ? "gl draws" : i == kGather ? "gather" : i < static_cast<int>(std::size(kNames)) ? kNames[i] : "?";
+            ARMBAT_LOG_INFO("RioClock2", "own %6.3f all %6.3f times %6.1f %s", own_[i] / 1e6 / frames_, all_[i] / 1e6 / frames_, static_cast<double>(times_[i]) / frames_, name);
+        }
+        std::fill(std::begin(own_), std::end(own_), 0); std::fill(std::begin(all_), std::end(all_), 0); std::fill(std::begin(times_), std::end(times_), 0);
+        frames_ = 0; since_ = now;
+    }
+    Part way_[60] = {};
+    int depth_ = 0, frames_ = 0;
+    long long own_[64] = {}, all_[64] = {}, times_[64] = {}, since_ = 0;
+};
+RioParts2 rio_clock2;
+struct RioClockScope {
+    explicit RioClockScope(int id) : id_(rio_clock2.on ? id : -1) { if (id_ >= 0) rio_clock2.In(id_); }
+    ~RioClockScope() { if (id_ >= 0) rio_clock2.Out(id_); }
+    int id_;
+};
+
 // Revival: the city is drawn from one large client-side vertex pool, and the driver copies the whole index range of every
 // draw (up to 500 KB for a few hundred indices, 40-100 MB a frame). This gathers the vertices a draw really uses into a
 // small array, renumbers the indices and draws from that. Returns false when the draw does not qualify.
@@ -1119,6 +1169,7 @@ bool DrawCompact(HleCall& call, const std::shared_ptr<GlesState>& state, unsigne
         before += span;
     }
 
+    if (rio_clock2.on) rio_clock2.In(RioParts2::kGather);
     thread_local std::vector<std::uint32_t> seen(65536, 0);  // round << 16 | new number
     thread_local std::uint32_t round = 0;
     thread_local std::vector<std::uint16_t> used(65536);
@@ -1167,6 +1218,7 @@ bool DrawCompact(HleCall& call, const std::shared_ptr<GlesState>& state, unsigne
                 }
         }
     }
+    if (rio_clock2.on) rio_clock2.Out(RioParts2::kGather);
     if (bound != 0) {
         bind(0x8892, 0);
     }
@@ -4021,6 +4073,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             RioShade(static_cast<int>(call.Arg(1)));
             return;
         }
+        if (call.Arg(0) == 0x52490021u) { rio_clock2.on = true; rio_clock2.In(static_cast<int>(call.Arg(1) & 63)); return; }
+        if (call.Arg(0) == 0x52490022u) { rio_clock2.Out(static_cast<int>(call.Arg(1) & 63)); return; }
         if (call.Arg(0) == 0x52490020u) {
             const auto* flat = call.Arg(1) != 0 ? call.Mapped(call.Arg(1), 64) : nullptr;
             rio_flat_on = flat != nullptr;
@@ -5538,6 +5592,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), first, count);
     });
     registry.Add("glDrawElements", [state](HleCall& call) {
+        const RioClockScope clock(RioParts2::kGl);
         const RioShadeDraw shade;
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, const void*)>("glDrawElements");
