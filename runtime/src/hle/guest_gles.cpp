@@ -3666,6 +3666,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             }
             return;
         }
+        if (call.Arg(0) == 0x5249000cu) {
+            // a car waits behind a standing one: gap, offset, what it is (1 his, 2 wreck, 3 empty, 4 driven), stands, answer (9 goes round, 1 no
+            // place, 2 somebody comes, 3 wall, 8 all four ways taken) and the numbers behind it (tools/squad/squad.c)
+            if (const auto* n = reinterpret_cast<const std::int32_t*>(call.Mapped(call.Arg(1), 32))) {
+                static std::uint32_t said = 0;
+                if (n[4] == 9 || said++ % 8 < 2) ARMBAT_LOG_INFO("RioWay", "gap=%d off=%d what=%d stands=%d answer=%d %d %d car=%x", n[0], n[1], n[2], n[3], n[4], n[5], n[6], n[7]);
+            }
+            return;
+        }
         if (call.Arg(0) == 0x5249000au) {
             RioQualityApply(call.Mapped(call.Arg(1), 0xa0));
             return;
