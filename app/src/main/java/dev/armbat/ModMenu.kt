@@ -144,27 +144,60 @@ class ModMenu(private val activity: Activity, private val host: Host) {
      * change it by itself, no file = automatic. detail (key 4096) is the distance factor for near models, smaller = further; pool (key 88) is
      * the room for them, 76 how far small things are drawn, 4127 the trees (-1 = as in 2011). They live in files/rio_tune.txt. All of it stays until something else is picked.
      */
-    private class Quality(val name: String, val file: String?, val detail: String, val pool: Int, val small: String = "81000000", val trees: String = "0")
+    private class Quality(val name: String, val file: String?, val tune: Map<String, String>, val streets: String? = null)
+    private val normal = mapOf("4096" to "1.0", "88" to "7680", "76" to "81000000", "4127" to "0", "4120" to "0")
     private val qualities = listOf(
-        Quality("Auto", null, "1.0", 7680), Quality("Low", "0.6 1 hand", "1.5", 7680, "18000000", "-1"), Quality("Medium", "0.8 0 hand", "1.0", 7680),
-        Quality("High", "1.0 0 hand", "1.0", 7680), Quality("Max", "1.0 0 max", "0.6", 15360),
+        Quality("Auto", null, normal),
+        Quality("Low", "0.6 1 hand", normal + mapOf("4096" to "1.5", "76" to "18000000", "4127" to "-1", "4120" to "0.5"), "25"),
+        Quality("Medium", "0.8 0 hand", normal + mapOf("4120" to "0.5")), Quality("High", "1.0 0 hand", normal),
+        Quality("Max", "1.0 0 max", normal + mapOf("4096" to "0.6", "88" to "15360")),
     )
-    private fun quality(): Quality {
-        val text = runCatching { File(activity.filesDir, "rio_quality").readText().trim() }.getOrNull()
-        return qualities.firstOrNull { it.file == text } ?: qualities[0]
+    private fun text(name: String) = runCatching { File(activity.filesDir, name).readText().trim() }.getOrNull()
+    private fun put(name: String, text: String?) { val f = File(activity.filesDir, name); if (text == null) f.delete() else f.writeText(text + "\n") }
+    private fun tuned(key: String): String = text("rio_tune.txt")?.lines()?.lastOrNull { it.trim().substringBefore(' ') == key }?.trim()?.substringAfter(' ') ?: normal.getValue(key)
+    private fun tune(values: Map<String, String>) {
+        val tune = File(activity.filesDir, "rio_tune.txt")
+        val rest = if (tune.exists()) tune.readLines().filter { it.isNotBlank() && it.trim().substringBefore(' ') !in values } else emptyList()
+        val part = File(activity.filesDir, "rio_tune.part")
+        part.writeText((rest + values.map { "${it.key} ${it.value}" }).joinToString("\n", postfix = "\n"))
+        check(part.renameTo(tune))
     }
+    private fun same(a: String, b: String) = a == b || (a.toFloatOrNull() != null && a.toFloatOrNull() == b.toFloatOrNull())
+    /** The preset all settings belong to, or null when something was changed by hand. */
+    private fun quality(): Quality? = qualities.firstOrNull { q -> text("rio_quality").let { it == q.file || (q.file == null && it?.endsWith("hand") != true && it?.endsWith("max") != true) } && q.tune.all { same(tuned(it.key), it.value) } && text("rio_budget") == q.streets }
     private fun quality(to: Quality) {
-        val done = runCatching {
-            val tune = File(activity.filesDir, "rio_tune.txt")
-            val rest = if (tune.exists()) tune.readLines().filter { it.trim().substringBefore(' ') !in setOf("4096", "88", "76", "4127") } else emptyList()
-            val part = File(activity.filesDir, "rio_tune.part")
-            part.writeText((rest + "4096 ${to.detail}" + "88 ${to.pool}" + "76 ${to.small}" + "4127 ${to.trees}").joinToString("\n", postfix = "\n"))
-            check(part.renameTo(tune))
-            val file = File(activity.filesDir, "rio_quality")
-            if (to.file == null) file.delete() else file.writeText(to.file + "\n")
-        }.isSuccess
-        host.toast(if (done) "${to.name}: restart the game to see it" else "Could not save the quality")
+        val done = runCatching { tune(to.tune); put("rio_quality", to.file); put("rio_budget", to.streets) }.isSuccess
+        host.toast(if (done) "${to.name}: restart the game to see all of it" else "Could not save the quality")
     }
+
+    /** One graphics setting: every tap takes the next value. now = seen at once, else at the next start. */
+    private fun setting(icon: String, name: String, key: String, now: Boolean, vararg options: Pair<String, String>) = Item(icon, name, value = { options.firstOrNull { same(it.second, tuned(key)) }?.first ?: tuned(key) }) {
+        val next = options[(options.indexOfFirst { same(it.second, tuned(key)) } + 1) % options.size]
+        val done = runCatching { tune(mapOf(key to next.second)) }.isSuccess
+        host.toast(if (!done) "Could not save it" else if (now) "$name: ${next.first}" else "$name: ${next.first}, after a restart"); reopen()
+    }
+    /** Size of the picture and of the textures, "scale mip who" in files/rio_quality. */
+    private fun picture(): List<String> = (text("rio_quality") ?: "1.0 0").split(' ').let { listOf(it.getOrElse(0) { "1.0" }, it.getOrElse(1) { "0" }, it.getOrElse(2) { "" }) }
+    private fun picture(scale: String, mip: String) { runCatching { put("rio_quality", "$scale $mip " + if (picture()[2] == "max") "max" else "hand") }; host.toast("After a restart"); reopen() }
+    private fun graphics(): List<Item> = listOf(
+        Item("🖥", "Preset", value = { quality()?.name ?: "Custom" }) { quality(qualities[(qualities.indexOf(quality()) + 1) % qualities.size]); reopen() },
+        setting("👁", "View distance", "4096", true, "Very short" to "2.0", "Short" to "1.5", "Normal" to "1.0", "Far" to "0.75", "Very far" to "0.6"),
+        setting("👁", "Trees", "4127", true, "Near" to "-1", "Normal" to "0", "Far" to "1.5"),
+        setting("👁", "Small things", "76", true, "Near" to "18000000", "Normal" to "81000000"),
+        setting("⛅", "Shadows", "4120", true, "City" to "0.5", "City, cars, people" to "0"),
+        Item("🚗", "Streets", value = { when (text("rio_budget")) { null -> "Auto"; "25" -> "Quiet"; "50" -> "Normal"; "100" -> "Full"; else -> "Custom" } }) {
+            val steps = listOf(null, "25", "50", "100"); runCatching { put("rio_budget", steps[(steps.indexOf(text("rio_budget")) + 1) % steps.size]) }; reopen()
+        },
+        Item("🖥", "Resolution", value = { "${((picture()[0].toFloatOrNull() ?: 1f) * 100).toInt()} %" }) {
+            val steps = listOf("0.5", "0.6", "0.7", "0.8", "1.0"); val (scale, mip) = picture(); picture(steps[(steps.indexOf(scale) + 1) % steps.size], mip)
+        },
+        Item("🖥", "Textures", value = { if (picture()[1] == "0") "Full" else "Half" }) { val (scale, mip) = picture(); picture(scale, if (mip == "0") "1" else "0") },
+        setting("🖥", "Near buildings", "88", false, "Normal" to "7680", "Everything sharp" to "15360"),
+        cycle("📱", "Frame rate", listOf("Auto" to 0f, "60" to 60f, "30" to 30f)) { host.frameRate(if (it == 0f) null else it.toInt()) },
+        switch("🎯", "Show fps", FPS),
+        Item("↻", "Restart game", ask = true) { host.restart() },
+    )
+
     private fun saves(): List<File> = activity.filesDir.walkTopDown().onEnter { it.name != "mod_backup" }
         .filter { it.isFile && it.name.endsWith(".sav") }.toList()
 
@@ -411,11 +444,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             open("⚙", "Settings") { listOf(
                 switch("🎥", "Free camera", FREECAM),
                 switch("👁", "Hide game buttons", NOHUD),
-                switch("🎯", "Show fps", FPS),
-                cycle("📱", "Frame rate", listOf("Auto" to 0f, "60" to 60f, "30" to 30f)) { host.frameRate(if (it == 0f) null else it.toInt()) },
-                Item("🖥", "Picture quality", value = { quality().name }) {
-                    quality(qualities[(qualities.indexOf(quality()) + 1) % qualities.size]); reopen()
-                },
+                open("🖥", "Graphics") { graphics() },
                 Item("📐", "Menu size", value = { if (prefs.getFloat("size2", 1f) > 1f) "Big" else "Normal" }) {
                     prefs.edit().putFloat("size2", if (prefs.getFloat("size2", 1f) > 1f) 1f else 1.25f).apply(); reopen()
                 },

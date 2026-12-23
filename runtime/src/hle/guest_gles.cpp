@@ -2640,6 +2640,7 @@ void RioLightForget(unsigned int target, int level) {             // the game it
 // darkening twice.
 bool rio_flat_on = false;                                        // people: their corners come in the place of the world, so the matrix of the draw is changed
 float rio_flat[16];
+bool rio_state_known = false;                                    // what the driver answered about blending, depth and stencil still holds: the game has changed nothing since
 int rio_shade = 0;                                               // thousandths of the light that is left; 0 = normal drawing
 void RioShade(int left) {
     static bool said = false;
@@ -2655,6 +2656,7 @@ void RioShade(int left) {
         get(0x0b98, &before);
         mask(0xff); value(0); clear(0x0400); mask(static_cast<unsigned int>(before));
     }
+    if (rio_shade == 0) rio_state_known = false;
     rio_shade = left;
 }
 class RioShadeDraw {
@@ -2662,12 +2664,15 @@ public:
     RioShadeDraw() : on_(rio_shade > 0) {
         if (!on_) return;
         const Api& gl = Functions();
-        for (int i = 0; i < 6; ++i) was_[i] = gl.is(kCaps[i]) != 0;
-        gl.get(0x80c9, &blend_[0]); gl.get(0x80c8, &blend_[1]); gl.get(0x80cb, &blend_[2]); gl.get(0x80ca, &blend_[3]);
-        gl.get(0x8009, &equation_[0]); gl.get(0x883d, &equation_[1]);
-        gl.bools(0x0b72, &depth_); gl.get(0x0b74, &func_);
-        gl.get(0x0b92, &stencil_[0]); gl.get(0x0b97, &stencil_[1]); gl.get(0x0b93, &stencil_[2]); gl.get(0x0b94, &op_[0]); gl.get(0x0b95, &op_[1]); gl.get(0x0b96, &op_[2]);
-        gl.floats(0x8005, colour_); gl.floats(0x8038, &offset_[0]); gl.floats(0x2a00, &offset_[1]);
+        if (!rio_state_known) {                                  // about 25 questions; asked at every draw they made the shadows dear on slow drivers
+            for (int i = 0; i < 6; ++i) was_[i] = gl.is(kCaps[i]) != 0;
+            gl.get(0x80c9, &blend_[0]); gl.get(0x80c8, &blend_[1]); gl.get(0x80cb, &blend_[2]); gl.get(0x80ca, &blend_[3]);
+            gl.get(0x8009, &equation_[0]); gl.get(0x883d, &equation_[1]);
+            gl.bools(0x0b72, &depth_); gl.get(0x0b74, &func_);
+            gl.get(0x0b92, &stencil_[0]); gl.get(0x0b97, &stencil_[1]); gl.get(0x0b93, &stencil_[2]); gl.get(0x0b94, &op_[0]); gl.get(0x0b95, &op_[1]); gl.get(0x0b96, &op_[2]);
+            gl.floats(0x8005, colour_); gl.floats(0x8038, &offset_[0]); gl.floats(0x2a00, &offset_[1]);
+            rio_state_known = true;
+        }
         const float k = static_cast<float>(rio_shade) / 1000.0f;
         gl.enable(0x0be2); gl.enable(0x0b71); gl.enable(0x8037); gl.enable(0x0b90); gl.disable(0x0b44);
         gl.blendfunc(0, 0x8001, 0, 1); gl.blendequation(0x8006, 0x8006); gl.blendcolor(k * 0.96f, k * 0.98f, std::min(k * 1.06f, 1.0f), 1.0f);
@@ -2729,12 +2734,13 @@ private:
         std::add_const_t<void (*)(unsigned int, unsigned int, unsigned int)> stencilop = Gl<void (*)(unsigned int, unsigned int, unsigned int)>("glStencilOp");
     };
     static const Api& Functions() { static const Api api; return api; }      // looked up at the first use, when the graphics library is there
-    bool on_, was_[6] = {};
+    bool on_;
+    static inline bool was_[6] = {};
     int place_ = -1;
     float before_[16] = {};
-    int blend_[4] = {}, equation_[2] = {}, func_ = 0, stencil_[3] = {}, op_[3] = {};
-    unsigned char depth_ = 1;
-    float colour_[4] = {}, offset_[2] = {};
+    static inline int blend_[4] = {}, equation_[2] = {}, func_ = 0, stencil_[3] = {}, op_[3] = {};
+    static inline unsigned char depth_ = 1;
+    static inline float colour_[4] = {}, offset_[2] = {};
 };
 
 // Test help: while files/rio_watch exists, the car or boat the player sits in is written down every fifth frame.
@@ -3813,10 +3819,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // ---- state -------------------------------------------------------------
 
     registry.Add("glEnable", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned int)>("glEnable");
         if (function != nullptr) function(call.Arg(0));
     });
     registry.Add("glDisable", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned int)>("glDisable");
         if (function != nullptr) function(call.Arg(0));
     });
@@ -3852,10 +3860,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function != nullptr) function(static_cast<int>(call.Arg(0)));
     });
     registry.Add("glDepthFunc", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned int)>("glDepthFunc");
         if (function != nullptr) function(call.Arg(0));
     });
     registry.Add("glDepthMask", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned char)>("glDepthMask");
         if (function != nullptr) function(static_cast<unsigned char>(call.Arg(0)));
     });
@@ -3888,10 +3898,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glBlendFunc", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned int, unsigned int)>("glBlendFunc");
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
     });
     registry.Add("glBlendFuncSeparate", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>(
                 "glBlendFuncSeparate");
@@ -3900,15 +3912,18 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glBlendEquation", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned int)>("glBlendEquation");
         if (function != nullptr) function(call.Arg(0));
     });
     registry.Add("glBlendEquationSeparate", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int)>("glBlendEquationSeparate");
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
     });
     registry.Add("glBlendColor", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(float, float, float, float)>("glBlendColor");
         if (function != nullptr) {
             function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3));
@@ -3935,10 +3950,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function != nullptr) function(static_cast<int>(call.Arg(0)));
     });
     registry.Add("glPolygonOffset", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl<void (*)(float, float)>("glPolygonOffset");
         if (function != nullptr) function(FloatArg(call, 0), FloatArg(call, 1));
     });
     registry.Add("glPolygonOffsetx", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function = Gl1<void (*)(int, int)>("glPolygonOffsetx");
         if (function != nullptr) {
             function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)));
@@ -4169,6 +4186,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glStencilFunc", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int)>("glStencilFunc");
         if (function != nullptr) {
@@ -4176,6 +4194,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glStencilFuncSeparate", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int, unsigned int)>("glStencilFuncSeparate");
         if (function != nullptr) {
@@ -4192,11 +4211,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function != nullptr) function(call.Arg(0), call.Arg(1));
     });
     registry.Add("glStencilOp", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, unsigned int)>("glStencilOp");
         if (function != nullptr) function(call.Arg(0), call.Arg(1), call.Arg(2));
     });
     registry.Add("glStencilOpSeparate", [](HleCall& call) {
+        rio_state_known = false;
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>(
                 "glStencilOpSeparate");
