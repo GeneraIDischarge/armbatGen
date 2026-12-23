@@ -1,54 +1,79 @@
 // Revival: weather. Included by guest_gles.cpp, inside its anonymous namespace. GL thread only, but for the sound.
 //
-// The world's shaders get one array of four vectors (rioAir): the colour and density of the air, the light under the clouds, the light of the sky
-// for the sea, and lamps and wetness. Clouds and rain are drawn between the world and the buttons, where the game hands over its camera
-// (glPixelStorei 0x5249000b, struct look in tools/mod/mod.c). files/rio_weather: auto (or nothing), sun, clouds, cloudy, rain, storm, fog, off.
+// The world's shaders get one array of vectors (rioAir): the colour and density of the air, the light under the clouds, the light of the sky for the sea,
+// lamps, wetness and rain, and the way back from the screen to the place in the world. Clouds and rain are drawn between the world and the buttons, where
+// the game hands over its camera (glPixelStorei 0x5249000b, struct look in tools/mod/mod.c).
+//
+// There are no kinds of weather, only clouds, rain, fog and wind, each on its way to somewhere at its own pace. A front of some minutes says where to,
+// and changes its mind a little all the time. files/rio_weather: auto (or nothing), off, or four numbers for clouds, rain, fog and wind, 0 to 1.
 namespace rio_weather {
 
-struct Kind { const char* name; float cover, dark, rain, fog, share; };
-constexpr Kind kinds[] = {
-    {"sun", 0.30f, 0.0f, 0.0f, 0.0f, 0.45f},    {"clouds", 0.52f, 0.06f, 0.0f, 0.0f, 0.25f}, {"cloudy", 0.95f, 0.45f, 0.0f, 0.10f, 0.11f},
-    {"rain", 1.0f, 0.70f, 0.75f, 0.30f, 0.09f}, {"fog", 0.85f, 0.30f, 0.0f, 1.0f, 0.06f},   {"storm", 1.0f, 1.0f, 1.0f, 0.42f, 0.04f},
-};
-float air[16] = {1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 1, 0, 0};     // colour + 1/cm, light + most, sky's light + seconds, lamps + wet + -
+struct Sky { float cover, rain, fog, wind; };
+float air[36] = {1, 1, 1, 0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+//     0 colour + 1/cm, 1 light + most, 2 sky's light + seconds, 3 lamps, wet, rain now, seconds, 4-7 screen to world seen from the camera, 8 camera on a 40 m grid
 unsigned stamp = 1;                                                    // moves on with every picture: a program gets the numbers once in each
-float now[5] = {0.30f, 0, 0, 0, 0};                                    // cover, dark, rain, fog, wet
+Sky now{0.25f, 0, 0, 0.3f}, to{0.25f, 0, 0, 0.3f}, front{0.25f, 0, 0, 0.3f};
+float wet = 0, dark = 0, shade = 0, gust = 1;
 float flash = 0, covered = 0, drift = 0;
 bool off = false;
-int kind = 0;
 std::mt19937 dice{std::random_device{}()};
 std::atomic<float> loud{0.0f};                                         // rain for the ear
+std::atomic<float> windy{0.0f};
 std::atomic<float> thunder{0.0f};
 std::atomic<long long> alive{0};
 
 long long Millis() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// Rain and thunder are made here: filtered noise, no recording. The stream ends by itself when it has been quiet for three seconds.
+// Rain, wind and thunder are made here, no recording. Rain is single soft drops, each a short ring of its own pitch, as many as fall; only heavy rain has a hush
+// behind them. The first version was hiss at one level: "horrible, too heavy for what it is" (the user, 23 Dec). The stream ends when it has been quiet for 3 s.
 struct Sound {
     using Callback = int (*)(void*, void*, void*, int);
     void* lib = nullptr;
     std::atomic<bool> running{false};
     void* stream = nullptr;
-    float a = 0, b = 0, c = 0, rumble = 0, rumble2 = 0, volume = 0, strike = 0;
+    struct Drop { float x = 0, y = 0, turn = 0, keep = 0, left = 0, right = 0; int life = 0; };
+    std::array<Drop, 40> drops{};
+    float rain = 0, wind = 0, strike = 0, low[2] = {}, soft[2] = {}, airy = 0, airy2 = 0, rumble = 0, rumble2 = 0, sway = 0;
     unsigned seed = 1;
-    int quiet = 0;
+    int quiet = 0, at = 0;
+    float Noise() { seed = seed * 1664525u + 1013904223u; return static_cast<float>(static_cast<int>(seed)) * (1.0f / 2147483648.0f); }
+    float Part() { return Noise() * 0.5f + 0.5f; }
+    void Make(float* out, int frames, float want, float want_wind) {
+        for (int i = 0; i < frames; ++i) {
+            rain += (want - rain) * 0.00002f; wind += (want_wind - wind) * 0.00001f;
+            if (rain > 0.004f && Part() < rain * rain * 0.0085f + rain * 0.0016f) {             // up to 480 drops a second
+                Drop& d = drops[static_cast<std::size_t>(at)]; at = (at + 1) % static_cast<int>(drops.size());
+                const float near = Part() * Part() * Part(), pitch = 900.0f + 2600.0f * Part() * Part() + 1400.0f * (1.0f - near) * Part();
+                d.turn = 2.0f * std::cos(pitch * (6.2831853f / 48000.0f));
+                d.keep = 0.9962f - 0.0035f * Part();
+                const float loudness = (0.0085f + 0.055f * near) * (0.6f + 0.4f * rain), side = Part();
+                d.x = 0; d.y = -std::sin(pitch * (6.2831853f / 48000.0f)); d.left = loudness * (1.0f - 0.7f * side); d.right = loudness * (0.3f + 0.7f * side); d.life = 2400;
+            }
+            float l = 0, r = 0;
+            for (Drop& d : drops) if (d.life > 0) {
+                const float v = d.turn * d.x - d.y * d.keep;
+                d.y = d.x; d.x = v * d.keep; --d.life;
+                l += d.x * d.left; r += d.x * d.right;
+            }
+            const float hush = rain > 0.35f ? (rain - 0.35f) * (rain - 0.35f) * 0.080f : 0.0f, a = Noise(), b = Noise();
+            low[0] += (a - low[0]) * 0.22f; low[1] += (b - low[1]) * 0.22f; soft[0] += (low[0] - soft[0]) * 0.05f; soft[1] += (low[1] - soft[1]) * 0.05f;
+            l += (low[0] - soft[0]) * hush; r += (low[1] - soft[1]) * hush;
+            sway += 0.0000075f; if (sway > 6.2831853f) sway -= 6.2831853f;
+            const float cut = 0.006f + 0.010f * wind * (1.0f + std::sin(sway * 3.0f) * 0.5f);
+            airy += (a - airy) * cut; airy2 += (airy - airy2) * cut;
+            const float blow = airy2 * wind * wind * (0.7f + 0.3f * std::sin(sway * 7.0f)) * 0.55f;
+            rumble += (b - rumble) * 0.004f; rumble2 += (rumble - rumble2) * 0.012f; strike *= 0.999982f;
+            const float thunder_now = std::clamp(rumble2 * 7.5f * strike * (0.65f + 0.35f * std::sin(sway * 400.0f)), -0.35f, 0.35f);
+            out[2 * i] = l + blow + thunder_now; out[2 * i + 1] = r + blow * 0.9f + thunder_now;
+        }
+    }
     static int Fill(void*, void* user, void* data, int frames) {
         Sound& s = *static_cast<Sound*>(user);
-        float* out = static_cast<float*>(data);
         const bool here = Millis() - alive.load(std::memory_order_relaxed) < 400;          // the game is paused or in the background: silence
-        const float want = here ? loud.load(std::memory_order_relaxed) : 0.0f;
-        s.strike = std::max(s.strike, thunder.exchange(0.0f, std::memory_order_relaxed));
-        if (!here) s.strike = 0;
-        for (int i = 0; i < frames; ++i) {
-            s.seed = s.seed * 1664525u + 1013904223u;
-            const float n = static_cast<float>(static_cast<int>(s.seed)) * (1.0f / 2147483648.0f);
-            s.volume += (want - s.volume) * 0.00004f;
-            s.a += (n - s.a) * 0.55f; s.b += (s.a - s.b) * 0.10f; s.c += (n - s.c) * 0.012f;      // hiss without the lowest part, and a soft roar under it
-            s.rumble += (n - s.rumble) * 0.006f; s.rumble2 += (s.rumble - s.rumble2) * 0.02f;
-            s.strike *= 0.999985f;
-            out[i] = (s.a - s.b) * 0.16f * s.volume + s.c * 0.55f * s.volume + std::clamp(s.rumble2 * 16.0f * s.strike * (0.6f + 0.4f * std::sin(static_cast<float>(i + s.quiet) * 0.0007f)), -0.6f, 0.6f);
-        }
-        s.quiet = s.volume < 0.002f && s.strike < 0.01f ? s.quiet + frames : 0;
+        s.strike = std::max(here ? s.strike : 0.0f, thunder.exchange(0.0f, std::memory_order_relaxed));
+        if (!here) { s.rain *= 0.7f; s.wind *= 0.7f; }
+        s.Make(static_cast<float*>(data), frames, here ? loud.load(std::memory_order_relaxed) : 0.0f, here ? windy.load(std::memory_order_relaxed) : 0.0f);
+        s.quiet = s.rain < 0.004f && s.wind < 0.05f && s.strike < 0.01f ? s.quiet + frames : 0;
         if (s.quiet > 48000 * 3) { s.running.store(false, std::memory_order_release); return 1; }
         return 0;
     }
@@ -68,83 +93,138 @@ struct Sound {
         const auto start = Get<int (*)(void*)>("AAudioStream_requestStart");
         const auto done = Get<int (*)(void*)>("AAudioStreamBuilder_delete");
         if (!create || !format || !channels || !rate || !callback || !open || !start || !done || create(&builder) != 0) return;
-        format(builder, 2 /* float */); channels(builder, 1); rate(builder, 48000); callback(builder, &Sound::Fill, this);
-        quiet = 0; volume = 0; strike = 0;
+        format(builder, 2 /* float */); channels(builder, 2); rate(builder, 48000); callback(builder, &Sound::Fill, this);
+        quiet = 0; rain = wind = strike = 0;
         if (open(builder, &stream) == 0 && stream != nullptr) { running.store(true, std::memory_order_release); if (start(stream) != 0) running.store(false); }
         done(builder);
     }
 };
 Sound sound;
 
+float Between(float a, float b) { return std::uniform_real_distribution<float>(a, b)(dice); }
 void Choose(float seconds) {
-    static float left = 0, look = 0;
+    static float left = 0, look = 0, again = 0;
     static std::string asked;
+    static bool first = true;
     look -= seconds;
     if (look <= 0) {
         look = 1;
-        std::string name;
+        std::string text;
         if (std::FILE* f = std::fopen(RioFile("rio_weather").c_str(), "r")) {
-            char word[16] = {};
-            if (std::fscanf(f, "%15s", word) == 1) name = word;
+            char line[64] = {};
+            if (std::fgets(line, sizeof(line), f) != nullptr) text = line;
             std::fclose(f);
         }
-        if (name == "auto") name.clear();
-        if (name != asked) { asked = name; left = 0; }
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+        if (text == "auto") text.clear();
+        if (text != asked) { asked = text; left = again = 0; ARMBAT_LOG_INFO("RioWeather", "asked for: %s", text.empty() ? "auto" : text.c_str()); }
         off = asked == "off";
     }
     left -= seconds;
-    if (left > 0) return;
-    left = 1;
-    if (!asked.empty()) {
-        for (int i = 0; i < 6; ++i) if (asked == kinds[i].name && kind != i) { kind = i; ARMBAT_LOG_INFO("RioWeather", "%s, asked for", kinds[i].name); }
-        return;
+    again -= seconds;
+    if (left <= 0) {
+        float v[4];
+        if (!asked.empty()) {
+            left = 1e9f;
+            if (std::sscanf(asked.c_str(), "%f %f %f %f", v, v + 1, v + 2, v + 3) == 4) front = {std::clamp(v[0], 0.0f, 1.0f), std::clamp(v[1], 0.0f, 1.0f), std::clamp(v[2], 0.0f, 1.0f), std::clamp(v[3], 0.0f, 1.0f)};
+        } else {
+            const float r = first ? 0.0f : Between(0, 1);                                  // a game begins in the sun; seven of ten fronts are sunny
+            const bool was_wet = front.rain > 0.1f;
+            first = false;
+            left = Between(150, 420);
+            if (r < 0.40f) front = {Between(0.08f, 0.40f), 0, was_wet ? Between(0.05f, 0.25f) : 0.0f, Between(0.05f, 0.5f)};
+            else if (r < 0.70f) front = {Between(0.38f, 0.66f), 0, 0, Between(0.15f, 0.75f)};
+            else if (r < 0.79f) front = {Between(0.45f, 0.70f), Between(0.15f, 0.45f), 0, Between(0.1f, 0.6f)};             // a shower in the sun
+            else if (r < 0.88f) front = {Between(0.82f, 1.0f), Between(0.0f, 0.35f), Between(0.05f, 0.45f), Between(0.0f, 0.5f)};  // grey, with or without drizzle
+            else if (r < 0.94f) front = {1.0f, Between(0.45f, 0.85f), Between(0.1f, 0.4f), Between(0.3f, 0.9f)};
+            else if (r < 0.97f) front = {1.0f, Between(0.9f, 1.0f), Between(0.2f, 0.4f), Between(0.85f, 1.0f)};
+            else front = {Between(0.2f, 0.9f), Between(0, 1) < 0.3f ? 0.2f : 0.0f, Between(0.55f, 1.0f), Between(0.0f, 0.15f)};
+            if (front.rain > 0.4f) left *= 0.6f;
+            ARMBAT_LOG_INFO("RioWeather", "clouds %.2f rain %.2f fog %.2f wind %.2f for %.0f s", static_cast<double>(front.cover), static_cast<double>(front.rain), static_cast<double>(front.fog), static_cast<double>(front.wind), static_cast<double>(left));
+        }
+        again = 0;
     }
-    static bool first = true;
-    const int before = kind;
-    float at = std::uniform_real_distribution<float>(0, 1)(dice);
-    for (kind = 0; kind < 5 && (at -= kinds[kind].share) > 0;) ++kind;
-    if (first) kind = 0;                                                                  // a game begins in the sun
-    first = false;
-    if (before == kind && kind > 1) kind = 1;                                             // bad weather never twice in a row
-    left = std::uniform_real_distribution<float>(kind > 1 ? 150.0f : 260.0f, kind > 1 ? 330.0f : 600.0f)(dice);
-    ARMBAT_LOG_INFO("RioWeather", "%s for %.0f s", kinds[kind].name, static_cast<double>(left));
+    if (again <= 0) {                                                                     // within a front nothing stands still
+        again = Between(12, 45);
+        const auto about = [](float v, float by) { return v <= 0 ? 0.0f : std::clamp(v + Between(-by, by), 0.0f, 1.0f); };
+        to = {about(front.cover, 0.12f), about(front.rain, 0.10f + 0.25f * front.rain), about(front.fog, 0.10f), about(front.wind, 0.20f)};
+    }
+}
+
+bool Inverse(const float* m, double* out) {
+    double a[4][8];
+    for (int r = 0; r < 4; ++r) for (int c = 0; c < 8; ++c) a[r][c] = c < 4 ? static_cast<double>(m[c * 4 + r]) : (c - 4 == r ? 1.0 : 0.0);
+    for (int c = 0; c < 4; ++c) {
+        int best = c;
+        for (int r = c + 1; r < 4; ++r) if (std::fabs(a[r][c]) > std::fabs(a[best][c])) best = r;
+        if (std::fabs(a[best][c]) < 1e-12) return false;
+        for (int k = 0; k < 8; ++k) std::swap(a[c][k], a[best][k]);
+        const double d = a[c][c];
+        for (int k = 0; k < 8; ++k) a[c][k] /= d;
+        for (int r = 0; r < 4; ++r) if (r != c) { const double f = a[r][c]; for (int k = 0; k < 8; ++k) a[r][k] -= f * a[c][k]; }
+    }
+    for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) out[c * 4 + r] = a[r][c + 4];
+    return true;
 }
 
 // Once a picture. sky = the light on the sky at this hour, 1 = noon (tools/sky).
-void Step(const float* sky, float lamps, bool roof, bool room) {
+void Step(const float* sky, float lamps, bool roof, bool room, const float* cam, const float* view, const float* proj) {
     static long long last = Millis();
+    static float seconds = 0;
     const long long t = Millis();
     const float dt = std::min(static_cast<float>(t - last) * 0.001f, 0.1f);
     last = t;
+    seconds = std::fmod(seconds + dt, 1000.0f);
     alive.store(t, std::memory_order_relaxed);
     Choose(dt);
-    const Kind& k = kinds[kind];
-    const float want[4] = {off ? 0 : k.cover, off ? 0 : k.dark, off ? 0 : k.rain, off ? 0 : k.fog};
-    for (int i = 0; i < 4; ++i) {
-        const float d = want[i] - now[i], most = dt * (off ? 2.0f : 1.0f / 30.0f);        // half a minute from one kind to another
-        now[i] += std::clamp(d, -most, most);
-    }
-    now[4] += std::clamp((now[2] > 0.15f ? 1.0f : 0.0f) - now[4], -dt / 90.0f, dt / 25.0f);  // the streets dry slowly
+    const auto go = [dt](float& v, float want, float up, float down) { v += std::clamp(want - v, -dt / down, dt / up); };
+    const float fast = off ? 0.05f : 1.0f;
+    go(now.cover, off ? 0 : to.cover, 45, 55 * fast);
+    go(now.rain, off ? 0 : now.cover > 0.42f ? to.rain : 0, 28, 20 * fast);                 // the clouds come first
+    go(now.fog, off ? 0 : to.fog, 60, 60 * fast);
+    go(now.wind, off ? 0 : to.wind, 15, 20);
+    gust = 1.0f + now.wind * 0.35f * (std::sin(seconds * 0.71f) * 0.6f + std::sin(seconds * 1.93f + 1.0f) * 0.4f);
+    // a cloud before the sun: the light goes and comes back, with broken clouds and wind most
+    const float broken = std::clamp(now.cover * 2.2f, 0.0f, 1.0f) * std::clamp((1.0f - now.cover) * 3.0f, 0.0f, 1.0f), wave = std::sin(drift * 0.11f) + 0.7f * std::sin(drift * 0.27f + 2.0f);
+    go(shade, wave > 0.35f && !off ? broken : 0.0f, 4, 4);
+    const float grey_sky = std::clamp((now.cover - 0.62f) / 0.38f, 0.0f, 1.0f);
+    dark = std::min(1.0f, grey_sky * (0.34f + 0.42f * now.rain + 0.24f * now.rain * now.wind) + 0.24f * shade);
+    const float dry = covered > 0.5f ? 0.0f : 1.0f;
+    go(wet, now.rain > 0.06f ? std::min(1.0f, 0.35f + now.rain * 1.1f) : 0.0f, 22, 80 * (off ? 0.02f : 1.0f));          // the streets dry slowly
     covered += std::clamp((roof ? 1.0f : 0.0f) - covered, -dt * 3, dt * 3);
-    drift = std::fmod(drift + dt * (0.6f + now[1]), 40000.0f);
-    if (kind == 5 && now[1] > 0.8f && !off) {
+    drift = std::fmod(drift + dt * (0.25f + 2.2f * now.wind), 40000.0f);
+    if (now.rain > 0.72f && now.wind > 0.6f && !off) {
         static float next = 5;
-        if ((next -= dt) <= 0) { next = std::uniform_real_distribution<float>(7, 24)(dice); flash = 1; thunder.store(room ? 0.4f : 1.0f, std::memory_order_relaxed); }
+        if ((next -= dt) <= 0) { next = Between(9, 32); flash = 1; thunder.store((roof || room ? 0.35f : 0.8f) * Between(0.4f, 1.0f), std::memory_order_relaxed); }
     }
     flash = flash > 0.01f ? flash * std::exp(-dt * (flash > 0.6f ? 9.0f : 4.0f)) : 0;
-    loud.store(now[2] * (roof || room ? 0.35f : 1.0f), std::memory_order_relaxed);
-    if (now[2] > 0.02f || flash > 0.5f) sound.Start();
+    loud.store(std::min(1.0f, now.rain * gust) * (roof || room ? 0.4f : 1.0f), std::memory_order_relaxed);
+    windy.store(std::clamp(now.wind * gust - 0.35f, 0.0f, 1.0f) * (roof || room ? 0.2f : 0.8f), std::memory_order_relaxed);
+    if (now.rain > 0.03f || now.wind > 0.5f || flash > 0.5f) sound.Start();
 
-    const float grey = std::min(1.0f, now[1] * 1.6f + now[3]), low = 1.0f - 0.38f * now[1];
+    const float grey = std::min(1.0f, grey_sky + now.fog), low = 1.0f - 0.36f * dark;
     const float clear[3] = {0.66f, 0.80f, 0.93f}, dull[3] = {0.73f, 0.755f, 0.78f};
     for (int i = 0; i < 3; ++i) air[i] = sky[i] * (clear[i] + (dull[i] - clear[i]) * grey) * low + flash * 0.35f;
-    air[3] = std::exp(std::log(1.0f / 46000.0f) + (std::log(1.0f / 6500.0f) - std::log(1.0f / 46000.0f)) * now[3]);
-    air[7] = off || room ? 0.0f : 0.20f + 0.77f * std::min(1.0f, now[3] * 1.4f + 0.25f * now[1]);
-    const float under[3] = {0.66f, 0.70f, 0.77f};
-    for (int i = 0; i < 3; ++i) air[4 + i] = room ? 1.0f : 1.0f + (under[i] - 1.0f) * now[1] + flash * 0.5f;
+    const float thick = std::min(1.0f, now.fog + 0.22f * now.rain);
+    air[3] = std::exp(std::log(1.0f / 52000.0f) + (std::log(1.0f / 6500.0f) - std::log(1.0f / 52000.0f)) * thick);
+    air[7] = off || room ? 0.0f : 0.16f + 0.80f * std::min(1.0f, thick * 1.5f + 0.15f * grey_sky);
+    const float under[3] = {0.62f, 0.67f, 0.75f};
+    for (int i = 0; i < 3; ++i) air[4 + i] = room ? 1.0f : 1.0f + (under[i] - 1.0f) * dark + flash * 0.5f;
     for (int i = 0; i < 3; ++i) air[8 + i] = sky[i] * air[4 + i];
     air[12] = lamps;
-    air[13] = 1.0f - 0.26f * now[4] * (room ? 0.0f : 1.0f);
+    air[13] = room ? 0.0f : wet * (1.0f - 0.8f * covered);
+    air[14] = room ? 0.0f : now.rain * (1.0f - covered) * dry;
+    air[15] = seconds;
+    // from the screen back to the place, seen from the camera: view without its shift, so that the numbers stay small
+    float turn[16], both[16];
+    std::memcpy(turn, view, sizeof(turn));
+    turn[12] = turn[13] = turn[14] = 0;
+    for (int c = 0; c < 4; ++c) for (int r = 0; r < 4; ++r) { both[c * 4 + r] = 0; for (int k = 0; k < 4; ++k) both[c * 4 + r] += proj[k * 4 + r] * turn[c * 4 + k]; }
+    double back[16];
+    if (Inverse(both, back)) for (int i = 0; i < 16; ++i) air[16 + i] = static_cast<float>(back[i]);
+    else air[13] = air[14] = 0;
+    for (int i = 0; i < 2; ++i) { air[32 + i] = std::fmod(cam[i], 4000.0f); if (air[32 + i] < 0) air[32 + i] += 4000.0f; }
+    air[34] = cam[2];
     ++stamp;
 }
 
@@ -240,7 +320,7 @@ void Draw(const float* cam, const float* view, const float* proj) {
     if (bad || off) return;
     static unsigned clouds = 0, drops = 0, noise = 0, quad = 0;
     static int cu[8], ru[6];
-    constexpr int kDrops = 1100;
+    constexpr int kDrops = 2200;
     int was_program = 0, array = 0, was_unit = 0, was_texture = 0;
     get(0x8B8D, &was_program); get(0x8894, &array); get(0x84E0, &was_unit);
     unit(0x84C7);
@@ -310,7 +390,7 @@ void Draw(const float* cam, const float* view, const float* proj) {
     on_attr(0);
     attr(0, 4, 0x1406, 0, 16, nullptr);
     texture(0x0DE1, noise);
-    if (now[0] > 0.01f) {
+    if (now.cover > 0.01f) {
         static float depth = 0.99995f;
         static int seen = 0;
         if (seen++ % 120 == 0) if (std::FILE* f = std::fopen(RioFile("rio_cloud").c_str(), "r")) { float v = 0; if (std::fscanf(f, "%f", &v) == 1) depth = v; std::fclose(f); }
@@ -318,13 +398,13 @@ void Draw(const float* cam, const float* view, const float* proj) {
         matrix(cu[0], 1, 0, view); matrix(cu[1], 1, 0, proj);
         one(cu[2], depth);
         vec4(cu[3], air[0], air[1], air[2], drift * 0.00075f);
-        const float day = 1.06f - 0.52f * now[1];
-        vec4(cu[4], air[8] / air[4] * day + flash * 0.6f, air[9] / air[5] * day + flash * 0.6f, air[10] / air[6] * day + flash * 0.7f, now[0]);
+        const float day = 1.06f - 0.50f * dark;
+        vec4(cu[4], air[8] / air[4] * day + flash * 0.6f, air[9] / air[5] * day + flash * 0.6f, air[10] / air[6] * day + flash * 0.7f, now.cover);
         vec4(cu[5], cam[0] * 1.2e-6f, cam[1] * 1.2e-6f, 1.0f, 0);
         whole(cu[6], 7);
         draw(4, 0, 3);
     }
-    const float rain = now[2] * (1.0f - covered);
+    const float rain = std::min(1.0f, now.rain * gust) * (1.0f - covered);
     if (rain > 0.02f) {
         use(drops);
         matrix(ru[0], 1, 0, view); matrix(ru[1], 1, 0, proj);
@@ -334,9 +414,9 @@ void Draw(const float* cam, const float* view, const float* proj) {
         const long long t = Millis();
         fallen = std::fmod(fallen + std::min(static_cast<float>(t - last), 100.0f) * 1.25f, 660000.0f);      // 12.5 m a second
         last = t;
-        vec4(ru[3], 0.10f + 0.12f * now[1], 0.05f, fallen, 0);
-        vec4(ru[4], 0.25f + 0.6f * air[0], 0.27f + 0.6f * air[1], 0.30f + 0.6f * air[2], 0.42f * std::min(1.0f, rain * 1.3f));
-        draw(4, 3, static_cast<int>(static_cast<float>(kDrops) * std::min(1.0f, rain)) * 6);
+        vec4(ru[3], 0.03f + 0.42f * now.wind, 0.02f + 0.18f * now.wind, fallen, 0);
+        vec4(ru[4], 0.25f + 0.6f * air[0], 0.27f + 0.6f * air[1], 0.30f + 0.6f * air[2], 0.24f + 0.16f * rain);
+        draw(4, 3, static_cast<int>(static_cast<float>(kDrops) * std::min(1.0f, 0.10f + rain)) * 6);
     }
     texture(0x0DE1, static_cast<unsigned>(was_texture));
     unit(static_cast<unsigned>(was_unit));

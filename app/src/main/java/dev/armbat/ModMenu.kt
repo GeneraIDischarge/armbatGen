@@ -179,7 +179,9 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     /** Size of the picture and of the textures, "scale mip who" in files/rio_quality. */
     private fun picture(): List<String> = (text("rio_quality") ?: "1.0 0").split(' ').let { listOf(it.getOrElse(0) { "1.0" }, it.getOrElse(1) { "0" }, it.getOrElse(2) { "" }) }
     private fun picture(scale: String, mip: String) { runCatching { put("rio_quality", "$scale $mip " + if (picture()[2] == "max") "max" else "hand") }; host.toast("After a restart"); reopen() }
-    private val weathers = listOf("Auto" to null, "Sun" to "sun", "Some clouds" to "clouds", "Cloudy" to "cloudy", "Rain" to "rain", "Storm" to "storm", "Fog" to "fog", "Original" to "off")
+    /** Clouds, rain, fog and wind, 0 to 1 (rio_weather.inc). Auto mixes them by itself. */
+    private val weathers = listOf("Auto" to null, "Clear" to "0.12 0 0 0.2", "Sun and clouds" to "0.55 0 0 0.5", "Sun and showers" to "0.6 0.35 0 0.4", "Drizzle and mist" to "0.92 0.2 0.4 0.15",
+        "Rain" to "1 0.6 0.2 0.4", "Storm" to "1 1 0.3 1", "Fog" to "0.6 0 1 0.05", "Fog and rain" to "1 0.4 0.8 0.2", "Original" to "off")
     private fun graphics(): List<Item> = listOf(
         Item("🖥", "Preset", value = { quality()?.name ?: "Custom" }) { quality(qualities[(qualities.indexOf(quality()) + 1) % qualities.size]); reopen() },
         setting("👁", "View distance", "92", true, "120 m" to "12000", "150 m" to "15000", "220 m" to "22000", "350 m" to "35000", "600 m" to "60000"),
@@ -426,7 +428,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
             open("🌙", "World") { listOf(
                 Item("⛅", "Weather", value = { weathers.firstOrNull { it.second == text("rio_weather") }?.first ?: "Auto" }) {
                     val next = weathers[(weathers.indexOfFirst { it.second == text("rio_weather") } + 1) % weathers.size]
-                    runCatching { put("rio_weather", next.second) }; host.toast(if (next.second == "off") "No clouds, no haze: as in 2011" else "${next.first}: changes within half a minute"); reopen()
+                    runCatching { put("rio_weather", next.second) }; host.toast(if (next.second == "off") "No clouds, no haze: as in 2011" else "${next.first}: it builds up over half a minute"); reopen()
                 },
                 Item("☀", "Morning") { send(30, 7f, done = "07:00") },
                 Item("🌞", "Midday") { send(30, 12f, done = "12:00") },

@@ -3230,7 +3230,7 @@ std::vector<Program> programs;
 float light[4] = {1.0f, 1.0f, 1.0f, 0.0f};   // sea r g b, lamps
 constexpr const char* kLamp = "rioLamp";
 constexpr const char* kMark = "rioAir";
-constexpr const char* kAir = "uniform highp vec4 rioAir[4];\n#define rioLamp rioAir[3].x\n#define rioSeaLight rioAir[2]\n";
+constexpr const char* kAir = "uniform highp vec4 rioAir[9];\n#define rioLamp rioAir[3].x\n#define rioSeaLight rioAir[2]\n";
 
 // Streets and houses: the painted night light holds lamplight (orange) and
 // moonlight (blue) in one picture, and the night's darkening took both down.
@@ -3322,18 +3322,72 @@ bool Patch(std::string& source) {
     };
     if (has("gl_Position")) {
         if (has("rioD")) return false;
-        wrap("varying highp float rioD;\n", "\nvoid main() {\n  rioWorld();\n  rioD = gl_Position.w;\n}\n");
+        wrap(std::string(kAir) + "varying highp vec4 rioD;\n",
+             "\nvoid main() {\n  rioWorld();\n  highp vec4 h = rioAir[4] * gl_Position.x + rioAir[5] * gl_Position.y + rioAir[6] * gl_Position.z + rioAir[7] * gl_Position.w;\n"
+             "  rioD = vec4(h.xyz / (abs(h.w) > 0.000001 ? h.w : 1.0), gl_Position.w);\n}\n");
         return true;
     }
     const bool lamps = PatchLamps(source), sea = !lamps && PatchSea(source);
     const bool world = lamps || has("texture2D(DiffuseSampler");
     if (!world && !sea) return false;
-    std::string end = "\nvoid main() {\n  rioWorld();\n  if (rioD > 30.0) {\n    highp float q = rioD * rioAir[0].w;\n"
+    const bool car = has("CarSpecLUTSampler");
+    std::string end = "\nvoid main() {\n  rioWorld();\n  if (rioD.w > 30.0) {\n    highp float q = rioD.w * rioAir[0].w;\n"
         "    mediump float f = rioAir[1].w * (1.0 - exp(-q * q));\n    mediump vec3 c = gl_FragColor.rgb";
     if (!sea) end += " * rioAir[1].rgb";
-    if (lamps) end += " * rioAir[3].y";
-    end += ";\n#ifdef AB\n    gl_FragColor.rgb = c * (1.0 - f);\n#else\n    gl_FragColor.rgb = mix(c, rioAir[0].rgb, f);\n#endif\n  }\n}\n";
-    wrap(std::string(lamps || sea ? "" : kAir) + "varying highp float rioD;\n", end);
+    end += ";\n";
+    if (lamps || car) end += "    if (rioAir[3].y > 0.01) c = rioWet(c);\n";
+    else if (!sea) end += "    c *= 1.0 - 0.30 * rioAir[3].y;\n";                        // clothes, hair and leaves: soaked cloth is darker
+    end += "#ifdef AB\n    gl_FragColor.rgb = c * (1.0 - f);\n#else\n    gl_FragColor.rgb = mix(c, rioAir[0].rgb, f);\n#endif\n  }\n}\n";
+    std::string before = lamps || sea ? "" : kAir;
+    before += "varying highp vec4 rioD;\n";
+    if (lamps || car) {
+        // Which way a surface looks comes from its neighbours on the screen: the city's meshes do not promise a normal.
+        const std::size_t version = source.find("#version"), line = version == std::string::npos ? std::string::npos : source.find('\n', version);
+        source.insert(line == std::string::npos ? 0 : line + 1, "#ifdef GL_OES_standard_derivatives\n#extension GL_OES_standard_derivatives : enable\n#define RIO_WET\n#endif\n");
+        before += R"(highp float rioHash(highp vec2 p) { p = fract(p * vec2(0.1231, 0.1373)); p += dot(p, p.yx + 19.19); return fract((p.x + p.y) * p.x); }
+mediump vec3 rioWet(mediump vec3 c) {
+#ifdef RIO_WET
+  highp vec3 n = cross(dFdx(rioD.xyz), dFdy(rioD.xyz));
+  mediump float up = abs(n.z) / max(length(n), 0.0000001), wet = rioAir[3].y, rain = rioAir[3].z;
+  highp vec3 e = normalize(rioD.xyz);
+  highp vec2 g = rioD.xy + rioAir[8].xy;
+  mediump float edge = 1.0 - abs(e.z);
+)";
+        before += car ? R"(  // drops that stand on the paint, now and then a new one, and a wet shine
+  mediump float near = clamp(1.0 - rioD.w / 1800.0, 0.0, 1.0);
+  highp vec2 k = vec2(rioD.x + rioD.y + rioAir[8].x + rioAir[8].y, rioD.z * 1.4 + (rioD.x - rioD.y) * up) / 3.2;
+  highp vec2 b = floor(k); highp float r = rioHash(b + 7.0), life = fract(rioAir[3].w * (0.15 + 0.5 * r) + r * 9.0);
+  mediump float d = length(k - b - 0.5 + 0.25 * (r - 0.5)), bead = smoothstep(0.34, 0.22, d) * step(0.45, r) * (1.0 - life * life);
+  mediump float pop = smoothstep(0.10, 0.0, life) * smoothstep(0.5, 0.1, d) * step(0.90, rioHash(b + floor(rioAir[3].w * 2.0))) * rain;
+  c *= 1.0 - 0.10 * wet;
+  c += rioAir[0].rgb * (wet * (0.10 + 0.16 * up * edge) + near * wet * bead * 0.22 * (0.4 + 0.6 * up) + near * pop * 0.8 * up);
+)" : R"(  if (up > 0.80) {
+    mediump float flat_ = smoothstep(0.80, 0.97, up);
+    // puddles in the low places, a film of water everywhere else
+    highp vec2 p = g / 400.0; highp vec2 i = floor(p), t = p - i; t = t * t * (3.0 - 2.0 * t);
+    mediump float pool = mix(mix(rioHash(mod(i, 10.0)), rioHash(mod(i + vec2(1.0, 0.0), 10.0)), t.x), mix(rioHash(mod(i + vec2(0.0, 1.0), 10.0)), rioHash(mod(i + 1.0, 10.0)), t.x), t.y);
+    pool = smoothstep(0.60 - 0.14 * wet, 0.74, pool) * wet;
+    mediump float rings = 0.0, near = clamp(1.0 - rioD.w / 2600.0, 0.0, 1.0);
+    if (rain > 0.02 && near > 0.0) {
+      for (int s = 0; s < 2; s++) {
+        highp vec2 k = (s == 0 ? g : g + 1000.0) / (s == 0 ? 40.0 : 25.0); highp vec2 b = floor(k);
+        highp float h = rioHash(mod(b, s == 0 ? 100.0 : 160.0) + float(s) * 31.0), a = rioAir[3].w * (1.3 + h) + h * 17.0, n1 = floor(a), life = a - n1;
+        highp vec2 o = vec2(rioHash(b * 0.37 + n1), rioHash(b * 0.71 - n1)) * 0.5 + 0.25;
+        mediump float d = length(k - b - o), hit = step(rioHash(b * 0.53 + n1 * 1.7), 0.15 + 0.8 * rain);
+        rings += hit * (smoothstep(0.075, 0.0, abs(d - life * 0.24)) * (1.0 - life) + smoothstep(0.09, 0.0, d) * smoothstep(0.18, 0.0, life) * 1.6);
+      }
+    }
+    c *= 1.0 - (0.26 * wet + 0.20 * pool) * flat_;
+    mediump float look = edge * edge * edge;
+    c = mix(c, rioAir[0].rgb * 1.04, clamp(look * (0.28 * wet + 0.50 * pool), 0.0, 0.85) * flat_);
+    c += rioAir[0].rgb * rings * near * (0.20 + 0.22 * pool) * flat_;
+  } else {
+    c *= 1.0 - 0.16 * wet;
+  }
+)";
+        before += "  return c;\n#else\n  return c * (1.0 - 0.22 * rioAir[3].y);\n#endif\n}\n";
+    }
+    wrap(before, end);
     return true;
 }
 
@@ -3406,7 +3460,7 @@ void Used(unsigned int id) {
     t = std::fmod(t + std::min(std::chrono::duration<float>(now - last).count(), 0.1f) * speed, 6000.0f);
     last = now;
     rio_weather::air[11] = t;
-    set(program->location, 4, rio_weather::air);
+    set(program->location, 9, rio_weather::air);
 }
 
 }  // namespace rio_sea
@@ -4030,7 +4084,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             static_assert(sizeof(look) == 160);
             std::memcpy(&look, raw, sizeof(look));
             if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj);
-            if ((look.on & 4u) != 0) rio_weather::Step(rio_sea::light, rio_sea::light[3], (look.on & 8u) != 0, (look.on & 16u) != 0);
+            if ((look.on & 4u) != 0) rio_weather::Step(rio_sea::light, rio_sea::light[3], (look.on & 8u) != 0, (look.on & 16u) != 0, look.cam, look.view, look.proj);
             if ((look.on & 3u) != 0) RioField(raw);
             return;
         }
