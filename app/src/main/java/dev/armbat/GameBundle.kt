@@ -24,6 +24,7 @@ object GameBundle {
     private const val GAME = PREFIX + "game.apk"
     private const val OBB = PREFIX + "obb/"
     private const val PREFS = "game_bundle"
+    private const val LIGHT = PREFIX + "light/"      // shadow pictures for every hour, see RioLight in guest_gles.cpp
     private const val OBB_LIST = PREFIX + "obb.list"
 
     /** Whether this build carries a game at all. Cheap: one central-directory lookup. */
@@ -56,7 +57,8 @@ object GameBundle {
             val obbEntries = zip.entries().asSequence()
                 .filter { it.name.startsWith(OBB) && !it.isDirectory && it.name.endsWith(".obb") }
                 .toList()
-            val total = (gameEntry.size + obbEntries.sumOf { it.size }).coerceAtLeast(1)
+            val lightEntries = zip.entries().asSequence().filter { it.name.startsWith(LIGHT) && !it.isDirectory }.toList()
+            val total = (gameEntry.size + obbEntries.sumOf { it.size } + lightEntries.sumOf { it.size }).coerceAtLeast(1)
             var done = 0L
 
             // A file is current only if it was written from this exact entry:
@@ -126,6 +128,11 @@ object GameBundle {
             val obbDir = GuestStorage.obbDir(pkg)
             for (entry in obbEntries) {
                 copy(entry, File(obbDir, entry.name.substringAfterLast('/')))
+            }
+            if (lightEntries.isNotEmpty()) {
+                val lights = File(context.filesDir, "rio_light").apply { mkdirs() }
+                for (entry in lightEntries) copy(entry, File(lights, entry.name.substringAfterLast('/')))
+                File(lights, "ready").createNewFile()
             }
             // A small build lists the expansion files the game needs instead of
             // carrying them; they are found on the phone's storage by name and size.
