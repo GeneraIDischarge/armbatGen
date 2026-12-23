@@ -2582,6 +2582,82 @@ void RioLightForget(unsigned int target, int level) {             // the game it
     RioLights().Forget(static_cast<unsigned int>(bound));
 }
 
+// ---- revival: shadows in the shape of who throws them ----------------------
+// The game library draws people and vehicles near him a second time, laid flat on the ground (tools/squad/squad.c, lay()), between two calls of
+// glPixelStorei 0x5249000f. Whatever colours that would give, only this much light is left where it falls; the stencil keeps overlapping parts from
+// darkening twice.
+int rio_shade = 0;                                               // thousandths of the light that is left; 0 = normal drawing
+void RioShade(int left) {
+    static bool said = false;
+    static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    if (left > 0 && rio_shade == 0) {
+        int bits = 0;
+        get(0x0d57, &bits);
+        if (!said) { said = true; ARMBAT_LOG_INFO("RioShade", "stencil bits %d", bits); }
+        static const auto clear = Gl<void (*)(unsigned int)>("glClear");
+        static const auto value = Gl<void (*)(int)>("glClearStencil");
+        static const auto mask = Gl<void (*)(unsigned int)>("glStencilMask");
+        int before = 0;
+        get(0x0b98, &before);
+        mask(0xff); value(0); clear(0x0400); mask(static_cast<unsigned int>(before));
+    }
+    rio_shade = left;
+}
+class RioShadeDraw {
+public:
+    RioShadeDraw() : on_(rio_shade > 0) {
+        if (!on_) return;
+        const Api& gl = Functions();
+        for (int i = 0; i < 6; ++i) was_[i] = gl.is(kCaps[i]) != 0;
+        gl.get(0x80c9, &blend_[0]); gl.get(0x80c8, &blend_[1]); gl.get(0x80cb, &blend_[2]); gl.get(0x80ca, &blend_[3]);
+        gl.get(0x8009, &equation_[0]); gl.get(0x883d, &equation_[1]);
+        gl.bools(0x0b72, &depth_); gl.get(0x0b74, &func_);
+        gl.get(0x0b92, &stencil_[0]); gl.get(0x0b97, &stencil_[1]); gl.get(0x0b93, &stencil_[2]); gl.get(0x0b94, &op_[0]); gl.get(0x0b95, &op_[1]); gl.get(0x0b96, &op_[2]);
+        gl.floats(0x8005, colour_); gl.floats(0x8038, &offset_[0]); gl.floats(0x2a00, &offset_[1]);
+        const float k = static_cast<float>(rio_shade) / 1000.0f;
+        gl.enable(0x0be2); gl.enable(0x0b71); gl.enable(0x8037); gl.enable(0x0b90); gl.disable(0x0b44);
+        gl.blendfunc(0, 0x8001, 0, 1); gl.blendequation(0x8006, 0x8006); gl.blendcolor(k * 0.96f, k * 0.98f, std::min(k * 1.06f, 1.0f), 1.0f);
+        gl.depthmask(0); gl.depthfunc(0x0203); gl.polygonoffset(-1.5f, -6.0f);
+        gl.stencilfunc(0x0202, 0, 0xff); gl.stencilop(0x1e00, 0x1e00, 0x1e02);
+    }
+    ~RioShadeDraw() {
+        if (!on_) return;
+        const Api& gl = Functions();
+        for (int i = 0; i < 6; ++i) (was_[i] ? gl.enable : gl.disable)(kCaps[i]);
+        gl.blendfunc(blend_[0], blend_[1], blend_[2], blend_[3]); gl.blendequation(equation_[0], equation_[1]);
+        gl.blendcolor(colour_[0], colour_[1], colour_[2], colour_[3]);
+        gl.depthmask(depth_); gl.depthfunc(func_); gl.polygonoffset(offset_[0], offset_[1]);
+        gl.stencilfunc(stencil_[0], stencil_[1], stencil_[2]); gl.stencilop(op_[0], op_[1], op_[2]);
+    }
+    RioShadeDraw(const RioShadeDraw&) = delete;
+    RioShadeDraw& operator=(const RioShadeDraw&) = delete;
+
+private:
+    using Cap = void (*)(unsigned int);
+    static constexpr unsigned int kCaps[6] = {0x0be2, 0x0b71, 0x8037, 0x0b90, 0x0b44, 0x0c11};
+    struct Api {
+        std::add_const_t<unsigned char (*)(unsigned int)> is = Gl<unsigned char (*)(unsigned int)>("glIsEnabled");
+        std::add_const_t<void (*)(unsigned int, int*)> get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+        std::add_const_t<void (*)(unsigned int, unsigned char*)> bools = Gl<void (*)(unsigned int, unsigned char*)>("glGetBooleanv");
+        std::add_const_t<void (*)(unsigned int, float*)> floats = Gl<void (*)(unsigned int, float*)>("glGetFloatv");
+        const Cap enable = Gl<Cap>("glEnable");
+        const Cap disable = Gl<Cap>("glDisable");
+        std::add_const_t<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)> blendfunc = Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>("glBlendFuncSeparate");
+        std::add_const_t<void (*)(unsigned int, unsigned int)> blendequation = Gl<void (*)(unsigned int, unsigned int)>("glBlendEquationSeparate");
+        std::add_const_t<void (*)(float, float, float, float)> blendcolor = Gl<void (*)(float, float, float, float)>("glBlendColor");
+        std::add_const_t<void (*)(unsigned char)> depthmask = Gl<void (*)(unsigned char)>("glDepthMask");
+        std::add_const_t<void (*)(unsigned int)> depthfunc = Gl<void (*)(unsigned int)>("glDepthFunc");
+        std::add_const_t<void (*)(float, float)> polygonoffset = Gl<void (*)(float, float)>("glPolygonOffset");
+        std::add_const_t<void (*)(unsigned int, int, unsigned int)> stencilfunc = Gl<void (*)(unsigned int, int, unsigned int)>("glStencilFunc");
+        std::add_const_t<void (*)(unsigned int, unsigned int, unsigned int)> stencilop = Gl<void (*)(unsigned int, unsigned int, unsigned int)>("glStencilOp");
+    };
+    static const Api& Functions() { static const Api api; return api; }      // looked up at the first use, when the graphics library is there
+    bool on_, was_[6] = {};
+    int blend_[4] = {}, equation_[2] = {}, func_ = 0, stencil_[3] = {}, op_[3] = {};
+    unsigned char depth_ = 1;
+    float colour_[4] = {}, offset_[2] = {};
+};
+
 // Test help: while files/rio_watch exists, the car or boat the player sits in is written down every fifth frame.
 void RioWatch(HleCall& call, std::uint32_t vehicle) {
     static int frame = 0;
@@ -3912,6 +3988,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         if (call.Arg(0) == 0x5249000eu) {
             if (auto* list = reinterpret_cast<RioLightList*>(call.Mapped(call.Arg(1), sizeof(RioLightList)))) RioLights().Frame(call, list);
+            return;
+        }
+        if (call.Arg(0) == 0x5249000fu) {
+            RioShade(static_cast<int>(call.Arg(1)));
             return;
         }
         if (call.Arg(0) == 0x5249000au) {
@@ -5404,6 +5484,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         call.CopyOut(cell, &value, sizeof(value));
     });
     registry.Add("glDrawArrays", [state](HleCall& call) {
+        const RioShadeDraw shade;
         static const auto function =
             Gl<void (*)(unsigned int, int, int)>("glDrawArrays");
         if (function == nullptr) {
@@ -5424,6 +5505,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), first, count);
     });
     registry.Add("glDrawElements", [state](HleCall& call) {
+        const RioShadeDraw shade;
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, const void*)>("glDrawElements");
         if (function == nullptr) {
