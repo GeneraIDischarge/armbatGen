@@ -3689,6 +3689,35 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             }
             return;
         }
+        if (call.Arg(0) == 0x5249000du) {      // key 4120: which parts are drawn, by name (tools/squad/squad.c, drawn())
+            static std::map<std::string, std::array<int, 3>> parts;   // how often, distance summed, nearest
+            static auto since = std::chrono::steady_clock::now();
+            static int all = 0;
+            if (const auto* n = reinterpret_cast<const std::uint32_t*>(call.Mapped(call.Arg(1), 20))) {
+                std::string name;
+                for (int i = 3; i >= 0; --i) {
+                    std::string one;
+                    if (n[i] != 0 && call.ReadCString(n[i], one, 64)) name += one.substr(0, 26) + "/";
+                }
+                auto& p = parts[name];
+                const int far = static_cast<int>(n[4]);
+                if (p[0]++ == 0 || far < p[2]) p[2] = far;
+                p[1] += far / 100; ++all;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - since > std::chrono::seconds(4)) {
+                std::vector<std::pair<int, std::string>> order;
+                for (const auto& [name, p] : parts) order.emplace_back(p[0], name);
+                std::sort(order.rbegin(), order.rend());
+                ARMBAT_LOG_INFO("RioParts", "%d drawn, %zu names", all, order.size());
+                for (std::size_t i = 0; i < order.size() && i < 60; ++i) {
+                    const auto& p = parts[order[i].second];
+                    ARMBAT_LOG_INFO("RioParts", "%5d avg %d m near %d m %s", p[0], p[1] / p[0], p[2] / 100, order[i].second.c_str());
+                }
+                parts.clear(); all = 0; since = now;
+            }
+            return;
+        }
         if (call.Arg(0) == 0x5249000au) {
             RioQualityApply(call.Mapped(call.Arg(1), 0xa0));
             return;
