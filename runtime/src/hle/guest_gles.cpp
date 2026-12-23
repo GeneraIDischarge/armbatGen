@@ -2586,6 +2586,8 @@ void RioLightForget(unsigned int target, int level) {             // the game it
 // The game library draws people and vehicles near him a second time, laid flat on the ground (tools/squad/squad.c, lay()), between two calls of
 // glPixelStorei 0x5249000f. Whatever colours that would give, only this much light is left where it falls; the stencil keeps overlapping parts from
 // darkening twice.
+bool rio_flat_on = false;                                        // people: their corners come in the place of the world, so the matrix of the draw is changed
+float rio_flat[16];
 int rio_shade = 0;                                               // thousandths of the light that is left; 0 = normal drawing
 void RioShade(int left) {
     static bool said = false;
@@ -2618,11 +2620,13 @@ public:
         gl.enable(0x0be2); gl.enable(0x0b71); gl.enable(0x8037); gl.enable(0x0b90); gl.disable(0x0b44);
         gl.blendfunc(0, 0x8001, 0, 1); gl.blendequation(0x8006, 0x8006); gl.blendcolor(k * 0.96f, k * 0.98f, std::min(k * 1.06f, 1.0f), 1.0f);
         gl.depthmask(0); gl.depthfunc(0x0203); gl.polygonoffset(-1.5f, -6.0f);
+        if (rio_flat_on) Lay(gl);
         gl.stencilfunc(0x0202, 0, 0xff); gl.stencilop(0x1e00, 0x1e00, 0x1e02);
     }
     ~RioShadeDraw() {
         if (!on_) return;
         const Api& gl = Functions();
+        if (place_ >= 0) gl.matrix(place_, 1, 0, before_);
         for (int i = 0; i < 6; ++i) (was_[i] ? gl.enable : gl.disable)(kCaps[i]);
         gl.blendfunc(blend_[0], blend_[1], blend_[2], blend_[3]); gl.blendequation(equation_[0], equation_[1]);
         gl.blendcolor(colour_[0], colour_[1], colour_[2], colour_[3]);
@@ -2635,7 +2639,28 @@ public:
 private:
     using Cap = void (*)(unsigned int);
     static constexpr unsigned int kCaps[6] = {0x0be2, 0x0b71, 0x8037, 0x0b90, 0x0b44, 0x0c11};
+    struct Api;
+    void Lay(const Api& gl) {                                     // picture = matrix x flat x corner
+        int program = 0;
+        gl.get(0x8b8d, &program);
+        if (program == 0) return;
+        place_ = gl.where(static_cast<unsigned int>(program), "WorldViewProjectionMatrix");
+        if (place_ < 0) place_ = gl.where(static_cast<unsigned int>(program), "matWorldViewProjection");
+        if (place_ < 0) return;
+        gl.read(static_cast<unsigned int>(program), place_, before_);
+        float now[16];
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r) {
+                float v = 0;
+                for (int k = 0; k < 4; ++k) v += before_[4 * k + r] * rio_flat[4 * c + k];
+                now[4 * c + r] = v;
+            }
+        gl.matrix(place_, 1, 0, now);
+    }
     struct Api {
+        std::add_const_t<void (*)(int, int, unsigned char, const float*)> matrix = Gl<void (*)(int, int, unsigned char, const float*)>("glUniformMatrix4fv");
+        std::add_const_t<void (*)(unsigned int, int, float*)> read = Gl<void (*)(unsigned int, int, float*)>("glGetUniformfv");
+        std::add_const_t<int (*)(unsigned int, const char*)> where = Gl<int (*)(unsigned int, const char*)>("glGetUniformLocation");
         std::add_const_t<unsigned char (*)(unsigned int)> is = Gl<unsigned char (*)(unsigned int)>("glIsEnabled");
         std::add_const_t<void (*)(unsigned int, int*)> get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
         std::add_const_t<void (*)(unsigned int, unsigned char*)> bools = Gl<void (*)(unsigned int, unsigned char*)>("glGetBooleanv");
@@ -2653,6 +2678,8 @@ private:
     };
     static const Api& Functions() { static const Api api; return api; }      // looked up at the first use, when the graphics library is there
     bool on_, was_[6] = {};
+    int place_ = -1;
+    float before_[16] = {};
     int blend_[4] = {}, equation_[2] = {}, func_ = 0, stencil_[3] = {}, op_[3] = {};
     unsigned char depth_ = 1;
     float colour_[4] = {}, offset_[2] = {};
@@ -3992,6 +4019,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         if (call.Arg(0) == 0x5249000fu) {
             RioShade(static_cast<int>(call.Arg(1)));
+            return;
+        }
+        if (call.Arg(0) == 0x52490010u) {
+            const auto* flat = call.Arg(1) != 0 ? call.Mapped(call.Arg(1), 64) : nullptr;
+            rio_flat_on = flat != nullptr;
+            if (flat != nullptr) std::memcpy(rio_flat, flat, 64);
             return;
         }
         if (call.Arg(0) == 0x5249000au) {
