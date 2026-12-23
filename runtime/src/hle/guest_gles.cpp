@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <string_view>
 #include <unordered_map>
+#include <random>
 #include <vector>
 
 #include "armbat/a32_machine.h"
@@ -3215,18 +3216,21 @@ void Link(unsigned int program, void (*link)(unsigned int)) {
 // game sends once a frame (glPixelStorei 0x52490007, address of three floats).
 // The engine never sees the new uniform: it would take it for one of its own
 // material parameters. GL thread only.
+#include "rio_weather.inc"
+
 namespace rio_sea {
 
 struct Program {
     unsigned int id = 0;
     int location = -1;
     unsigned int hidden = 0;   // index of the uniform that the engine must not see
-    bool lamp = false;
+    unsigned int stamp = 0;    // which picture's numbers it has
 };
 std::vector<Program> programs;
 float light[4] = {1.0f, 1.0f, 1.0f, 0.0f};   // sea r g b, lamps
 constexpr const char* kLamp = "rioLamp";
-constexpr const char* kMark = "rioSeaLight";
+constexpr const char* kMark = "rioAir";
+constexpr const char* kAir = "uniform highp vec4 rioAir[4];\n#define rioLamp rioAir[3].x\n#define rioSeaLight rioAir[2]\n";
 
 // Streets and houses: the painted night light holds lamplight (orange) and
 // moonlight (blue) in one picture, and the night's darkening took both down.
@@ -3251,7 +3255,7 @@ bool PatchLamps(std::string& source) {
     if (two) add += "\n#ifdef CM\n\tcolor.rgb += Diffuse.rgb * NightColor * rioLamp * 0.8;\n#endif\n";
     source.replace(at, end.size(), add);
     source.insert(main,
-                  "uniform mediump float rioLamp;\n"
+                  std::string(kAir) +
                   "mediump vec3 rioGlow(mediump vec3 c) {\n"
                   "  mediump float w = clamp((c.r - c.b) * 3.0, 0.0, 1.0);\n"
                   "  return (sqrt(c) * 0.55 + c * 0.45) * vec3(0.95, 0.8, 0.57) * (w * (2.0 - w) * rioLamp);\n"
@@ -3259,8 +3263,7 @@ bool PatchLamps(std::string& source) {
     return true;
 }
 
-bool Patch(std::string& source) {
-    if (PatchLamps(source)) return true;
+bool PatchSea(std::string& source) {
     const std::size_t main = source.find("void main()");
     if (main == std::string::npos ||
         source.find("texture2D(Diffuse, vCoord0)") == std::string::npos ||
@@ -3277,8 +3280,7 @@ bool Patch(std::string& source) {
             at += length;
         }
     }
-    source.replace(main, 11, R"(uniform highp vec4 rioSeaLight;
-highp vec2 rioUv() {
+    source.replace(main, 11, std::string(kAir) + R"(highp vec2 rioUv() {
   highp float t = rioSeaLight.w;
   return vCoord0 + 0.018 * vec2(sin(vCoord0.y * 6.2832 + t * 1.1) + 0.6 * sin(vCoord0.x * 8.7 - t * 0.7),
                                sin(vCoord0.x * 5.1 + t * 0.9) + 0.6 * sin(vCoord0.y * 9.9 + t * 1.3));
@@ -3303,6 +3305,35 @@ void main() {
       + vec3(1.0, 0.96, 0.86) * max(light, vec3(0.12, 0.14, 0.18)) * (smoothstep(0.30, 0.62, h) * 0.22);
 }
 )";
+    return true;
+}
+
+// The air between the camera and everything in the world, the light under the clouds, wet streets (rio_weather.inc). The distance comes from the vertex
+// shader (gl_FragCoord is only half exact on some chips). Buttons, films and the pictures of effects keep their shaders.
+bool Patch(std::string& source) {
+    const std::size_t old = source.find("void main(void)");
+    if (old != std::string::npos) source.replace(old, 15, "void main()");
+    if (source.find("void main()") == std::string::npos) return false;
+    const auto has = [&](const char* text) { return source.find(text) != std::string::npos; };
+    const auto wrap = [&](const std::string& before, const std::string& after) {
+        while (!source.empty() && source.back() == '\0') source.pop_back();
+        source.replace(source.rfind("void main()"), 11, before + "void rioWorld()");
+        source += after;
+    };
+    if (has("gl_Position")) {
+        if (has("rioD")) return false;
+        wrap("varying highp float rioD;\n", "\nvoid main() {\n  rioWorld();\n  rioD = gl_Position.w;\n}\n");
+        return true;
+    }
+    const bool lamps = PatchLamps(source), sea = !lamps && PatchSea(source);
+    const bool world = lamps || has("texture2D(DiffuseSampler");
+    if (!world && !sea) return false;
+    std::string end = "\nvoid main() {\n  rioWorld();\n  if (rioD > 30.0) {\n    highp float q = rioD * rioAir[0].w;\n"
+        "    mediump float f = rioAir[1].w * (1.0 - exp(-q * q));\n    mediump vec3 c = gl_FragColor.rgb";
+    if (!sea) end += " * rioAir[1].rgb";
+    if (lamps) end += " * rioAir[3].y";
+    end += ";\n#ifdef AB\n    gl_FragColor.rgb = c * (1.0 - f);\n#else\n    gl_FragColor.rgb = mix(c, rioAir[0].rgb, f);\n#endif\n  }\n}\n";
+    wrap(std::string(lamps || sea ? "" : kAir) + "varying highp float rioD;\n", end);
     return true;
 }
 
@@ -3331,10 +3362,6 @@ void Linked(unsigned int id) {
     Program program;
     program.id = id;
     program.location = location(id, kMark);
-    if (program.location < 0) {
-        program.location = location(id, kLamp);
-        program.lamp = true;
-    }
     if (program.location < 0) return;
     int count = 0;
     get_program(id, 0x8b86 /* GL_ACTIVE_UNIFORMS */, &count);
@@ -3343,11 +3370,10 @@ void Linked(unsigned int id) {
         int size = 0;
         unsigned int type = 0;
         active(id, static_cast<unsigned int>(i), sizeof(name), nullptr, &size, &type, name);
-        if (std::strcmp(name, program.lamp ? kLamp : kMark) == 0) {
+        if (std::strncmp(name, kMark, std::strlen(kMark)) == 0) {
             program.hidden = static_cast<unsigned int>(i);
             programs.push_back(program);
-            ARMBAT_LOG_INFO("Armbat", "%s: night light in program %u",
-                            program.lamp ? "lamps" : "sea", id);
+            ARMBAT_LOG_INFO("Armbat", "weather in program %u", id);
             return;
         }
     }
@@ -3355,14 +3381,10 @@ void Linked(unsigned int id) {
 
 void Used(unsigned int id) {
     if (programs.empty()) return;
-    const Program* program = Find(id);
-    if (program == nullptr) return;
-    static const auto set = Gl<void (*)(int, float, float, float, float)>("glUniform4f");
-    if (program->lamp) {
-        static const auto one = Gl<void (*)(int, float)>("glUniform1f");
-        if (one != nullptr) one(program->location, light[3]);
-        return;
-    }
+    Program* program = Find(id);
+    if (program == nullptr || program->stamp == rio_weather::stamp) return;
+    program->stamp = rio_weather::stamp;
+    static const auto set = Gl<void (*)(int, int, const float*)>("glUniform4fv");
     if (set == nullptr) return;
     // files/rio_sea = how fast the sea moves (a number, 0 = not at all), read every two seconds
     using Clock = std::chrono::steady_clock;
@@ -3383,7 +3405,8 @@ void Used(unsigned int id) {
     }
     t = std::fmod(t + std::min(std::chrono::duration<float>(now - last).count(), 0.1f) * speed, 6000.0f);
     last = now;
-    set(program->location, light[0], light[1], light[2], t);
+    rio_weather::air[11] = t;
+    set(program->location, 4, rio_weather::air);
 }
 
 }  // namespace rio_sea
@@ -4002,7 +4025,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         if (call.Arg(0) == 0x5249000bu) {
             const std::byte* raw = call.Mapped(call.Arg(1), 160);
-            if (raw != nullptr) RioField(raw);
+            if (raw == nullptr) return;
+            struct { std::uint32_t on; float at[3], r, cam[3], view[16], proj[16]; } look;
+            static_assert(sizeof(look) == 160);
+            std::memcpy(&look, raw, sizeof(look));
+            if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj);
+            if ((look.on & 4u) != 0) rio_weather::Step(rio_sea::light, rio_sea::light[3], (look.on & 8u) != 0, (look.on & 16u) != 0);
+            if ((look.on & 3u) != 0) RioField(raw);
             return;
         }
         if (call.Arg(0) == 0x52490008u) {
@@ -4884,8 +4913,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             for (const unsigned int shader : rio_shader_cache::attached[call.Arg(0)]) {
                 const auto found = rio_shader_cache::sources.find(shader);
                 sea = sea || (found != rio_shader_cache::sources.end() &&
-                              (found->second.find(rio_sea::kMark) != std::string::npos ||
-                               found->second.find(rio_sea::kLamp) != std::string::npos));
+                              (found->second.find(rio_sea::kMark) != std::string::npos));
             }
         }
         if (sea) rio_sea::Linked(call.Arg(0));
