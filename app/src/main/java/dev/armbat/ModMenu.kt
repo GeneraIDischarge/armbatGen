@@ -154,7 +154,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     )
     private fun text(name: String) = runCatching { File(activity.filesDir, name).readText().trim() }.getOrNull()
     private fun put(name: String, text: String?) { val f = File(activity.filesDir, name); if (text == null) f.delete() else f.writeText(text + "\n") }
-    private fun tuned(key: String): String = text("rio_tune.txt")?.lines()?.lastOrNull { it.trim().substringBefore(' ') == key }?.trim()?.substringAfter(' ') ?: normal.getValue(key)
+    private fun tuned(key: String): String = text("rio_tune.txt")?.lines()?.lastOrNull { it.trim().substringBefore(' ') == key }?.trim()?.substringAfter(' ') ?: normal[key] ?: "0"
     private fun tune(values: Map<String, String>) {
         val tune = File(activity.filesDir, "rio_tune.txt")
         val rest = if (tune.exists()) tune.readLines().filter { it.isNotBlank() && it.trim().substringBefore(' ') !in values } else emptyList()
@@ -443,6 +443,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 items.map { (n, id) -> Item("►", n, ask = true) { backup("mission"); send(40, id.toFloat(), done = n) } }
             } } },
             open("⚙", "Settings") { listOf(
+                setting("🚗", "Car feel", "4099", true, "Weight" to "0", "A little" to "0.5", "Original" to "-1"),
                 switch("🎥", "Free camera", FREECAM),
                 switch("👁", "Hide game buttons", NOHUD),
                 open("🖥", "Graphics") { graphics() },
