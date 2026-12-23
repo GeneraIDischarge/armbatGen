@@ -134,6 +134,7 @@ object GameBundle {
                 for (entry in lightEntries) copy(entry, File(lights, entry.name.substringAfterLast('/')))
                 File(lights, "ready").createNewFile()
             }
+            zip.getEntry(PREFIX + "rain.bank")?.let { copy(it, File(context.filesDir, "rain.bank")) }   // rain, wind and thunder (rio_weather.inc)
             // A small build lists the expansion files the game needs instead of
             // carrying them; they are found on the phone's storage by name and size.
             val required = zip.getEntry(OBB_LIST)?.let { e ->

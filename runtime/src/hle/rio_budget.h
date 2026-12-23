@@ -7,7 +7,8 @@
 namespace armbat {
 struct RioBudget {
     struct Limits { int total, people, parked, driving; };
-    static constexpr int kMostDriving = 16;   // tools/pools.py makes the wheel and light pools for this many
+    static constexpr int kMostDriving = 22;   // tools/pools.py makes the wheel and light pools for 32
+    static constexpr float kCrowd = 1.5f;     // above 1 = more than full: only while the processor has a third of the frame to spare, or asked for in the menu
     float level = 0.5f;                       // 0 = weak phone, 0.5 = middle, 1 = full streets
     // One frame: time since the last one, processor time of the frame thread, time a frame should take (ms).
     // True once a second when a window ended.
@@ -21,7 +22,7 @@ struct RioBudget {
         const float avg = sum_ / frames_, work = cpu_ / frames_, late = float(late_) / frames_;
         Clear();
         last_avg = avg; last_work = work;
-        if (now_ > barred_until_) ceiling_ = 1.0f;
+        if (now_ > barred_until_) ceiling_ = kCrowd;
         if (avg > 1.06f * target && late > 0.08f) {
             good_ = 0;
             // Still 57 a second or more: the middle is as low as it goes. Emptier streets are for real trouble.
@@ -34,19 +35,20 @@ struct RioBudget {
             }
         } else {
             bad_ = 0;
-            if (avg < 1.04f * target && work < 0.80f * target) ++good_; else good_ = 0;
+            if (avg < 1.04f * target && work < (level >= 1.0f ? 0.70f : 0.80f) * target) ++good_;
+            else if (level > 1.0f && work > 0.82f * target) { good_ = 0; level = std::max(1.0f, level - 0.05f); } else good_ = 0;
             if (level < 0.5f && avg < std::max(1.06f * target, 14.5f)) { good_ = std::max(good_, 0) + 1; if (good_ >= 2) { good_ = 0; level = std::min(level + 0.1f, 0.5f); } }   // back to the middle soon
-            else if (good_ >= 5) { good_ = 0; level = std::max(level, std::min({level + 0.05f, ceiling_, 1.0f})); }
+            else if (good_ >= 5) { good_ = 0; level = std::max(level, std::min({level + 0.05f, ceiling_, kCrowd})); }
         }
         return true;
     }
     static Limits For(float level, bool driving = false) {
-        level = std::clamp(level, 0.0f, 1.0f);
+        level = std::clamp(level, 0.0f, kCrowd);
         const auto mix = [&](int low, int middle, int high) {
             const float v = level < 0.5f ? low + (middle - low) * level * 2 : middle + (high - middle) * (level * 2 - 1);
             return static_cast<int>(std::lround(v));
         };
-        Limits l{0, mix(10, 20, 30), mix(4, 10, 12), std::min(mix(6, 11, 16), kMostDriving)};
+        Limits l{0, mix(10, 20, 30), mix(4, 10, 12), std::min(mix(6, 11, 17), kMostDriving)};
         if (driving) {                             // from behind the wheel the road counts, not the pavement: the same number, more of them cars
             const int more = std::min({kMostDriving - l.driving, l.people / 3, 5});
             l.driving += more; l.people -= more;
@@ -57,7 +59,7 @@ struct RioBudget {
     float last_avg = 0, last_work = 0;
 private:
     void Clear() { sum_ = cpu_ = 0; frames_ = late_ = 0; }
-    float sum_ = 0, cpu_ = 0, rest_ = 2000.0f, ceiling_ = 1.0f;
+    float sum_ = 0, cpu_ = 0, rest_ = 2000.0f, ceiling_ = kCrowd;
     double now_ = 0, barred_until_ = 0;
     int frames_ = 0, late_ = 0, good_ = 0, bad_ = 0;
 };

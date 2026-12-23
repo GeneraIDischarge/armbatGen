@@ -199,8 +199,8 @@ class ModMenu(private val activity: Activity, private val host: Host) {
         setting("👁", "Trees", "4127", true, "Near" to "-1", "Normal" to "0", "Far" to "1.5"),
         setting("👁", "Small things", "76", true, "Near" to "18000000", "Normal" to "81000000"),
         setting("⛅", "Shadows", "4120", true, "City" to "0.5", "City, cars, people" to "0"),
-        Item("🚗", "Streets", value = { when (text("rio_budget")) { null -> "Auto"; "25" -> "Quiet"; "50" -> "Normal"; "100" -> "Full"; else -> "Custom" } }) {
-            val steps = listOf(null, "25", "50", "100"); runCatching { put("rio_budget", steps[(steps.indexOf(text("rio_budget")) + 1) % steps.size]) }; reopen()
+        Item("🚗", "Streets", value = { when (text("rio_budget")) { null -> "Auto"; "25" -> "Quiet"; "50" -> "Normal"; "100" -> "Full"; "150" -> "Crowded"; else -> "Custom" } }) {
+            val steps = listOf(null, "25", "50", "100", "150"); runCatching { put("rio_budget", steps[(steps.indexOf(text("rio_budget")) + 1) % steps.size]) }; reopen()
         },
         Item("🖥", "Resolution", value = { "${((picture()[0].toFloatOrNull() ?: 1f) * 100).toInt()} %" }) {
             val steps = listOf("0.5", "0.6", "0.7", "0.8", "1.0"); val (scale, mip) = picture(); picture(steps[(steps.indexOf(scale) + 1) % steps.size], mip)
@@ -646,7 +646,7 @@ class ModMenu(private val activity: Activity, private val host: Host) {
 
     private fun badge() {
         val n = count()
-        if (n == 0 || photo) { runCatching { mark?.dismiss() }; mark = null; return }
+        if (n == 0 || photo || File(activity.filesDir, "rio_clean").exists()) { runCatching { mark?.dismiss() }; mark = null; return }
         val text = "MOD $n"
         (mark?.contentView as? TextView)?.let { it.text = text; return }
         runCatching {

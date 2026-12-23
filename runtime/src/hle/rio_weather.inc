@@ -24,62 +24,78 @@ std::atomic<long long> alive{0};
 
 long long Millis() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-// Rain, wind and thunder are made here, no recording. Rain is single soft drops, each a short ring of its own pitch, as many as fall; only heavy rain has a hush
-// behind them. The first version was hiss at one level: "horrible, too heavy for what it is" (the user, 23 Dec). The stream ends when it has been quiet for 3 s.
+// Rain, wind and thunder are recordings: files/rain.bank ("RIOS", count, then place and length of each: light rain, heavy rain, rain on a car's roof, wind, thunder and more
+// thunder; 48 kHz stereo 16 bit; the first four are loops), brought by the app. Made-up drops sounded "like bells", made-up hiss "horrible" (the user, 23 Dec). No file, no sound.
+// The stream ends when it has been quiet for 3 s.
 struct Sound {
     using Callback = int (*)(void*, void*, void*, int);
     void* lib = nullptr;
     std::atomic<bool> running{false};
     void* stream = nullptr;
-    struct Drop { float x = 0, y = 0, turn = 0, keep = 0, left = 0, right = 0; int life = 0; };
-    std::array<Drop, 40> drops{};
-    float rain = 0, wind = 0, strike = 0, low[2] = {}, soft[2] = {}, airy = 0, airy2 = 0, rumble = 0, rumble2 = 0, sway = 0;
-    unsigned seed = 1;
-    int quiet = 0, at = 0;
-    float Noise() { seed = seed * 1664525u + 1013904223u; return static_cast<float>(static_cast<int>(seed)) * (1.0f / 2147483648.0f); }
-    float Part() { return Noise() * 0.5f + 0.5f; }
-    void Make(float* out, int frames, float want, float want_wind) {
+    struct Clip { const std::int16_t* data = nullptr; std::uint32_t frames = 0, at = 0; } clips[8];
+    std::uint32_t count = 0;
+    float rain = 0, wind = 0, strike = 0, roof = 0, dull[2] = {};
+    std::uint32_t crack = 0, turn = 0;
+    bool cracking = false;
+    int quiet = 0;
+    bool Load() {
+        if (count != 0) return true;
+        const int fd = open(RioFile("rain.bank").c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st{};
+        const std::size_t size = fstat(fd, &st) == 0 ? static_cast<std::size_t>(st.st_size) : 0;
+        void* map = size > 72 ? mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+        close(fd);
+        if (map == MAP_FAILED) return false;
+        const auto* head = static_cast<const std::uint32_t*>(map);
+        const std::uint32_t n = head[1];
+        if (std::memcmp(map, "RIOS", 4) != 0 || n < 5 || n > 8) { munmap(map, size); return false; }
+        for (std::uint32_t i = 0; i < n; ++i) {
+            const std::uint32_t from = head[2 + 2 * i], frames = head[3 + 2 * i];
+            if (frames == 0 || static_cast<std::uint64_t>(from + std::uint64_t{frames}) * 4 > size) { munmap(map, size); return false; }
+            clips[i].data = static_cast<const std::int16_t*>(map) + 2 * static_cast<std::size_t>(from); clips[i].frames = frames;
+        }
+        count = n;
+        return true;
+    }
+    // want: 0 to 1; covered: he sits in a car, so the drops are on its roof and the street is dull
+    void Make(float* out, int frames, float want, float want_wind, float want_roof) {
+        constexpr float k = 1.0f / 32768.0f;
         for (int i = 0; i < frames; ++i) {
-            rain += (want - rain) * 0.00002f; wind += (want_wind - wind) * 0.00001f;
-            if (rain > 0.004f && Part() < rain * rain * 0.0085f + rain * 0.0016f) {             // up to 480 drops a second
-                Drop& d = drops[static_cast<std::size_t>(at)]; at = (at + 1) % static_cast<int>(drops.size());
-                const float near = Part() * Part() * Part(), pitch = 900.0f + 2600.0f * Part() * Part() + 1400.0f * (1.0f - near) * Part();
-                d.turn = 2.0f * std::cos(pitch * (6.2831853f / 48000.0f));
-                d.keep = 0.9962f - 0.0035f * Part();
-                const float loudness = (0.0085f + 0.055f * near) * (0.6f + 0.4f * rain), side = Part();
-                d.x = 0; d.y = -std::sin(pitch * (6.2831853f / 48000.0f)); d.left = loudness * (1.0f - 0.7f * side); d.right = loudness * (0.3f + 0.7f * side); d.life = 2400;
+            rain += (want - rain) * 0.00002f; wind += (want_wind - wind) * 0.00001f; roof += (want_roof - roof) * 0.00006f;
+            // the clips are at -23 dB: a shower is heard at about -42, a downpour at -29
+            const float light = 0.13f * std::min(1.0f, rain * 2.2f) * (1.0f - 0.6f * rain), heavy = rain > 0.3f ? 0.50f * (rain - 0.3f) * (rain - 0.3f) * 2.04f : 0.0f;
+            const float gain[4] = {light, heavy, 0.42f * std::min(1.0f, rain * 1.3f) * roof, 0.55f * wind * wind};
+            float v[2] = {}, street[2] = {};
+            for (int c = 0; c < 4; ++c) {
+                Clip& clip = clips[c];
+                const std::int16_t* at = clip.data + 2 * static_cast<std::size_t>(clip.at);
+                if (gain[c] > 0.0001f) for (int s = 0; s < 2; ++s) (c < 2 ? street : v)[s] += static_cast<float>(at[s]) * k * gain[c];
+                if (++clip.at >= clip.frames) clip.at = 0;
             }
-            float l = 0, r = 0;
-            for (Drop& d : drops) if (d.life > 0) {
-                const float v = d.turn * d.x - d.y * d.keep;
-                d.y = d.x; d.x = v * d.keep; --d.life;
-                l += d.x * d.left; r += d.x * d.right;
+            for (int s = 0; s < 2; ++s) { dull[s] += (street[s] - dull[s]) * 0.09f; v[s] += street[s] + (dull[s] * 0.8f - street[s]) * roof; }
+            if (cracking) {
+                const Clip& clip = clips[4 + turn];
+                for (int s = 0; s < 2; ++s) v[s] += static_cast<float>(clip.data[2 * static_cast<std::size_t>(crack) + static_cast<std::size_t>(s)]) * k * strike * (0.62f - 0.22f * roof);
+                if (++crack >= clip.frames) cracking = false;
             }
-            const float hush = rain > 0.35f ? (rain - 0.35f) * (rain - 0.35f) * 0.080f : 0.0f, a = Noise(), b = Noise();
-            low[0] += (a - low[0]) * 0.22f; low[1] += (b - low[1]) * 0.22f; soft[0] += (low[0] - soft[0]) * 0.05f; soft[1] += (low[1] - soft[1]) * 0.05f;
-            l += (low[0] - soft[0]) * hush; r += (low[1] - soft[1]) * hush;
-            sway += 0.0000075f; if (sway > 6.2831853f) sway -= 6.2831853f;
-            const float cut = 0.006f + 0.010f * wind * (1.0f + std::sin(sway * 3.0f) * 0.5f);
-            airy += (a - airy) * cut; airy2 += (airy - airy2) * cut;
-            const float blow = airy2 * wind * wind * (0.7f + 0.3f * std::sin(sway * 7.0f)) * 0.55f;
-            rumble += (b - rumble) * 0.004f; rumble2 += (rumble - rumble2) * 0.012f; strike *= 0.999982f;
-            const float thunder_now = std::clamp(rumble2 * 7.5f * strike * (0.65f + 0.35f * std::sin(sway * 400.0f)), -0.35f, 0.35f);
-            out[2 * i] = l + blow + thunder_now; out[2 * i + 1] = r + blow * 0.9f + thunder_now;
+            out[2 * i] = v[0]; out[2 * i + 1] = v[1];
         }
     }
     static int Fill(void*, void* user, void* data, int frames) {
         Sound& s = *static_cast<Sound*>(user);
         const bool here = Millis() - alive.load(std::memory_order_relaxed) < 400;          // the game is paused or in the background: silence
-        s.strike = std::max(here ? s.strike : 0.0f, thunder.exchange(0.0f, std::memory_order_relaxed));
+        if (const float bang = thunder.exchange(0.0f, std::memory_order_relaxed); bang > 0 && here) { s.turn = (s.turn + 1) % (s.count - 4); s.crack = 0; s.strike = bang; s.cracking = true; }
+        if (!here) s.cracking = false;
         if (!here) { s.rain *= 0.7f; s.wind *= 0.7f; }
-        s.Make(static_cast<float*>(data), frames, here ? loud.load(std::memory_order_relaxed) : 0.0f, here ? windy.load(std::memory_order_relaxed) : 0.0f);
-        s.quiet = s.rain < 0.004f && s.wind < 0.05f && s.strike < 0.01f ? s.quiet + frames : 0;
+        s.Make(static_cast<float*>(data), frames, here ? loud.load(std::memory_order_relaxed) : 0.0f, here ? windy.load(std::memory_order_relaxed) : 0.0f, rio_vehicle.load(std::memory_order_relaxed) != 0 ? 1.0f : 0.0f);
+        s.quiet = s.rain < 0.004f && s.wind < 0.05f && !s.cracking ? s.quiet + frames : 0;
         if (s.quiet > 48000 * 3) { s.running.store(false, std::memory_order_release); return 1; }
         return 0;
     }
     template <typename T> T Get(const char* name) { return reinterpret_cast<T>(dlsym(lib, name)); }
     void Start() {
-        if (running.load(std::memory_order_acquire)) return;
+        if (running.load(std::memory_order_acquire) || !Load()) return;
         if (lib == nullptr) lib = dlopen("libaaudio.so", RTLD_NOW);
         if (lib == nullptr) return;
         if (stream != nullptr) { if (auto close = Get<int (*)(void*)>("AAudioStream_close")) close(stream); stream = nullptr; }
@@ -94,7 +110,7 @@ struct Sound {
         const auto done = Get<int (*)(void*)>("AAudioStreamBuilder_delete");
         if (!create || !format || !channels || !rate || !callback || !open || !start || !done || create(&builder) != 0) return;
         format(builder, 2 /* float */); channels(builder, 2); rate(builder, 48000); callback(builder, &Sound::Fill, this);
-        quiet = 0; rain = wind = strike = 0;
+        quiet = 0; rain = wind = 0; cracking = false;
         if (open(builder, &stream) == 0 && stream != nullptr) { running.store(true, std::memory_order_release); if (start(stream) != 0) running.store(false); }
         done(builder);
     }
@@ -190,7 +206,7 @@ void Step(const float* sky, float lamps, bool roof, bool room, const float* cam,
     const float grey_sky = std::clamp((now.cover - 0.62f) / 0.38f, 0.0f, 1.0f);
     dark = std::min(1.0f, grey_sky * (0.34f + 0.42f * now.rain + 0.24f * now.rain * now.wind) + 0.24f * shade);
     const float dry = covered > 0.5f ? 0.0f : 1.0f;
-    go(wet, now.rain > 0.06f ? std::min(1.0f, 0.35f + now.rain * 1.1f) : 0.0f, 22, 80 * (off ? 0.02f : 1.0f));          // the streets dry slowly
+    go(wet, now.rain > 0.06f ? std::min(1.0f, 0.35f + now.rain * 1.1f) : 0.0f, 22, 200 * (off ? 0.02f : 1.0f));          // the streets dry slowly
     covered += std::clamp((roof ? 1.0f : 0.0f) - covered, -dt * 3, dt * 3);
     rio_sound::hall = room ? 0.25f : 0.75f * covered;
     drift = std::fmod(drift + dt * (0.25f + 2.2f * now.wind), 40000.0f);
@@ -392,12 +408,10 @@ void Draw(const float* cam, const float* view, const float* proj, bool sky_part)
     attr(0, 4, 0x1406, 0, 16, nullptr);
     texture(0x0DE1, noise);
     if (sky_part && now.cover > 0.01f) {
-        static float depth = 0.99995f;
-        static int seen = 0;
-        if (seen++ % 120 == 0) if (std::FILE* f = std::fopen(RioFile("rio_cloud").c_str(), "r")) { float v = 0; if (std::fscanf(f, "%f", &v) == 1) depth = v; std::fclose(f); }
+        disable(0x0B71);                       // only the dome, the sun and the moon are there (mod.c, sky_drawn): the painted skyline comes on top. By depth bits of the dome came through
         use(clouds);
         matrix(cu[0], 1, 0, view); matrix(cu[1], 1, 0, proj);
-        one(cu[2], depth);
+        one(cu[2], 0.0f);
         vec4(cu[3], air[0], air[1], air[2], drift * 0.00075f);
         const float day = 1.06f - 0.50f * dark;
         vec4(cu[4], air[8] / air[4] * day + flash * 0.6f, air[9] / air[5] * day + flash * 0.6f, air[10] / air[6] * day + flash * 0.7f, now.cover);
@@ -430,7 +444,7 @@ void Draw(const float* cam, const float* view, const float* proj, bool sky_part)
     depth_write(static_cast<unsigned char>(mask != 0));
     depth_how(static_cast<unsigned>(how));
     if (!b_on) disable(0x0BE2);
-    if (!d_on) disable(0x0B71);
+    if (d_on) enable(0x0B71); else disable(0x0B71);
     if (c_on) enable(0x0B44);
     if (s_on) enable(0x0C11);
     if (st_on) enable(0x0B90);

@@ -36,6 +36,8 @@
 #include "armbat/guest_modules.h"
 #include "armbat/hle.h"
 #include "rio_sound.h"
+#include <sys/mman.h>
+#include <fcntl.h>
 #include "armbat/handles.h"
 #include "armbat/image_enhance.h"
 
@@ -2341,17 +2343,20 @@ void RioPadFrame(std::byte* raw) {
 }
 
 // ---- revival: how full the streets are -------------------------------------
-// files/rio_budget: no file or 0 = automatic, 1 to 100 = fixed (50 = middle), below 0 = the game's own limits.
+// files/rio_budget: no file or 0 = automatic, 1 to 150 = fixed (50 = middle, 100 = full, 150 = crowded), below 0 = the game's own limits.
 RioBudget rio_budget;
 std::atomic<int> rio_budget_fixed{0};
 std::atomic<float> rio_budget_level{0.5f};
 std::string RioClockPath();
 std::string RioFile(const char* name);
 void RioQualityWatch(float frame, float work, float target);
+std::atomic<bool> rio_clean{false};
+bool rio_past_world = false;            // the world of this picture is drawn, what follows is the game's buttons
 void RioBudgetFrame(float target) {     // the frame thread, once a frame
     static auto last = std::chrono::steady_clock::now();
     static double cpu_last = 0;
     static float checked = 1e9f, logged = 0;
+    rio_past_world = false;
     const auto now = std::chrono::steady_clock::now();
     timespec ts{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -2371,6 +2376,7 @@ void RioBudgetFrame(float target) {     // the frame thread, once a frame
             std::fclose(f);
         }
         rio_budget_fixed = value;
+        { std::FILE* f = std::fopen(RioFile("rio_clean").c_str(), "r"); rio_clean = f != nullptr; if (f != nullptr) std::fclose(f); }
         slow = 0;
         if (std::FILE* f = std::fopen(RioFile("rio_slow").c_str(), "r")) {
             if (std::fscanf(f, "%f", &slow) != 1) slow = 0;
@@ -4117,10 +4123,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             struct { std::uint32_t on; float at[3], r, cam[3], view[16], proj[16]; } look;
             static_assert(sizeof(look) == 160);
             std::memcpy(&look, raw, sizeof(look));
+            rio_past_world = false;
             if ((look.on & 32u) != 0) { rio_weather::Draw(look.cam, look.view, look.proj, true); return; }
             if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj, false);
             if ((look.on & 4u) != 0) rio_weather::Step(rio_sea::light, rio_sea::light[3], (look.on & 8u) != 0, (look.on & 16u) != 0, look.cam, look.view, look.proj);
             if ((look.on & 3u) != 0) RioField(raw);
+            rio_past_world = rio_clean;                        // files/rio_clean: a picture without buttons, map and texts, for films; touches still work
             return;
         }
         if (call.Arg(0) == 0x52490008u) {
@@ -5717,7 +5725,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         const int first = static_cast<int>(call.Arg(1));
         const int count = static_cast<int>(call.Arg(2));
-        if (first < 0 || count < 0) {
+        if (first < 0 || count < 0 || rio_past_world) {
             return;
         }
         if (count > 0 && HasClientArrays(state)) {
@@ -5738,7 +5746,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         const int count = static_cast<int>(call.Arg(1));
-        if (count < 0) {
+        if (count < 0 || rio_past_world) {
             return;
         }
         std::uint32_t buffer = 0;

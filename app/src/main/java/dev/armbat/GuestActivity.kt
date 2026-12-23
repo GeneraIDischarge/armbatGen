@@ -480,6 +480,10 @@ class GuestActivity : ComponentActivity() {
             // Top middle: the minimap in the corner opens the map when tapped.
             popup.showAtLocation(window.decorView, Gravity.TOP or Gravity.CENTER_HORIZONTAL, 0, 0)
             devButton = popup
+            val clean = java.io.File(filesDir, "rio_clean")      // a picture for films: no buttons
+            label.post(object : Runnable {
+                override fun run() { label.visibility = if (clean.exists()) android.view.View.INVISIBLE else android.view.View.VISIBLE; label.postDelayed(this, 2000) }
+            })
         }.onFailure { ArmbatLog.w("DevPanel", "button: $it") }
     }
 
@@ -787,4 +791,4 @@ class GuestActivity : ComponentActivity() {
     }
 }
 
-private const val RIO_BUILD = 99
+private const val RIO_BUILD = 100
