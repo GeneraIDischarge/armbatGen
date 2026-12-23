@@ -2643,7 +2643,9 @@ bool rio_flat_on = false;                                        // people: thei
 float rio_flat[16];
 bool rio_state_known = false;                                    // what the driver answered about blending, depth and stencil still holds: the game has changed nothing since
 int rio_shade = 0;                                               // thousandths of the light that is left; 0 = normal drawing
+float RioGrey();                                                 // rio_weather.inc: 0 = sun, 1 = no sun to throw a shadow
 void RioShade(int left) {
+    if (left > 0) left += static_cast<int>(static_cast<float>(1000 - left) * 0.92f * RioGrey());
     static bool said = false;
     static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
     if (left > 0 && rio_shade == 0) {
@@ -3217,6 +3219,7 @@ void Link(unsigned int program, void (*link)(unsigned int)) {
 // The engine never sees the new uniform: it would take it for one of its own
 // material parameters. GL thread only.
 #include "rio_weather.inc"
+float RioGrey() { return std::min(1.0f, rio_weather::dark * 1.5f + 0.8f * rio_weather::now.fog); }
 
 namespace rio_sea {
 
@@ -3377,9 +3380,9 @@ mediump vec3 rioWet(mediump vec3 c) {
         rings += hit * (smoothstep(0.075, 0.0, abs(d - life * 0.24)) * (1.0 - life) + smoothstep(0.09, 0.0, d) * smoothstep(0.18, 0.0, life) * 1.6);
       }
     }
-    c *= 1.0 - (0.26 * wet + 0.20 * pool) * flat_;
+    c *= 1.0 - (0.44 * wet + 0.18 * pool) * flat_;
     mediump float look = edge * edge * edge;
-    c = mix(c, rioAir[0].rgb * 1.04, clamp(look * (0.28 * wet + 0.50 * pool), 0.0, 0.85) * flat_);
+    c = mix(c, rioAir[0].rgb * 1.04, clamp(look * (0.42 * wet + 0.45 * pool) + 0.10 * pool, 0.0, 0.85) * flat_);
     c += rioAir[0].rgb * rings * near * (0.20 + 0.22 * pool) * flat_;
   } else {
     c *= 1.0 - 0.16 * wet;
@@ -4083,7 +4086,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             struct { std::uint32_t on; float at[3], r, cam[3], view[16], proj[16]; } look;
             static_assert(sizeof(look) == 160);
             std::memcpy(&look, raw, sizeof(look));
-            if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj);
+            if ((look.on & 32u) != 0) { rio_weather::Draw(look.cam, look.view, look.proj, true); return; }
+            if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj, false);
             if ((look.on & 4u) != 0) rio_weather::Step(rio_sea::light, rio_sea::light[3], (look.on & 8u) != 0, (look.on & 16u) != 0, look.cam, look.view, look.proj);
             if ((look.on & 3u) != 0) RioField(raw);
             return;

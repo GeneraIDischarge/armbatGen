@@ -278,14 +278,14 @@ void main(){
   float side = mod(p.w, 2.0) * 2.0 - 1.0, top = floor(p.w * 0.5);
   float d = length(q);
   vec3 across = normalize(cross(v, q));
-  vec3 w = cam.xyz + q - v * (top * 62.0) + across * side * (0.28 + d * 0.0011);
-  k = (1.0 - top) * smoothstep(60.0, 200.0, d) * (1.0 - smoothstep(450.0, 740.0, d));
+  vec3 w = cam.xyz + q - v * (top * 48.0) + across * side * (0.17 + d * 0.0009);
+  k = (1.0 - top) * smoothstep(110.0, 330.0, d) * (1.0 - smoothstep(450.0, 740.0, d));
   gl_Position = P * (V * vec4(w, 1.0));
 })";
 constexpr const char* kRainFs = R"(precision mediump float; uniform vec4 col; varying float k; void main(){ gl_FragColor = vec4(col.rgb, 1.0) * (k * col.a); })";
 
 // Everything that the engine has set and we touch is put back, as in RioField.
-void Draw(const float* cam, const float* view, const float* proj) {
+void Draw(const float* cam, const float* view, const float* proj, bool sky_part) {
     static const auto get = Gl<void (*)(unsigned, int*)>("glGetIntegerv");
     static const auto is = Gl<unsigned char (*)(unsigned)>("glIsEnabled");
     static const auto enable = Gl<void (*)(unsigned)>("glEnable");
@@ -317,7 +317,7 @@ void Draw(const float* cam, const float* view, const float* proj) {
     static const auto align = Gl<void (*)(unsigned, int)>("glPixelStorei");
     if (get == nullptr || attr_is == nullptr || blend == nullptr || draw == nullptr || mips == nullptr || fill == nullptr) return;
     static bool bad = false;
-    if (bad || off) return;
+    if (bad || (off && now.cover < 0.02f && now.rain < 0.02f)) return;
     static unsigned clouds = 0, drops = 0, noise = 0, quad = 0;
     static int cu[8], ru[6];
     constexpr int kDrops = 2200;
@@ -390,7 +390,7 @@ void Draw(const float* cam, const float* view, const float* proj) {
     on_attr(0);
     attr(0, 4, 0x1406, 0, 16, nullptr);
     texture(0x0DE1, noise);
-    if (now.cover > 0.01f) {
+    if (sky_part && now.cover > 0.01f) {
         static float depth = 0.99995f;
         static int seen = 0;
         if (seen++ % 120 == 0) if (std::FILE* f = std::fopen(RioFile("rio_cloud").c_str(), "r")) { float v = 0; if (std::fscanf(f, "%f", &v) == 1) depth = v; std::fclose(f); }
@@ -405,7 +405,7 @@ void Draw(const float* cam, const float* view, const float* proj) {
         draw(4, 0, 3);
     }
     const float rain = std::min(1.0f, now.rain * gust) * (1.0f - covered);
-    if (rain > 0.02f) {
+    if (!sky_part && rain > 0.02f) {
         use(drops);
         matrix(ru[0], 1, 0, view); matrix(ru[1], 1, 0, proj);
         vec4(ru[2], cam[0], cam[1], cam[2], 0);
@@ -415,7 +415,7 @@ void Draw(const float* cam, const float* view, const float* proj) {
         fallen = std::fmod(fallen + std::min(static_cast<float>(t - last), 100.0f) * 1.25f, 660000.0f);      // 12.5 m a second
         last = t;
         vec4(ru[3], 0.03f + 0.42f * now.wind, 0.02f + 0.18f * now.wind, fallen, 0);
-        vec4(ru[4], 0.25f + 0.6f * air[0], 0.27f + 0.6f * air[1], 0.30f + 0.6f * air[2], 0.24f + 0.16f * rain);
+        vec4(ru[4], 0.25f + 0.6f * air[0], 0.27f + 0.6f * air[1], 0.30f + 0.6f * air[2], 0.30f + 0.16f * rain);
         draw(4, 3, static_cast<int>(static_cast<float>(kDrops) * std::min(1.0f, 0.10f + rain)) * 6);
     }
     texture(0x0DE1, static_cast<unsigned>(was_texture));
