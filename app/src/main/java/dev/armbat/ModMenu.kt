@@ -142,13 +142,13 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     /**
      * Picture quality. files/rio_quality, "scale mip who", is read when the game starts; "hand" or "max" = chosen here, so the game does not
      * change it by itself, no file = automatic. detail (key 4096) is the distance factor for near models, smaller = further; pool (key 88) is
-     * the room for them, 76 how far small things are drawn, 4127 the trees (-1 = as in 2011). They live in files/rio_tune.txt. All of it stays until something else is picked.
+     * the room for them, 76 how far small things are drawn, 92 how far the city is looked at at all (60000 = 600 m), 4127 the trees (-1 = as in 2011). They live in files/rio_tune.txt. All of it stays until something else is picked.
      */
     private class Quality(val name: String, val file: String?, val tune: Map<String, String>, val streets: String? = null)
-    private val normal = mapOf("4096" to "1.0", "88" to "7680", "76" to "81000000", "4127" to "0", "4120" to "0")
+    private val normal = mapOf("4096" to "1.0", "88" to "7680", "76" to "81000000", "4127" to "0", "4120" to "0", "92" to "60000")
     private val qualities = listOf(
         Quality("Auto", null, normal),
-        Quality("Low", "0.6 1 hand", normal + mapOf("4096" to "1.5", "76" to "18000000", "4127" to "-1", "4120" to "0.5"), "25"),
+        Quality("Low", "0.6 1 hand", normal + mapOf("4096" to "1.5", "76" to "18000000", "4127" to "-1", "4120" to "0.5", "92" to "15000"), "25"),
         Quality("Medium", "0.8 0 hand", normal + mapOf("4120" to "0.5")), Quality("High", "1.0 0 hand", normal),
         Quality("Max", "1.0 0 max", normal + mapOf("4096" to "0.6", "88" to "15360")),
     )
@@ -181,7 +181,8 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     private fun picture(scale: String, mip: String) { runCatching { put("rio_quality", "$scale $mip " + if (picture()[2] == "max") "max" else "hand") }; host.toast("After a restart"); reopen() }
     private fun graphics(): List<Item> = listOf(
         Item("🖥", "Preset", value = { quality()?.name ?: "Custom" }) { quality(qualities[(qualities.indexOf(quality()) + 1) % qualities.size]); reopen() },
-        setting("👁", "View distance", "4096", true, "Very short" to "2.0", "Short" to "1.5", "Normal" to "1.0", "Far" to "0.75", "Very far" to "0.6"),
+        setting("👁", "View distance", "92", true, "120 m" to "12000", "150 m" to "15000", "220 m" to "22000", "350 m" to "35000", "600 m" to "60000"),
+        setting("👁", "Detail distance", "4096", true, "Very short" to "2.0", "Short" to "1.5", "Normal" to "1.0", "Far" to "0.75", "Very far" to "0.6"),
         setting("👁", "Trees", "4127", true, "Near" to "-1", "Normal" to "0", "Far" to "1.5"),
         setting("👁", "Small things", "76", true, "Near" to "18000000", "Normal" to "81000000"),
         setting("⛅", "Shadows", "4120", true, "City" to "0.5", "City, cars, people" to "0"),
