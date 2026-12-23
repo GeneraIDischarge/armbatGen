@@ -179,11 +179,21 @@ class ModMenu(private val activity: Activity, private val host: Host) {
     /** Size of the picture and of the textures, "scale mip who" in files/rio_quality. */
     private fun picture(): List<String> = (text("rio_quality") ?: "1.0 0").split(' ').let { listOf(it.getOrElse(0) { "1.0" }, it.getOrElse(1) { "0" }, it.getOrElse(2) { "" }) }
     private fun picture(scale: String, mip: String) { runCatching { put("rio_quality", "$scale $mip " + if (picture()[2] == "max") "max" else "hand") }; host.toast("After a restart"); reopen() }
+    /** Colours and polish, two numbers in files/rio_look, seen within two seconds. */
+    private fun look(icon: String, name: String, which: Int, vararg options: Pair<String, String>): Item {
+        fun all() = (text("rio_look") ?: "1 1").split(' ').let { listOf(it.getOrElse(0) { "1" }, it.getOrElse(1) { "1" }) }
+        return Item(icon, name, value = { options.firstOrNull { same(it.second, all()[which]) }?.first ?: all()[which] }) {
+            val next = options[(options.indexOfFirst { same(it.second, all()[which]) } + 1) % options.size]
+            runCatching { put("rio_look", all().mapIndexed { i, v -> if (i == which) next.second else v }.joinToString(" ")) }; host.toast("$name: ${next.first}"); reopen()
+        }
+    }
     /** Clouds, rain, fog and wind, 0 to 1 (rio_weather.inc). Auto mixes them by itself. */
     private val weathers = listOf("Auto" to null, "Clear" to "0.12 0 0 0.2", "Sun and clouds" to "0.55 0 0 0.5", "Sun and showers" to "0.6 0.35 0 0.4", "Drizzle and mist" to "0.92 0.2 0.4 0.15",
         "Rain" to "1 0.6 0.2 0.4", "Storm" to "1 1 0.3 1", "Fog" to "0.6 0 1 0.05", "Fog and rain" to "1 0.4 0.8 0.2", "Original" to "off")
     private fun graphics(): List<Item> = listOf(
         Item("🖥", "Preset", value = { quality()?.name ?: "Custom" }) { quality(qualities[(qualities.indexOf(quality()) + 1) % qualities.size]); reopen() },
+        look("🌈", "Colours", 0, "Original" to "0", "Rich" to "1", "Vivid" to "1.8"),
+        look("🚗", "Car polish", 1, "Original" to "0", "Shiny" to "1", "Showroom" to "2"),
         setting("👁", "View distance", "92", true, "120 m" to "12000", "150 m" to "15000", "220 m" to "22000", "350 m" to "35000", "600 m" to "60000"),
         setting("👁", "Detail distance", "4096", true, "Very short" to "2.0", "Short" to "1.5", "Normal" to "1.0", "Far" to "0.75", "Very far" to "0.6"),
         setting("👁", "Trees", "4127", true, "Near" to "-1", "Normal" to "0", "Far" to "1.5"),
