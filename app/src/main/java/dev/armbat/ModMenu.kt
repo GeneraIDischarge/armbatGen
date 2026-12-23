@@ -139,11 +139,31 @@ class ModMenu(private val activity: Activity, private val host: Host) {
 
     // ---- the save ----
 
-    // files/rio_quality: "scale mip hand", read when the game starts. "hand" = chosen here, so the game does not change it by itself; no file = automatic.
-    private val QUALITY = listOf("Auto" to null, "High" to "1.0 0 hand", "Medium" to "0.8 0 hand", "Low" to "0.6 1 hand")
-    private fun quality(): String {
+    /**
+     * Picture quality. files/rio_quality, "scale mip who", is read when the game starts; "hand" or "max" = chosen here, so the game does not
+     * change it by itself, no file = automatic. detail (key 4096) is the distance factor for near models, smaller = further; pool (key 88) is
+     * the room for them. Both live in files/rio_tune.txt. All of it stays until something else is picked.
+     */
+    private class Quality(val name: String, val file: String?, val detail: String, val pool: Int)
+    private val qualities = listOf(
+        Quality("Auto", null, "1.0", 7680), Quality("Low", "0.6 1 hand", "1.3", 7680), Quality("Medium", "0.8 0 hand", "1.0", 7680),
+        Quality("High", "1.0 0 hand", "1.0", 7680), Quality("Max", "1.0 0 max", "0.6", 15360),
+    )
+    private fun quality(): Quality {
         val text = runCatching { File(activity.filesDir, "rio_quality").readText().trim() }.getOrNull()
-        return QUALITY.firstOrNull { it.second == text }?.first ?: "Auto"
+        return qualities.firstOrNull { it.file == text } ?: qualities[0]
+    }
+    private fun quality(to: Quality) {
+        val done = runCatching {
+            val tune = File(activity.filesDir, "rio_tune.txt")
+            val rest = if (tune.exists()) tune.readLines().filter { it.trim().substringBefore(' ') !in setOf("4096", "88") } else emptyList()
+            val part = File(activity.filesDir, "rio_tune.part")
+            part.writeText((rest + "4096 ${to.detail}" + "88 ${to.pool}").joinToString("\n", postfix = "\n"))
+            check(part.renameTo(tune))
+            val file = File(activity.filesDir, "rio_quality")
+            if (to.file == null) file.delete() else file.writeText(to.file + "\n")
+        }.isSuccess
+        host.toast(if (done) "${to.name}: restart the game to see it" else "Could not save the quality")
     }
     private fun saves(): List<File> = activity.filesDir.walkTopDown().onEnter { it.name != "mod_backup" }
         .filter { it.isFile && it.name.endsWith(".sav") }.toList()
@@ -393,11 +413,8 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 switch("👁", "Hide game buttons", NOHUD),
                 switch("🎯", "Show fps", FPS),
                 cycle("📱", "Frame rate", listOf("Auto" to 0f, "60" to 60f, "30" to 30f)) { host.frameRate(if (it == 0f) null else it.toInt()) },
-                Item("🖥", "Picture quality", value = { quality() }) {
-                    val next = QUALITY[(QUALITY.indexOfFirst { it.first == quality() } + 1) % QUALITY.size]
-                    val file = File(activity.filesDir, "rio_quality")
-                    runCatching { if (next.second == null) file.delete() else file.writeText(next.second + "\n") }
-                    host.toast("${next.first}: restart the game to see it"); reopen()
+                Item("🖥", "Picture quality", value = { quality().name }) {
+                    quality(qualities[(qualities.indexOf(quality()) + 1) % qualities.size]); reopen()
                 },
                 Item("📐", "Menu size", value = { if (prefs.getFloat("size2", 1f) > 1f) "Big" else "Normal" }) {
                     prefs.edit().putFloat("size2", if (prefs.getFloat("size2", 1f) > 1f) 1f else 1.25f).apply(); reopen()

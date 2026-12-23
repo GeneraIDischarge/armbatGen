@@ -2350,7 +2350,7 @@ void RioQualityApply(std::byte* perf) {
     if (std::FILE* f = std::fopen(RioFile("rio_quality").c_str(), "r")) {
         char who[8] = "";
         if (std::fscanf(f, "%f %d %7s", &scale, &mip, who) < 1) scale = 1.0f;
-        rio_quality_by_hand = std::strcmp(who, "hand") == 0;
+        rio_quality_by_hand = who[0] != 0;
         std::fclose(f);
     }
     scale = std::clamp(scale, 0.5f, 1.0f);
@@ -6778,6 +6778,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // whenever a texture gets a mipmapped minification filter, so roads
         // and walls seen at an angle stay sharp. 0 or unset leaves it alone.
         static const float anisotropy = [] {
+            // revival: the "Max" picture quality
+            if (std::FILE* f = std::fopen(RioFile("rio_quality").c_str(), "r")) {
+                float scale; int mip; char who[8] = "";
+                const int got = std::fscanf(f, "%f %d %7s", &scale, &mip, who);
+                std::fclose(f);
+                if (got == 3 && std::strcmp(who, "max") == 0) return 16.0f;
+            }
             const char* value = std::getenv("ARMBAT_ANISO");
             return value != nullptr ? static_cast<float>(std::atof(value)) : 0.0f;
         }();
