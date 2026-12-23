@@ -3357,6 +3357,8 @@ mediump vec3 rioWet(mediump vec3 c) {
   highp vec3 e = normalize(rioD.xyz);
   highp vec2 g = rioD.xy + rioAir[8].xy;
   mediump float edge = 1.0 - abs(e.z);
+  // water mirrors no more light than there is where it lies: at dusk a full sky colour looked like snow
+  mediump vec3 sky = rioAir[0].rgb * clamp(0.10 + 2.4 * dot(c, vec3(0.30, 0.59, 0.11)), 0.0, 1.0);
 )";
         before += car ? R"(  // drops that stand on the paint, now and then a new one, and a wet shine
   mediump float near = clamp(1.0 - rioD.w / 1800.0, 0.0, 1.0);
@@ -3365,7 +3367,7 @@ mediump vec3 rioWet(mediump vec3 c) {
   mediump float d = length(k - b - 0.5 + 0.25 * (r - 0.5)), bead = smoothstep(0.34, 0.22, d) * step(0.45, r) * (1.0 - life * life);
   mediump float pop = smoothstep(0.10, 0.0, life) * smoothstep(0.5, 0.1, d) * step(0.90, rioHash(b + floor(rioAir[3].w * 2.0))) * rain;
   c *= 1.0 - 0.10 * wet;
-  c += rioAir[0].rgb * (wet * (0.10 + 0.16 * up * edge) + near * wet * bead * 0.22 * (0.4 + 0.6 * up) + near * pop * 0.8 * up);
+  c += sky * (wet * (0.10 + 0.16 * up * edge) + near * wet * bead * 0.22 * (0.4 + 0.6 * up) + near * pop * 0.8 * up);
 )" : R"(  if (up > 0.80) {
     mediump float flat_ = smoothstep(0.80, 0.97, up);
     // puddles in the low places, a film of water everywhere else
@@ -3384,8 +3386,8 @@ mediump vec3 rioWet(mediump vec3 c) {
     }
     c *= 1.0 - (0.44 * wet + 0.18 * pool) * flat_;
     mediump float look = edge * edge * edge;
-    c = mix(c, rioAir[0].rgb * 1.04, clamp(look * (0.42 * wet + 0.45 * pool) + 0.10 * pool, 0.0, 0.85) * flat_);
-    c += rioAir[0].rgb * rings * near * (0.20 + 0.22 * pool) * flat_;
+    c = mix(c, sky * 1.04, clamp(look * (0.42 * wet + 0.45 * pool) + 0.10 * pool, 0.0, 0.85) * flat_);
+    c += sky * rings * near * (0.20 + 0.22 * pool) * flat_;
   } else {
     c *= 1.0 - 0.16 * wet;
   }
