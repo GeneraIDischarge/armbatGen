@@ -18,6 +18,9 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <cctype>
+#include <thread>
+#include <unordered_set>
 #include <deque>
 #include <mutex>
 #include <set>
@@ -2356,6 +2359,7 @@ std::string RioFile(const char* name) {
     return path.replace(path.rfind('/') + 1, std::string::npos, name);
 }
 std::atomic<float> rio_scale{1.0f};
+std::atomic<int> rio_mip{0};
 std::atomic<bool> rio_quality_by_hand{false};              // chosen in the menu: not changed by itself
 void RioQualityApply(std::byte* perf) {
     if (perf == nullptr) return;
@@ -2372,6 +2376,7 @@ void RioQualityApply(std::byte* perf) {
     std::memcpy(perf + 0x64, &scale, 4);
     std::memcpy(perf + 0x6c, &mip, 4);
     rio_scale = scale;
+    rio_mip = mip;
     ARMBAT_LOG_INFO("RioQuality", "picture %.2f, textures skip %d", static_cast<double>(scale), mip);
 }
 // Late frames although the processor has time to spare: the graphics chip is the brake. After 40 such seconds in all, once a start.
@@ -2388,6 +2393,193 @@ void RioQualityWatch(float frame, float work, float target) {
         std::fclose(f);
     }
     ARMBAT_LOG_INFO("RioQuality", "graphics too slow (%.1f ms, %.1f of it work): picture %.2f from the next start", static_cast<double>(frame), static_cast<double>(work), static_cast<double>(scale));
+}
+
+// ---- revival: shadows that move with the sun -------------------------------
+// files/rio_light holds a light picture for every district and every hour of daylight (tools/shadows/all.py) and one for the night, in the game's own file
+// format: 128 bytes, then ETC1 blocks, all sizes down to 1 x 1. The game library (tools/squad/squad.c, lightset()) names the two textures of each district,
+// one for even and one for odd hours, and fades between them. The one that is not seen gets the picture of the next hour, a slice a frame.
+struct RioLightList {
+    std::uint32_t on, n;
+    float hour, weight;
+    struct { std::uint32_t name, high, low, odd; } t[24];
+};
+class RioLight {
+public:
+    void Frame(HleCall& call, RioLightList* list) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - checked_ > std::chrono::seconds(2)) {
+            checked_ = now;
+            struct stat info {};
+            on_ = ::stat(RioFile("rio_light/ready").c_str(), &info) == 0 && RioEtc2State() == 1;
+        }
+        const std::uint32_t n = std::min<std::uint32_t>(list->n, 24);
+        list->on = on_ ? 1 : 0;
+        if (!on_ || n == 0) return;
+        const int hour = static_cast<int>(list->hour) % 24;
+        const int even = (hour & 1 ? hour + 1 : hour) % 24, odd = hour & 1 ? hour : hour + 1;
+        if (job_.texture != 0) { Slice(); return; }
+        for (std::uint32_t k = 0; k < n; ++k) {
+            const auto& t = list->t[(at_ + k) % n];
+            const std::string* district = Name(call, t.name);
+            if (district == nullptr) continue;
+            const int skip = std::max(t.high != 0 ? 0 : 2, rio_mip.load());                // far away: the 512 x 512 one will do
+            if (t.high != 0 && Want(t.high, File(*district, even), skip)) { at_ = (at_ + k) % n; return; }
+            if (t.odd != 0 && Want(t.odd, File(*district, odd), skip)) { at_ = (at_ + k) % n; return; }
+            if (t.high == 0 && t.low != 0 && Want(t.low, File(*district, even), skip)) { at_ = (at_ + k) % n; return; }
+        }
+    }
+    void Forget(unsigned int texture) {
+        has_.erase(texture);
+        if (job_.texture == texture) job_ = {};
+    }
+    bool Any() const { return !has_.empty() || job_.texture != 0; }
+
+private:
+    struct Has { std::string file; int skip; };
+    struct Job { unsigned int texture = 0; std::string file; int skip = 0, row = 0; std::shared_ptr<std::vector<char>> data; };
+    using Data = std::shared_ptr<std::vector<char>>;
+
+    static std::string File(const std::string& district, int hour) {
+        char end[16];
+        if (hour >= 6 && hour <= 18) std::snprintf(end, sizeof(end), "_%02d.etc", hour);
+        else std::snprintf(end, sizeof(end), "_night.etc");
+        return district + end;
+    }
+    const std::string* Name(HleCall& call, std::uint32_t address) {
+        std::string text;
+        if (address == 0 || !call.ReadCString(address, text, 200)) return nullptr;
+        const auto end = text.find("_lightmap0");
+        if (end == std::string::npos) return nullptr;
+        const auto begin = text.find_last_of("/ )", end);
+        name_ = text.substr(begin == std::string::npos ? 0 : begin + 1, end - (begin == std::string::npos ? 0 : begin + 1));
+        for (char& c : name_) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return &name_;
+    }
+    // True when a frame's worth of work was done or is waited for.
+    bool Want(unsigned int texture, const std::string& file, int skip) {
+        const auto it = has_.find(texture);
+        if (it != has_.end() && it->second.file == file && it->second.skip <= skip) return false;
+        if (missing_.count(file) != 0) return false;
+        const Data data = Load(file);
+        if (data == nullptr) return false;                        // still being read: the others meanwhile
+        if (data->empty()) { missing_.insert(file); return false; }
+        if (it == has_.end() || it->second.skip != skip) {        // new to us, or another size: whole, at once
+            Whole(texture, *data, skip);
+            has_[texture] = {file, skip};
+        } else {
+            job_ = {texture, file, skip, 0, data};
+            Slice();
+        }
+        return true;
+    }
+    Data Load(const std::string& file) {
+        const std::lock_guard lock(mutex_);
+        for (auto& [name, data] : cache_) if (name == file) return data;
+        for (const auto& name : asked_) if (name == file) return nullptr;
+        asked_.push_back(file);
+        if (!running_) { running_ = true; std::thread([this] { Read(); }).detach(); }
+        return nullptr;
+    }
+    void Read() {
+        for (;;) {
+            std::string file;
+            {
+                const std::lock_guard lock(mutex_);
+                if (asked_.empty()) { running_ = false; return; }
+                file = asked_.front();
+            }
+            auto data = std::make_shared<std::vector<char>>();
+            if (std::FILE* f = std::fopen(RioFile(("rio_light/" + file).c_str()).c_str(), "rb")) {
+                std::fseek(f, 0, SEEK_END);
+                const long size = std::ftell(f);
+                std::rewind(f);
+                if (size > 128) {
+                    data->resize(static_cast<std::size_t>(size));
+                    if (std::fread(data->data(), 1, data->size(), f) != data->size()) data->clear();
+                }
+                std::fclose(f);
+            }
+            if (!data->empty() && Bytes(Side(*data), 0) > data->size()) data->clear();
+            const std::lock_guard lock(mutex_);
+            asked_.erase(asked_.begin());
+            cache_.emplace_back(file, data);
+            while (cache_.size() > 8) cache_.erase(cache_.begin());
+        }
+    }
+    static int Side(const std::vector<char>& data) {
+        int side = 0;
+        std::memcpy(&side, data.data() + 12, 4);
+        return side >= 4 && side <= 4096 && (side & (side - 1)) == 0 ? side : 1 << 20;
+    }
+    static std::size_t Level(int side) { const std::size_t b = static_cast<std::size_t>(std::max((side + 3) / 4, 1)); return b * b * 8; }
+    static std::size_t Bytes(int side, int levels) {              // where size number `levels` starts; 0 = all of them
+        std::size_t at = 128;
+        for (int i = 0; side >= 1 && (levels == 0 || i < levels); ++i, side /= 2) at += Level(side);
+        return at;
+    }
+    static std::size_t Start(int side, int level) { return level == 0 ? 128 : Bytes(side, level); }
+    template <typename Work> static void With(unsigned int texture, Work&& work) {
+        static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+        static const auto bind = Gl<void (*)(unsigned int, unsigned int)>("glBindTexture");
+        static const auto buffer = Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
+        int before = 0, unpack = 0;
+        get(0x8069, &before);
+        get(0x88ef, &unpack);                                     // GL_PIXEL_UNPACK_BUFFER_BINDING
+        if (unpack != 0) buffer(0x88ec, 0);
+        bind(0x0de1, texture);
+        work();
+        bind(0x0de1, static_cast<unsigned int>(before));
+        if (unpack != 0) buffer(0x88ec, static_cast<unsigned int>(unpack));
+    }
+    static void Whole(unsigned int texture, const std::vector<char>& data, int skip) {
+        static const auto image = Gl<void (*)(unsigned int, int, unsigned int, int, int, int, int, const void*)>("glCompressedTexImage2D");
+        const int side = Side(data);
+        With(texture, [&] {
+            for (int level = skip; side >> level >= 1; ++level)
+                image(0x0de1, level - skip, 0x9274, side >> level, side >> level, 0, static_cast<int>(Level(side >> level)), data.data() + Start(side, level));
+        });
+    }
+    void Slice() {
+        static const auto part = Gl<void (*)(unsigned int, int, int, int, int, int, unsigned int, int, const void*)>("glCompressedTexSubImage2D");
+        const int side = Side(*job_.data) >> job_.skip, rows = std::min(256, side);
+        With(job_.texture, [&] {
+            if (job_.row < side) {
+                const std::size_t line = static_cast<std::size_t>(side / 4) * 8;
+                part(0x0de1, 0, 0, job_.row, side, rows, 0x9274, static_cast<int>(line * (rows / 4)),
+                     job_.data->data() + Start(side << job_.skip, job_.skip) + line * (job_.row / 4));
+                job_.row += rows;
+                return;
+            }
+            for (int level = 1; side >> level >= 1; ++level)
+                part(0x0de1, level, 0, 0, side >> level, side >> level, 0x9274, static_cast<int>(Level(side >> level)),
+                     job_.data->data() + Start(side << job_.skip, job_.skip + level));
+            job_.row = -1;
+        });
+        if (job_.row < 0) {
+            has_[job_.texture] = {job_.file, job_.skip};
+            ARMBAT_LOG_INFO("RioLight", "%s in texture %u", job_.file.c_str(), job_.texture);
+            job_ = {};
+        }
+    }
+    bool on_ = false, running_ = false;
+    std::chrono::steady_clock::time_point checked_{};
+    std::uint32_t at_ = 0;
+    std::string name_;
+    std::unordered_map<unsigned int, Has> has_;
+    std::unordered_set<std::string> missing_;
+    Job job_;
+    std::mutex mutex_;
+    std::vector<std::pair<std::string, Data>> cache_;
+    std::vector<std::string> asked_;
+};
+RioLight& RioLights() { static RioLight* const light = new RioLight; return *light; }
+void RioLightForget(unsigned int target, int level) {             // the game itself loads something into the texture that is bound
+    if (target != 0x0de1 || level != 0 || !RioLights().Any()) return;
+    static const auto get = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    int bound = 0;
+    get(0x8069, &bound);
+    RioLights().Forget(static_cast<unsigned int>(bound));
 }
 
 // Test help: while files/rio_watch exists, the car or boat the player sits in is written down every fifth frame.
@@ -3716,6 +3908,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 }
                 parts.clear(); all = 0; since = now;
             }
+            return;
+        }
+        if (call.Arg(0) == 0x5249000eu) {
+            if (auto* list = reinterpret_cast<RioLightList*>(call.Mapped(call.Arg(1), sizeof(RioLightList)))) RioLights().Frame(call, list);
             return;
         }
         if (call.Arg(0) == 0x5249000au) {
@@ -6235,6 +6431,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (!RequireArray("glDeleteTextures", call.Arg(1), names, length, count)) {
             return;
         }
+        if (RioLights().Any()) {
+            for (int i = 0; i < count; ++i) {
+                std::uint32_t name = 0;
+                if (call.CopyIn(call.Arg(1) + 4 * static_cast<std::uint32_t>(i), &name, 4)) RioLights().Forget(name);
+            }
+        }
         function(count, static_cast<const unsigned int*>(names.bytes));
     });
     registry.Add("glBindTexture", [](HleCall& call) {
@@ -6247,6 +6449,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function != nullptr) function(call.Arg(0));
     });
     registry.Add("glTexImage2D", [&registry, state](HleCall& call) {
+        RioLightForget(call.Arg(0), static_cast<int>(call.Arg(1)));
         static const auto function =
             Gl<void (*)(unsigned int, int, int, int, int, int, unsigned int, unsigned int,
                         const void*)>("glTexImage2D");
@@ -6653,6 +6856,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<int>(call.Arg(3)));
     });
     registry.Add("glCompressedTexImage2D", [&registry, state](HleCall& call) {
+        RioLightForget(call.Arg(0), static_cast<int>(call.Arg(1)));
         const int size = static_cast<int>(call.Arg(6));
         if (size < 0) {
             return;
