@@ -3337,7 +3337,7 @@ bool Patch(std::string& source) {
     const bool car = has("CarSpecLUTSampler");
     if (car) {   // rioAir[8].z = polish: the sky in the paint and the sun's glint, by daylight (the reflection picture does not know the hour)
         const auto swap = [&](const char* from, const char* to) { const std::size_t at = source.find(from); if (at != std::string::npos) source.replace(at, std::strlen(from), to); };
-        swap("+ reflectionColor.rgb * 0.4", "+ reflectionColor.rgb * (0.4 + 0.34 * rioAir[8].z * clamp(dot(rioAir[0].rgb, vec3(0.5)), 0.0, 1.0))");
+        swap("+ reflectionColor.rgb * 0.4", "+ (reflectionColor.rgb * 0.4 + max(reflectionColor.rgb - 0.45, 0.0) * (0.5 * rioAir[8].z * clamp(dot(rioAir[0].rgb, vec3(0.5)), 0.0, 1.0)))");
         swap("texture2D(CarSpecLUTSampler, specUV).a;", "texture2D(CarSpecLUTSampler, specUV).a * (1.0 + 0.8 * rioAir[8].z);");
     }
     std::string end = "\nvoid main() {\n  rioWorld();\n  if (rioD.w > 30.0) {\n    highp float q = rioD.w * rioAir[0].w;\n"
@@ -3352,9 +3352,9 @@ bool Patch(std::string& source) {
     // stronger; at night only the colours, or the dark would swallow the streets. Done here it costs no extra pass over the picture.
     end += "    mediump float k = rioAir[8].w, day = clamp(dot(rioAir[0].rgb, vec3(0.5)), 0.0, 1.0), l = dot(c, vec3(0.30, 0.59, 0.11));\n"
            "    if (k > 0.0) {\n      mediump vec3 s = clamp(c, 0.0, 1.0);\n      c += (s * s * (3.0 - 2.0 * s) - s) * (0.42 * k * day);\n"
-           "      c *= mix(vec3(1.0), mix(vec3(0.95, 0.99, 1.06), vec3(1.05, 1.015, 0.94), clamp(l * 1.6, 0.0, 1.0)), k * day);\n"
-           "      mediump float pale = 1.0 - clamp(max(s.r, max(s.g, s.b)) - min(s.r, min(s.g, s.b)), 0.0, 1.0);\n"
-           "      c = max(mix(vec3(l), c, 1.0 + 0.30 * k * pale), 0.0);\n    }\n";
+           "      mediump float chroma = clamp(max(s.r, max(s.g, s.b)) - min(s.r, min(s.g, s.b)), 0.0, 1.0);\n"      // asphalt, sand and white walls stay what they are (seen 23 Dec: a salmon road)
+           "      c = max(mix(vec3(l), c, 1.0 + 0.34 * k * smoothstep(0.10, 0.32, chroma) * (1.0 - chroma)), 0.0);\n"
+           "      c *= mix(vec3(1.0), mix(vec3(0.96, 0.99, 1.05), vec3(1.03, 1.01, 0.97), clamp(l * 1.6, 0.0, 1.0)), min(k, 1.2) * day);\n    }\n";
     end += "#ifdef AB\n    gl_FragColor.rgb = c * (1.0 - f);\n#else\n    gl_FragColor.rgb = mix(c, rioAir[0].rgb, f);\n#endif\n  }\n}\n";
     std::string before = lamps || sea ? "" : kAir;
     before += "varying highp vec4 rioD;\n";
