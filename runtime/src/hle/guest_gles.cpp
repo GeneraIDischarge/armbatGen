@@ -2342,12 +2342,15 @@ std::string RioFile(const char* name) {
     return path.replace(path.rfind('/') + 1, std::string::npos, name);
 }
 std::atomic<float> rio_scale{1.0f};
+std::atomic<bool> rio_quality_by_hand{false};              // chosen in the menu: not changed by itself
 void RioQualityApply(std::byte* perf) {
     if (perf == nullptr) return;
     float scale = 1.0f;
     int mip = 0;
     if (std::FILE* f = std::fopen(RioFile("rio_quality").c_str(), "r")) {
-        if (std::fscanf(f, "%f %d", &scale, &mip) < 1) scale = 1.0f;
+        char who[8] = "";
+        if (std::fscanf(f, "%f %d %7s", &scale, &mip, who) < 1) scale = 1.0f;
+        rio_quality_by_hand = std::strcmp(who, "hand") == 0;
         std::fclose(f);
     }
     scale = std::clamp(scale, 0.5f, 1.0f);
@@ -2361,7 +2364,7 @@ void RioQualityApply(std::byte* perf) {
 void RioQualityWatch(float frame, float work, float target) {
     static int slow = 0;
     static bool done = false;
-    if (done) return;
+    if (done || rio_quality_by_hand) return;
     if (frame > 1.12f * target && work < 0.72f * frame) ++slow; else if (slow > 0 && work < 0.9f * target) --slow;
     if (slow < 40) return;
     done = true;
