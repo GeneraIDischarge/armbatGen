@@ -32,6 +32,10 @@ using Clock = std::chrono::steady_clock;
 constexpr std::uint32_t kMagic = 0x32425752;  // "RWB2"
 constexpr std::size_t kMaxBlocks = 400000;
 
+// What the stamp below covers. Our own code sits in a segment behind it, next to variables that change while the game runs, so it can neither be hashed nor
+// be trusted after an update that changed nothing else: its old addresses ended the first launch of v67 (23 Dec 01:35). It is small; it is translated as it runs.
+constexpr std::uint32_t kStamped = 0xe28000;
+
 struct Header {
     std::uint32_t magic;
     std::uint32_t base;
@@ -46,7 +50,7 @@ std::uint32_t CodeStamp(A32Machine* machine, std::uint32_t base, std::uint32_t e
     if (data == nullptr) {
         return 1;
     }
-    const std::size_t length = std::min<std::size_t>(end - base, 0xe28000);
+    const std::size_t length = std::min<std::size_t>(end - base, kStamped);
     std::uint64_t hash = 1469598103934665603ull;
     for (std::size_t i = 0; i + 8 <= length; i += 8) {
         std::uint64_t word;
@@ -126,7 +130,7 @@ void RioWarmFrame(A32Machine* machine) {
                 const std::uint32_t shift = game.base - saved.base;
                 while (pending.size() < kMaxBlocks && std::fread(&block, sizeof(block), 1, f) == 1) {
                     const auto pc = static_cast<std::uint32_t>(block);
-                    if (pc < saved.base || pc >= saved.end) {
+                    if (pc < saved.base || pc >= saved.end || pc - saved.base >= kStamped) {
                         // Another library. It can sit somewhere else in every
                         // launch, also when the game itself did not move, and
                         // the code hash does not cover it: translating what is
@@ -198,7 +202,7 @@ void RioWarmFrame(A32Machine* machine) {
     std::vector<std::uint64_t> fresh;
     for (const std::uint64_t block : machine->Translated()) {
         const auto pc = static_cast<std::uint32_t>(block);
-        if (pc < header.base || pc >= header.end) {
+        if (pc < header.base || pc >= header.end || pc - header.base >= kStamped) {
             continue;  // only the game's own code is the same in the next launch
         }
         if (known.size() < kMaxBlocks && known.insert(block).second) {
