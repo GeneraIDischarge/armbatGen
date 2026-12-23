@@ -4021,7 +4021,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             RioShade(static_cast<int>(call.Arg(1)));
             return;
         }
-        if (call.Arg(0) == 0x52490010u) {
+        if (call.Arg(0) == 0x52490020u) {
             const auto* flat = call.Arg(1) != 0 ? call.Mapped(call.Arg(1), 64) : nullptr;
             rio_flat_on = flat != nullptr;
             if (flat != nullptr) std::memcpy(rio_flat, flat, 64);
