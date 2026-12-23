@@ -3338,6 +3338,8 @@ bool Patch(std::string& source) {
         "    mediump float f = rioAir[1].w * (1.0 - exp(-q * q));\n    mediump vec3 c = gl_FragColor.rgb";
     if (!sea) end += " * rioAir[1].rgb";
     end += ";\n";
+    // Under a grey sky colours lose their strength, the sea's most: it is the sky's mirror
+    end += std::string("    c = mix(c, vec3(dot(c, vec3(0.30, 0.59, 0.11)))") + (sea ? " * vec3(0.86, 0.96, 1.0), clamp((1.0 - rioAir[1].b) * 3.4, 0.0, 0.80));\n" : ", clamp((1.0 - rioAir[1].b) * 1.1, 0.0, 0.30));\n");
     if (lamps || car) end += "    if (rioAir[3].y > 0.01) c = rioWet(c);\n";
     else if (!sea) end += "    c *= 1.0 - 0.30 * rioAir[3].y;\n";                        // clothes, hair and leaves: soaked cloth is darker
     end += "#ifdef AB\n    gl_FragColor.rgb = c * (1.0 - f);\n#else\n    gl_FragColor.rgb = mix(c, rioAir[0].rgb, f);\n#endif\n  }\n}\n";

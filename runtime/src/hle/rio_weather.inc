@@ -259,12 +259,12 @@ void main(){ vec3 e = vec3(p.x / P[0][0], p.y / P[1][1], P[2][3]); dir = e * mat
 constexpr const char* kCloudFs = R"(precision highp float; uniform sampler2D noise; uniform vec4 a, b, c; varying highp vec3 dir;
 void main(){
   vec3 d = normalize(dir);
-  float up = d.z; if (up < 0.004) discard;
+  float up = d.z, full = smoothstep(0.75, 1.0, b.w); if (up < (full > 0.0 ? -0.05 : 0.004)) discard; up = max(up, 0.0);
   vec2 u = d.xy / (up + 0.10) * 0.11 + c.xy;
   float n = texture2D(noise, u + vec2(a.w, a.w * 0.4)).r * 0.60 + texture2D(noise, u * 2.7 + vec2(a.w * 1.9, -a.w * 0.6)).g * 0.27 + texture2D(noise, u * 7.1 - vec2(a.w * 2.6, a.w)).b * 0.13;
   float shade = texture2D(noise, u + vec2(a.w + 0.012, a.w * 0.4 + 0.012)).r;
   float edge = 1.0 - b.w; float k = smoothstep(edge, edge + 0.30 - 0.12 * b.w, n);
-  float full = smoothstep(0.75, 1.0, b.w); k = max(k, full * (0.80 + 0.2 * n));
+  k = max(k, full * (0.80 + 0.2 * n));
   k *= mix(smoothstep(0.02, 0.22, up), 1.0, full);
   vec3 col = b.rgb * (0.80 + 0.42 * (n - shade) * 2.0 + 0.24 * (1.0 - k)) * mix(1.0, 0.70 + 0.55 * n, full);
   col = mix(col, a.rgb, full * smoothstep(0.30, 0.0, up));
