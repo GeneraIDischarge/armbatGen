@@ -463,6 +463,9 @@ class ModMenu(private val activity: Activity, private val host: Host) {
                 setting("🚗", "Car feel", "4099", true, "Weight" to "0", "A little" to "0.5", "Original" to "-1"),
                 switch("🎥", "Free camera", FREECAM),
                 switch("👁", "Hide game buttons", NOHUD),
+                Item("🔊", "Sound", value = { listOf("Original", "Clear", "More bass")[(text("rio_sound")?.toIntOrNull() ?: 1).coerceIn(0, 2)] }) {
+                    runCatching { put("rio_sound", "${((text("rio_sound")?.toIntOrNull() ?: 1) + 1) % 3}") }; reopen()
+                },
                 open("🖥", "Graphics") { graphics() },
                 Item("📐", "Menu size", value = { if (prefs.getFloat("size2", 1f) > 1f) "Big" else "Normal" }) {
                     prefs.edit().putFloat("size2", if (prefs.getFloat("size2", 1f) > 1f) 1f else 1.25f).apply(); reopen()

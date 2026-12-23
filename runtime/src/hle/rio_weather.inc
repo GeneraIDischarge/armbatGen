@@ -192,6 +192,7 @@ void Step(const float* sky, float lamps, bool roof, bool room, const float* cam,
     const float dry = covered > 0.5f ? 0.0f : 1.0f;
     go(wet, now.rain > 0.06f ? std::min(1.0f, 0.35f + now.rain * 1.1f) : 0.0f, 22, 80 * (off ? 0.02f : 1.0f));          // the streets dry slowly
     covered += std::clamp((roof ? 1.0f : 0.0f) - covered, -dt * 3, dt * 3);
+    rio_sound::hall = room ? 0.25f : 0.75f * covered;
     drift = std::fmod(drift + dt * (0.25f + 2.2f * now.wind), 40000.0f);
     if (now.rain > 0.72f && now.wind > 0.6f && !off) {
         static float next = 5;

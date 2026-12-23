@@ -35,6 +35,7 @@
 #include "armbat/guest_arena.h"
 #include "armbat/guest_modules.h"
 #include "armbat/hle.h"
+#include "rio_sound.h"
 #include "armbat/handles.h"
 #include "armbat/image_enhance.h"
 
@@ -3483,6 +3484,10 @@ void Used(unsigned int id) {
             if (std::fscanf(f, "%f %f", &a, &b) == 2 && a >= 0 && a <= 2 && b >= 0 && b <= 2) look = a, shine = b;
             std::fclose(f);
         }
+        path.replace(path.rfind('/') + 1, std::string::npos, "rio_sound");
+        int sound = 1;
+        if (std::FILE* f = std::fopen(path.c_str(), "r")) { if (std::fscanf(f, "%d", &sound) != 1 || sound < 0 || sound > 2) sound = 1; std::fclose(f); }
+        rio_sound::mode = sound;
     }
     t = std::fmod(t + std::min(std::chrono::duration<float>(now - last).count(), 0.1f) * speed, 6000.0f);
     last = now;

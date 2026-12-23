@@ -18,6 +18,7 @@
 
 #include "armbat/guest_arena.h"
 #include "armbat/hle.h"
+#include "rio_sound.h"
 
 // OpenSL ES is the one platform API the container cannot forward by pointer: the
 // guest calls an object through a 32-bit vtable of ARMv7 addresses, while the
@@ -56,6 +57,8 @@ namespace {
 // extensions.
 constexpr std::uint32_t kSlotsPerVtable = 40;
 constexpr std::uint32_t kBlockBytes = 8;
+
+std::atomic<bool> rio_mix{false};   // the one player has the format that rio_sound.h works on
 
 // Every shim object (SL_IID_*) is a word pointing at a descriptor. The generator
 // stamps the descriptor with this magic and the interface's own name, which is
@@ -1164,6 +1167,7 @@ void EngineCreateAudioPlayer(HleCall& call) {
             buffers = source_data.plain.numBuffers;
         }
         if (pcm != nullptr) {
+            rio_mix = pcm->samplesPerSec == 44100000 && pcm->numChannels == 2 && pcm->bitsPerSample == 16;
             ARMBAT_LOG_INFO("Armbat",
                             "opensles: platform player %u Hz %u ch %u-bit, %u buffers, "
                             "%u interfaces",
@@ -1586,7 +1590,7 @@ void QueueEnqueue(HleCall& call) {
     }
     if (KeyIs(block->key, kKeyAndroidBufferQueue)) {
         const auto queue = static_cast<SLAndroidSimpleBufferQueueItf>(block->host);
-        const SLresult result = (*queue)->Enqueue(queue, data, size);
+        const SLresult result = (*queue)->Enqueue(queue, rio_mix.load() ? rio_sound::Finish(data, size) : data, size);
         if (LogAllowed("opensles-enqueue", 1)) {
             ARMBAT_LOG_INFO("Armbat", "opensles: first buffer of %u bytes, result %u",
                             static_cast<unsigned>(size), static_cast<unsigned>(result));
