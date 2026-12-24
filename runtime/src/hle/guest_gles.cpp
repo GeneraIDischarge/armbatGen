@@ -4128,6 +4128,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             static_assert(sizeof(look) == 160);
             std::memcpy(&look, raw, sizeof(look));
             rio_past_world = false;
+            static const auto range = Gl<void (*)(float, float)>("glDepthRangef");
+            if ((look.on & (32u | 64u | 128u)) != 0 && range != nullptr) range((look.on & 64u) != 0 ? 0.99999f : 0.0f, 1.0f);   // the dome at the very end of the depth, the rest as always
+            if ((look.on & (64u | 128u)) != 0) return;
             if ((look.on & 32u) != 0) { rio_weather::Draw(look.cam, look.view, look.proj, true); return; }
             if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj, false);
             if ((look.on & 4u) != 0) rio_weather::Step(rio_sea::light, rio_sea::light[3], (look.on & 8u) != 0, (look.on & 16u) != 0, look.cam, look.view, look.proj);

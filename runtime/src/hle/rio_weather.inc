@@ -408,10 +408,9 @@ void Draw(const float* cam, const float* view, const float* proj, bool sky_part)
     attr(0, 4, 0x1406, 0, 16, nullptr);
     texture(0x0DE1, noise);
     if (sky_part && now.cover > 0.01f) {
-        disable(0x0B71);                       // only the dome, the sun and the moon are there (mod.c, sky_drawn): the painted skyline comes on top. By depth bits of the dome came through
         use(clouds);
         matrix(cu[0], 1, 0, view); matrix(cu[1], 1, 0, proj);
-        one(cu[2], 0.0f);
+        one(cu[2], 0.99998f);          // just in front of the dome (mod.c, dome_begins), behind every house
         vec4(cu[3], air[0], air[1], air[2], drift * 0.00075f);
         const float day = 1.06f - 0.50f * dark;
         vec4(cu[4], air[8] / air[4] * day + flash * 0.6f, air[9] / air[5] * day + flash * 0.6f, air[10] / air[6] * day + flash * 0.7f, now.cover);
