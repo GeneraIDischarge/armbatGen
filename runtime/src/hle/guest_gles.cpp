@@ -2815,6 +2815,7 @@ void RioMenuInfo(std::uint32_t* out) {
 // Test scripts give their commands in files/rio_do instead of tapping through the menu: lines "id a b c name",
 // or "on bits" for the switches (added to the menu's own; "on 0" takes them back). Read twice a second and removed.
 std::atomic<std::uint32_t> rio_do_on{0};
+float rio_do_cam[5] = {};
 void RioDoFile() {
     static auto checked = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
@@ -2832,7 +2833,9 @@ void RioDoFile() {
         int id = 0;
         float a = 0, b = 0, c = 0;
         char name[44] = {};
+        float v[5] = {};
         if (std::sscanf(line, "on %u", &bits) == 1) rio_do_on = bits;
+        else if (std::sscanf(line, "cam %f %f %f %f %f", v, v + 1, v + 2, v + 3, v + 4) == 5) { const std::lock_guard lock(rio_menu_mutex); std::memcpy(rio_do_cam, v, sizeof(v)); }   // ahead, aside, up (cm/s), turn, tilt (degrees/s), while "on 256"
         else if (std::sscanf(line, "%d %f %f %f %43[^\n]", &id, &a, &b, &c, name) >= 1 && id > 0) RioMenuCommandAdd(id, a, b, c, name);
     }
     std::fclose(f);
@@ -2868,6 +2871,7 @@ void RioMenuFrame(std::byte* raw) {
     std::memcpy(raw, &command, sizeof(command));
     RioMenuState state = rio_menu;
     state.on |= rio_do_on.load(std::memory_order_relaxed);
+    for (int i = 0; i < 5; ++i) (i < 3 ? state.move[i] : state.look[i - 3]) += rio_do_cam[i];
     for (float& v : state.move) v *= dt;
     for (float& v : state.look) v *= dt;
     static_assert(sizeof(RioMenuState) == 36);
@@ -3359,7 +3363,7 @@ bool Patch(std::string& source) {
     end += "    mediump float k = rioAir[8].w, day = clamp(dot(rioAir[0].rgb, vec3(0.5)), 0.0, 1.0), l = dot(c, vec3(0.30, 0.59, 0.11));\n"
            "    if (k > 0.0) {\n      mediump vec3 s = clamp(c, 0.0, 1.0);\n      c += (s * s * (3.0 - 2.0 * s) - s) * (0.42 * k * day);\n"
            "      mediump float chroma = clamp(max(s.r, max(s.g, s.b)) - min(s.r, min(s.g, s.b)), 0.0, 1.0);\n"      // asphalt, sand and white walls stay what they are (seen 23 Dec: a salmon road)
-           "      c = max(mix(vec3(l), c, 1.0 + 0.34 * k * smoothstep(0.10, 0.32, chroma) * (1.0 - chroma)), 0.0);\n"
+           "      c = max(mix(vec3(l), c, 1.0 + 0.30 * k * smoothstep(0.10, 0.28, chroma) * (1.0 - smoothstep(0.30, 0.62, chroma)) * (0.4 + 0.6 * day)), 0.0);\n"
            "      c *= mix(vec3(1.0), mix(vec3(0.96, 0.99, 1.05), vec3(1.03, 1.01, 0.97), clamp(l * 1.6, 0.0, 1.0)), min(k, 1.2) * day);\n    }\n";
     end += "#ifdef AB\n    gl_FragColor.rgb = c * (1.0 - f);\n#else\n    gl_FragColor.rgb = mix(c, rioAir[0].rgb, f);\n#endif\n  }\n}\n";
     std::string before = lamps || sea ? "" : kAir;
