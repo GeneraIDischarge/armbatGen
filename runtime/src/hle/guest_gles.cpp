@@ -2351,12 +2351,13 @@ std::string RioClockPath();
 std::string RioFile(const char* name);
 void RioQualityWatch(float frame, float work, float target);
 std::atomic<bool> rio_clean{false};
+bool rio_dome = false, rio_dome_mask = true;   // between the marks 64 and 32: what the game asks of glDepthMask waits
 bool rio_past_world = false;            // the world of this picture is drawn, what follows is the game's buttons
 void RioBudgetFrame(float target) {     // the frame thread, once a frame
     static auto last = std::chrono::steady_clock::now();
     static double cpu_last = 0;
     static float checked = 1e9f, logged = 0;
-    rio_past_world = false;
+    rio_past_world = rio_dome = false;
     const auto now = std::chrono::steady_clock::now();
     timespec ts{};
     clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
@@ -3986,6 +3987,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (function != nullptr) function(call.Arg(0));
     });
     registry.Add("glDepthMask", [](HleCall& call) {
+        if (rio_dome) { rio_dome_mask = (call.Arg(0) & 255u) != 0; return; }
         rio_state_known = false;
         static const auto function = Gl<void (*)(unsigned char)>("glDepthMask");
         if (function != nullptr) function(static_cast<unsigned char>(call.Arg(0)));
@@ -4128,8 +4130,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             static_assert(sizeof(look) == 160);
             std::memcpy(&look, raw, sizeof(look));
             rio_past_world = false;
-            static const auto range = Gl<void (*)(float, float)>("glDepthRangef");
-            if ((look.on & (32u | 64u | 128u)) != 0 && range != nullptr) range((look.on & 64u) != 0 ? 0.99999f : 0.0f, 1.0f);   // the dome at the very end of the depth, the rest as always
+            static const auto write_depth = Gl<void (*)(unsigned char)>("glDepthMask");
+            static const auto get = Gl<void (*)(unsigned, int*)>("glGetIntegerv");
+            if ((look.on & 64u) != 0) { int is = 1; get(0x0B72, &is); rio_dome_mask = is != 0; rio_dome = true; write_depth(0); }     // the dome is drawn without a trace in the depth
+            if ((look.on & (32u | 128u)) != 0 && rio_dome) { rio_dome = false; write_depth(rio_dome_mask ? 1 : 0); }
             if ((look.on & (64u | 128u)) != 0) return;
             if ((look.on & 32u) != 0) { rio_weather::Draw(look.cam, look.view, look.proj, true); return; }
             if ((look.on & 4u) != 0) rio_weather::Draw(look.cam, look.view, look.proj, false);

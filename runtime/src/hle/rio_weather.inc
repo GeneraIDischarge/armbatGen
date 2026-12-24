@@ -410,7 +410,7 @@ void Draw(const float* cam, const float* view, const float* proj, bool sky_part)
     if (sky_part && now.cover > 0.01f) {
         use(clouds);
         matrix(cu[0], 1, 0, view); matrix(cu[1], 1, 0, proj);
-        one(cu[2], 0.99998f);          // just in front of the dome (mod.c, dome_begins), behind every house
+        one(cu[2], 0.99995f);          // the dome leaves no depth (mod.c, dome_begins): behind every house, in front of the empty sky
         vec4(cu[3], air[0], air[1], air[2], drift * 0.00075f);
         const float day = 1.06f - 0.50f * dark;
         vec4(cu[4], air[8] / air[4] * day + flash * 0.6f, air[9] / air[5] * day + flash * 0.6f, air[10] / air[6] * day + flash * 0.7f, now.cover);
