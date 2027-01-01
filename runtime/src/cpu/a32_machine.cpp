@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -24,6 +26,7 @@
 #include <optional>
 #include <vector>
 
+#include <dynarmic/frontend/A32/a32_ir_emitter.h>
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
@@ -41,6 +44,7 @@ using Dynarmic::HaltReason;
 constexpr VAddr kSentinelLr = 0xFFFFFFF0u;
 constexpr std::uint32_t kUserModeCpsr = 0x00000010u;
 constexpr std::uint32_t kThumbBit = 0x00000020u;
+constexpr std::uint32_t kFirstRealTimeSignal = 32;
 
 // Which machine is running guest code on this thread. A Java method the guest
 // called can reach native code again, and that callback belongs to the machine
@@ -156,6 +160,19 @@ public:
         : arena_(arena), tick_budget_(tick_budget) {}
 
     void Attach(Dynarmic::A32::Jit* jit) { jit_ = jit; }
+
+    // Dynarmic emits fastmem fallbacks after the block. The B.EQ returning
+    // from the memory abort check can only reach +/-1 MiB. Leave room for
+    // instructions such as STM that emit several accesses per guest tick.
+    // The default GetTicksForCode counts one tick per guest instruction.
+    bool PreCodeReadHook(bool /*is_thumb*/, VAddr /*pc*/, Dynarmic::A32::IREmitter& ir) override {
+        constexpr std::size_t kMaxBlockInstructions = 256;
+        if (ir.block.CycleCount() < kMaxBlockInstructions) {
+            return true;
+        }
+        ir.SetTerm(Dynarmic::IR::Term::LinkBlock{ir.current_location});
+        return false;
+    }
 
     std::uint8_t MemoryRead8(VAddr addr) override { return Read<std::uint8_t>(addr); }
     std::uint16_t MemoryRead16(VAddr addr) override { return Read<std::uint16_t>(addr); }
@@ -342,7 +359,7 @@ public:
             machine->RunSafePoint();
             // A patched instruction: the debugger gets the trap before anything
             // else looks at the number, because the number is the debugger's.
-            if (armbat::DebugHandleTrapSvc(*machine, svc)) {
+            if (svc == armbat::kDebugSvc && armbat::DebugHandleTrapSvc(*machine, svc)) {
                 return;
             }
         }
@@ -376,6 +393,54 @@ public:
     }
 
     void ExceptionRaised(VAddr pc, Dynarmic::A32::Exception exception) override {
+        int signal = 0;
+        int code = 0;
+        switch (exception) {
+        case Dynarmic::A32::Exception::UndefinedInstruction:
+        case Dynarmic::A32::Exception::UnpredictableInstruction:
+        case Dynarmic::A32::Exception::DecodeError:
+            signal = 4;  // SIGILL
+            code = 1;    // ILL_ILLOPC
+            break;
+        case Dynarmic::A32::Exception::Breakpoint:
+            signal = 5;  // SIGTRAP
+            code = 1;    // TRAP_BRKPT
+            break;
+        case Dynarmic::A32::Exception::NoExecuteFault:
+            signal = 11;  // SIGSEGV
+            code = 2;     // SEGV_ACCERR
+            break;
+        default:
+            break;
+        }
+        if (signal != 0 && machine != nullptr && HasGuestSignalHandler(signal)) {
+            if (jit_ != nullptr) {
+                const auto& regs = jit_->Regs();
+                const std::uint32_t cpsr = jit_->Cpsr();
+                std::uint32_t word = 0;
+                (void)machine->ReadGuestWord(pc, &word);
+                const std::string where = armbat::DescribeGuestAddress(pc);
+                ARMBAT_LOG_ERROR(
+                    "Armbat",
+                    "guest exception %d: pc=%s (0x%08x) word=%08x cpsr=%08x thumb=%d "
+                    "r12=%08x lr=%08x sp=%08x",
+                    static_cast<int>(exception), where.c_str(),
+                    static_cast<unsigned>(pc), word, static_cast<unsigned>(cpsr),
+                    (cpsr & 0x20) != 0, static_cast<unsigned>(regs[12]),
+                    static_cast<unsigned>(regs[14]), static_cast<unsigned>(regs[13]));
+                DumpImportCell(regs[12]);
+                DumpGuestTrace(pc, regs[14], regs[13], regs[11]);
+            }
+            pending_sync = true;
+            pending_signal = signal;
+            pending_code = code;
+            pending_pc = pc;
+            pending_address = pc;
+            if (jit_ != nullptr) {
+                jit_->HaltExecution(Dynarmic::HaltReason::UserDefined4);
+            }
+            return;
+        }
         std::uint32_t word = 0;
         if (machine != nullptr) {
             (void)machine->ReadGuestWord(pc, &word);
@@ -387,8 +452,9 @@ public:
                 around += " " + Hex(previous);
             }
         }
-        Fail("guest exception " + std::to_string(static_cast<int>(exception)) + " at " + Hex(pc) +
-             " word=" + Hex(word) + " before:" + around +
+        const std::string where = armbat::DescribeGuestAddress(pc);
+        Fail("guest exception " + std::to_string(static_cast<int>(exception)) + " at " + where +
+             " (" + Hex(pc) + ") word=" + Hex(word) + " before:" + around +
              " cpsr=" + Hex(jit_ != nullptr ? jit_->Cpsr() : 0));
         if (jit_ != nullptr) {
             jit_->HaltExecution(Dynarmic::HaltReason::UserDefined1);
@@ -473,7 +539,7 @@ private:
     template <typename T>
     void Write(VAddr addr, T value) {
         ++writes_;
-        if (!arena_.IsMapped(addr, sizeof(T))) {
+        if (!arena_.IsWritable(addr, sizeof(T))) {
             NoteFault(addr, sizeof(T), true);
             return;
         }
@@ -487,7 +553,7 @@ private:
     template <typename T>
     bool WriteExclusive(VAddr addr, T value, T expected) {
         ++writes_;
-        if (!arena_.IsMapped(addr, sizeof(T))) {
+        if (!arena_.IsWritable(addr, sizeof(T))) {
             NoteFault(addr, sizeof(T), true);
             return false;
         }
@@ -602,6 +668,13 @@ public:
     // Set by Impl; tried in order for SVC #n. First true wins.
     std::vector<A32Machine::SvcHandler>* svc_handlers = nullptr;
     A32Machine* machine = nullptr;
+    // A synchronous CPU exception caught with a guest handler installed is
+    // handed to RunJit, which starts the handler in the outer JIT context.
+    bool pending_sync = false;
+    int pending_signal = 0;
+    int pending_code = 0;
+    VAddr pending_pc = 0;
+    VAddr pending_address = 0;
 };
 
 }  // namespace
@@ -940,6 +1013,23 @@ struct A32Machine::Impl {
             }
             halt_reason = target.Run();
             if ((static_cast<std::uint32_t>(halt_reason) &
+                 static_cast<std::uint32_t>(HaltReason::UserDefined4)) != 0) {
+                target.ClearHalt(HaltReason::UserDefined4);
+                if (owner != nullptr && source->pending_sync) {
+                    const int signal = source->pending_signal;
+                    const int code = source->pending_code;
+                    const std::uint32_t pc = source->pending_pc;
+                    const std::uint32_t address = source->pending_address;
+                    source->pending_sync = false;
+                    if (DeliverGuestSynchronousSignal(*owner, signal, code, pc, address)) {
+                        continue;
+                    }
+                }
+                source->pending_sync = false;
+                source->NoteError("guest synchronous signal could not be delivered");
+                break;
+            }
+            if ((static_cast<std::uint32_t>(halt_reason) &
                  static_cast<std::uint32_t>(HaltReason::MemoryAbort)) != 0) {
                 // A guest access the arena could not serve. On the device the
                 // access raises SIGSEGV and the guest's own handler decides
@@ -1028,8 +1118,14 @@ struct A32Machine::Impl {
     A32Machine* owner = nullptr;
     // The base JIT, for halting this machine from another thread.
     Dynarmic::A32::Jit* base_jit = nullptr;
-    // Signals queued by other threads, one bit per signal number.
+    // Signals queued by other threads, and one bit per signal number among them.
+    std::mutex signals_mutex;
+    std::vector<GuestSignalInfo> queued_signals;
     std::atomic<std::uint64_t> pending_signals{0};
+    // Number of guest handlers currently on the stack on this machine. Kept
+    // separate from the pending bits because a handler takes its bit before it
+    // runs; a borrower must not enter a context whose handler is still active.
+    std::atomic<unsigned> signal_deliveries{0};
     // Signals this thread currently blocks, one bit per signal number. Written
     // only by the owning thread (sigprocmask, sigsuspend, the delivery path) and
     // read by RequestSignal's target from the same thread, so it can be a plain
@@ -1043,10 +1139,10 @@ struct A32Machine::Impl {
     // attributed instead of guessed at.
     std::atomic<std::uint32_t> running_tid{0};
     std::atomic<const char*> hle_call{nullptr};
-    // CLOCK_MONOTONIC nanoseconds when the host call named by hle_call started.
-    // A thread stuck in a platform call and a thread stuck in guest code look
-    // the same from the watchdog unless the dump says which call and for how
-    // long, and that is the one question every startup hang asks first.
+    // Coarse monotonic nanoseconds when the call named by hle_call started. A
+    // thread stuck in a platform call and a thread stuck in guest code look the
+    // same from the watchdog unless the dump says which call and for how long,
+    // and that is the one question every startup hang asks first.
     std::atomic<std::uint64_t> hle_call_start{0};
     // Platform calls nest (HLE -> Java -> native -> HLE), and the call that
     // never returns is the outer one. The inner exit used to clear the name and
@@ -1078,6 +1174,7 @@ struct A32Machine::Impl {
     std::shared_ptr<MachineLink> link;
     std::vector<Dynarmic::A32::Jit*> stack;
     HaltReason halt_reason{};
+    bool nested_handler_failed = false;
 };
 
 A32Machine::A32Machine(GuestArena& arena) : A32Machine(arena, Config{}) {}
@@ -1111,7 +1208,7 @@ A32Machine::~A32Machine() {
 }
 
 bool A32Machine::LoadCode(std::uint32_t addr, const void* data, std::size_t len) {
-    if (!impl_->arena.IsMapped(addr, len)) {
+    if (!impl_->arena.IsWritable(addr, len)) {
         return false;
     }
     std::memcpy(impl_->arena.Ptr(addr), data, len);
@@ -1212,12 +1309,17 @@ std::uint32_t A32Machine::ProcessorId() const {
     return impl_->config.processor_id;
 }
 
-// Monotonic nanoseconds for the host-call timer. CLOCK_MONOTONIC is served by
-// the vDSO, so arming the timer on a platform call costs tens of nanoseconds on
-// a path that already trapped into the container.
+// Coarse monotonic nanoseconds for the host-call timer. It only feeds hang
+// diagnostics (watchdog reports calls older than a second, "slow" marks three
+// seconds), so millisecond accuracy is plenty and a coarse vDSO read is much
+// cheaper than CLOCK_MONOTONIC on every platform import.
 static std::uint64_t HostCallStart() {
     timespec now{};
+#ifdef CLOCK_MONOTONIC_COARSE
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &now);
+#else
     clock_gettime(CLOCK_MONOTONIC, &now);
+#endif
     return static_cast<std::uint64_t>(now.tv_sec) * 1000000000ull +
            static_cast<std::uint64_t>(now.tv_nsec);
 }
@@ -1348,6 +1450,7 @@ bool A32Machine::Thumb() const {
 
 std::uint32_t A32Machine::CallNestedPreservingRegisters(
     std::uint32_t entry, const std::vector<std::uint32_t>& args) {
+    impl_->nested_handler_failed = false;
     if (impl_->return_trap == 0) {
         impl_->callback_set.front()->NoteError("return trap is not configured");
         return 0;
@@ -1368,11 +1471,15 @@ std::uint32_t A32Machine::CallNestedPreservingRegisters(
     const std::array<std::uint32_t, 16> saved_regs = outer.Regs();
     const std::uint32_t saved_cpsr = outer.Cpsr();
 
+    Callbacks* const nested_callbacks = impl_->CallbacksOf(nested);
+    const bool had_error = !nested_callbacks->Error().empty();
+
     const std::uint32_t nested_sp = (saved_regs[13] - 64u) & ~7u;
     impl_->PushJit(&nested);
     const std::uint32_t result =
         impl_->Invoke(nested, impl_->return_trap, entry, args, nested_sp);
     impl_->PopJit();
+    impl_->nested_handler_failed = !had_error && !nested_callbacks->Error().empty();
 
     if ((static_cast<std::uint32_t>(impl_->halt_reason) &
          static_cast<std::uint32_t>(HaltReason::UserDefined3)) != 0) {
@@ -1389,11 +1496,38 @@ std::uint32_t A32Machine::CallNestedPreservingRegisters(
     return result;
 }
 
-void A32Machine::RequestSignal(std::uint32_t signal) {
-    if (signal == 0 || signal > 64) {
+bool A32Machine::NestedHandlerFailed() const {
+    return impl_->nested_handler_failed;
+}
+
+void A32Machine::RequestSignal(const GuestSignalInfo& signal) {
+    if (signal.signal == 0 || signal.signal > 64) {
         return;
     }
-    impl_->pending_signals.fetch_or(1ull << (signal - 1), std::memory_order_release);
+    {
+        const std::lock_guard lock(impl_->signals_mutex);
+        auto& queued = impl_->queued_signals;
+        // As the kernel queues them: a timer has one entry, which counts the
+        // expirations; of the other signals only the real-time ones queue more
+        // than once.
+        const auto same = std::find_if(queued.begin(), queued.end(), [&](const auto& other) {
+            if (other.signal != signal.signal) {
+                return false;
+            }
+            return signal.code == SI_TIMER
+                       ? other.code == SI_TIMER && other.timer == signal.timer
+                       : signal.signal < kFirstRealTimeSignal;
+        });
+        if (same == queued.end()) {
+            queued.push_back(signal);
+        } else {
+            same->ends_process |= signal.ends_process;
+            if (signal.code == SI_TIMER) {
+                same->overrun += signal.overrun + 1;
+            }
+        }
+        impl_->pending_signals.fetch_or(1ull << (signal.signal - 1), std::memory_order_release);
+    }
     // A collector suspends a thread, and the thread may be sitting in
     // rt_sigsuspend waiting to be resumed. Bumping the ticket before the host
     // signal is sent is what makes that wait return: the hook below wakes the
@@ -1414,8 +1548,24 @@ void A32Machine::RequestSignal(std::uint32_t signal) {
 }
 
 bool A32Machine::HasPendingSignal() const {
+    const std::uint64_t pending = impl_->pending_signals.load(std::memory_order_acquire);
+    if (pending == 0) {
+        return false;
+    }
     const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
-    return (impl_->pending_signals.load(std::memory_order_acquire) & ~blocked) != 0;
+    return (pending & ~blocked) != 0;
+}
+
+void A32Machine::BeginSignalDelivery() {
+    impl_->signal_deliveries.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void A32Machine::EndSignalDelivery() {
+    impl_->signal_deliveries.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+bool A32Machine::SignalDeliveryActive() const {
+    return impl_->signal_deliveries.load(std::memory_order_acquire) != 0;
 }
 
 std::uint64_t A32Machine::BlockedSignals() const {
@@ -1435,34 +1585,58 @@ std::uint32_t A32Machine::SignalTicket() const {
     return impl_->signal_ticket.load(std::memory_order_acquire);
 }
 
-void A32Machine::WaitForSignal(std::uint32_t ticket) {
+bool A32Machine::WaitForSignal(std::uint32_t ticket, std::int64_t timeout_nanoseconds) {
+    const auto started = std::chrono::steady_clock::now();
     // Spurious returns are expected -- the host signal that interrupts the wait
-    // is not the guest's signal -- so the loop only ends when the ticket moved.
+    // is not the guest's signal -- so the loop only ends when the ticket moved
+    // or the time is up.
     for (;;) {
         const std::uint32_t current = impl_->signal_ticket.load(std::memory_order_acquire);
         if (current != ticket) {
-            return;
+            return true;
         }
-        ::syscall(SYS_futex, &impl_->signal_ticket, FUTEX_WAIT, current, nullptr, nullptr, 0);
+        timespec left{};
+        if (timeout_nanoseconds >= 0) {
+            const std::int64_t nanoseconds =
+                timeout_nanoseconds - std::chrono::nanoseconds(
+                                          std::chrono::steady_clock::now() - started)
+                                          .count();
+            if (nanoseconds <= 0) {
+                return false;
+            }
+            left.tv_sec = static_cast<time_t>(nanoseconds / 1000000000LL);
+            left.tv_nsec = static_cast<long>(nanoseconds % 1000000000LL);
+        }
+        ::syscall(SYS_futex, &impl_->signal_ticket, FUTEX_WAIT, current,
+                  timeout_nanoseconds < 0 ? nullptr : &left, nullptr, 0);
     }
 }
 
-std::uint32_t A32Machine::TakePendingSignal() {
-    const std::uint64_t blocked = impl_->blocked_signals.load(std::memory_order_acquire);
-    std::uint64_t mask = impl_->pending_signals.load(std::memory_order_acquire);
-    while (mask != 0) {
-        const std::uint64_t deliverable = mask & ~blocked;
-        if (deliverable == 0) {
-            return 0;
-        }
-        const std::uint32_t signal = static_cast<std::uint32_t>(__builtin_ctzll(deliverable)) + 1;
-        if (impl_->pending_signals.compare_exchange_weak(mask, mask & ~(1ull << (signal - 1)),
-                                                         std::memory_order_acq_rel,
-                                                         std::memory_order_acquire)) {
-            return signal;
+GuestSignalInfo A32Machine::TakePendingSignal(std::uint64_t set) {
+    if ((impl_->pending_signals.load(std::memory_order_acquire) & set) == 0) {
+        return {};
+    }
+    const std::lock_guard lock(impl_->signals_mutex);
+    auto& queued = impl_->queued_signals;
+    // Among signals of one number the oldest goes first.
+    auto taken = queued.end();
+    for (auto it = queued.begin(); it != queued.end(); ++it) {
+        if ((set & (1ull << (it->signal - 1))) != 0 &&
+            (taken == queued.end() || it->signal < taken->signal)) {
+            taken = it;
         }
     }
-    return 0;
+    if (taken == queued.end()) {
+        return {};
+    }
+    const GuestSignalInfo signal = *taken;
+    queued.erase(taken);
+    std::uint64_t pending = 0;
+    for (const GuestSignalInfo& other : queued) {
+        pending |= 1ull << (other.signal - 1);
+    }
+    impl_->pending_signals.store(pending, std::memory_order_release);
+    return signal;
 }
 
 void A32Machine::SetSafePointHandler(SafePointHandler handler) {
@@ -1514,7 +1688,12 @@ void A32Machine::ResetForThread() {
     }
     impl_->fault = {};
     impl_->halt_reason = HaltReason{};
-    impl_->pending_signals.store(0, std::memory_order_relaxed);
+    {
+        const std::lock_guard signals_lock(impl_->signals_mutex);
+        impl_->queued_signals.clear();
+        impl_->pending_signals.store(0, std::memory_order_relaxed);
+    }
+    impl_->signal_deliveries.store(0, std::memory_order_relaxed);
     impl_->blocked_signals.store(0, std::memory_order_relaxed);
     impl_->signal_ticket.store(0, std::memory_order_relaxed);
     impl_->running_tid.store(0, std::memory_order_relaxed);
@@ -1550,6 +1729,11 @@ std::uint32_t A32Machine::Reg(std::size_t index) const {
     // thread that owns it.
     Dynarmic::A32::Jit* const jit = impl_->active_jit.load(std::memory_order_acquire);
     return jit != nullptr ? jit->Regs().at(index) : 0;
+}
+
+std::uint32_t* A32Machine::CurrentRegs() {
+    Dynarmic::A32::Jit* const jit = impl_->active_jit.load(std::memory_order_acquire);
+    return jit != nullptr ? jit->Regs().data() : nullptr;
 }
 
 bool A32Machine::ReadGuestWord(std::uint32_t address, std::uint32_t* value) const {

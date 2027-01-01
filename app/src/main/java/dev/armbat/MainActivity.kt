@@ -24,7 +24,10 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.ui.unit.sp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -61,11 +65,15 @@ class MainActivity : ComponentActivity() {
         data class Details(val app: ApkInfo) : Screen
         data class PackageSettings(val app: ApkInfo) : Screen
         data object Settings : Screen
+        data object OverlaySettings : Screen
+        data object Themes : Screen
+        data object Wallpapers : Screen
         // The editor belongs to whatever opened it: the info screen before this
         // menu existed, the package's own settings now.
         data class SilenceEdit(val app: ApkInfo, val back: Screen = Details(app)) : Screen
         data object About : Screen
         data object Apps : Screen
+        data object MicroG : Screen
     }
 
     private lateinit var guest: GuestLauncher
@@ -100,6 +108,9 @@ class MainActivity : ComponentActivity() {
      * again on every resume rather than once at start.
      */
     private var storageReady by mutableStateOf(false)
+
+    /** Whether this activity is currently resumed, for foreground-only UI handoffs. */
+    private var hostResumed by mutableStateOf(false)
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocale.wrap(newBase))
@@ -176,7 +187,7 @@ class MainActivity : ComponentActivity() {
         pendingImport = viewArchive(intent)
     }
 
-    /** The URI of an APK handed over by a file manager, or null for a normal start. */
+    /** The URI of an archive handed over by a file manager, or null for a normal start. */
     private fun viewArchive(intent: Intent?): Uri? {
         when (intent?.action) {
             Intent.ACTION_VIEW, Intent.ACTION_INSTALL_PACKAGE -> Unit
@@ -192,6 +203,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         ArmbatLog.i("Armbat", "host resume")
         storageReady = GuestStorage.isAvailable()
+        hostResumed = true
         guest.resume()
         keepScreenOn()
         hideSystemNav()
@@ -219,10 +231,11 @@ class MainActivity : ComponentActivity() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.navigationBars())
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
     override fun onPause() {
+        hostResumed = false
         // The platform decides when this happens and never says why: a dialog
         // above us, the shade, the keyguard, the screen going off and a switch
         // to another application all arrive here the same way, and the guest
@@ -242,6 +255,7 @@ class MainActivity : ComponentActivity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         ArmbatLog.i("Armbat", "host focus: $hasFocus")
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemNav()
     }
 
     /**
@@ -285,6 +299,14 @@ class MainActivity : ComponentActivity() {
         guest.destroy()
         super.onDestroy()
     }
+
+    /** A guest activity's moveTaskToBack; see [GuestLauncher.moveGuestTaskToBack]. */
+    internal fun moveGuestTaskToBack(activity: Activity, nonRoot: Boolean): Boolean =
+        guest.moveGuestTaskToBack(activity, nonRoot)
+
+    /** A guest activity's finishAffinity; see [GuestLauncher.finishGuestAffinity]. */
+    internal fun finishGuestAffinity(activity: Activity): Boolean =
+        guest.finishGuestAffinity(activity)
 
     /**
      * An archive activity is a child of this activity (see GuestLauncher), so
@@ -390,7 +412,12 @@ class MainActivity : ComponentActivity() {
     private fun Shell() {
         val context = LocalContext.current
         val scope = rememberCoroutineScope()
+        var themeId by remember { mutableStateOf(UiCustomization.themeId(context)) }
+        var wallpaperChoice by remember { mutableStateOf(UiCustomization.wallpaper(context)) }
+        var touchSound by remember { mutableStateOf(TouchSound.mode(context)) }
         var apps by remember { mutableStateOf<List<ApkInfo>>(emptyList()) }
+        // False until the folder was read once: only then is an empty list empty.
+        var listed by remember { mutableStateOf(false) }
         var screen by remember { mutableStateOf<Screen>(Screen.Home) }
         var query by remember { mutableStateOf("") }
         var busy by remember { mutableStateOf(false) }
@@ -406,6 +433,7 @@ class MainActivity : ComponentActivity() {
         var waitingForPermission by remember { mutableStateOf<ApkInfo?>(null) }
         var localeTag by remember { mutableStateOf(AppLocale.current(context)) }
         var logLevel by remember { mutableStateOf(ArmbatLog.level()) }
+        var glFrame by remember { mutableStateOf(FrameDiagnostics.enabled(context)) }
         var widescreen by remember { mutableStateOf(GuestScreen.widescreen(context)) }
         var standalone by remember { mutableStateOf(LaunchMode.standalone(context)) }
         var resolution by remember { mutableStateOf(GuestScreen.resolution(context, null)) }
@@ -428,14 +456,17 @@ class MainActivity : ComponentActivity() {
         // The offer whose file is already in the cache and only waits for the
         // platform's install permission.
         var pendingInstall by remember { mutableStateOf<Updates.Update?>(null) }
+        var installPermissionAsked by remember { mutableStateOf(false) }
         val version = remember(context) {
-            runCatching {
+            val name = runCatching {
                 context.packageManager.getPackageInfo(context.packageName, 0).versionName
             }.getOrNull().orEmpty()
+            UpdateRules.displayVersion(name, BuildConfig.CHANNEL, BuildConfig.BUILD_ID)
         }
 
         suspend fun refresh() {
             apps = withContext(Dispatchers.IO) { library.read() }
+            listed = true
             ArmbatLog.i("Armbat", "library: ${apps.size} apk")
             library.warm(apps)
         }
@@ -468,6 +499,16 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+        fun requestInstallAccess(update: Updates.Update) {
+            pendingInstall = update
+            installPermissionAsked = true
+            notice = Notice(
+                context.getString(R.string.install_permission_title),
+                context.getString(R.string.install_permission_detail),
+            )
+            Updates.requestInstallPermission(this@MainActivity)
+        }
+
         suspend fun deliverUpdate(update: Updates.Update) {
             val file = try {
                 Updates.download(this@MainActivity, update) { percent ->
@@ -484,8 +525,13 @@ class MainActivity : ComponentActivity() {
                 return
             }
             updateDownload = -1
+            if (!hostResumed) {
+                pendingInstall = update
+                return
+            }
             if (Updates.install(this@MainActivity, file)) {
                 pendingInstall = null
+                installPermissionAsked = false
                 updateOffer = null
                 Updates.dismiss(update)
                 return
@@ -493,12 +539,7 @@ class MainActivity : ComponentActivity() {
             // The platform wants its own switch flipped before it opens the
             // installer. The verified file stays in the cache, so coming back
             // from that screen installs it instead of fetching it again.
-            pendingInstall = update
-            notice = Notice(
-                context.getString(R.string.install_permission_title),
-                context.getString(R.string.install_permission_detail),
-            )
-            Updates.requestInstallPermission(this@MainActivity)
+            requestInstallAccess(update)
         }
 
         /** Fetches the offered build and hands it to the platform installer. */
@@ -506,6 +547,7 @@ class MainActivity : ComponentActivity() {
             if (updateDownload >= 0) {
                 return
             }
+            installPermissionAsked = false
             updateDownload = 0
             scope.launch { deliverUpdate(update) }
         }
@@ -548,8 +590,9 @@ class MainActivity : ComponentActivity() {
             // Standalone: the archive gets an activity and a task of its own
             // (see GuestActivity). The library stays behind in its own task, so
             // no shell of it is on screen under the guest.
-            if (LaunchMode.standalone(this@MainActivity)) {
-                GuestActivity.start(this@MainActivity, app.path, app.label, app.iconPath)
+            if (LaunchMode.standalone(this@MainActivity, app.packageName)) {
+                val overlay = PerfOverlay.Launch(PerfOverlay.shown(this@MainActivity))
+                GuestActivity.start(this@MainActivity, app.path, app.label, app.iconPath, overlay)
                 return
             }
             launchError = ""
@@ -654,18 +697,32 @@ class MainActivity : ComponentActivity() {
             apps.firstOrNull { it.packageName == target }?.let { run(it) }
         }
 
-        // The launcher is the only place the container is shown, so a start of
-        // it is the moment to ask whether a newer build exists.
+        // Resume an update download that survived process recreation;
+        // otherwise ask whether a newer build exists.
         LaunchedEffect(Unit) {
-            checkUpdates(manual = false)
+            val pending = withContext(Dispatchers.IO) {
+                Updates.pendingUpdate(this@MainActivity)
+            }
+            if (pending != null) {
+                updateOffer = pending
+                updateDownload = 0
+                deliverUpdate(pending)
+            } else {
+                checkUpdates(manual = false)
+            }
         }
 
         // The install permission is granted on a system screen, so the only
         // thing that tells this activity the answer changed is its own resume.
         DisposableEffect(Unit) {
             onResumed = {
-                if (pendingInstall != null && Updates.canInstall(this@MainActivity)) {
-                    scope.launch { resumeInstall() }
+                val pending = pendingInstall
+                if (pending != null && updateDownload < 0) {
+                    if (Updates.canInstall(this@MainActivity)) {
+                        scope.launch { resumeInstall() }
+                    } else if (!installPermissionAsked) {
+                        requestInstallAccess(pending)
+                    }
                 }
             }
             onDispose { onResumed = null }
@@ -780,9 +837,9 @@ class MainActivity : ComponentActivity() {
          *
          * A game reads its cache through paths the container maps, so the four
          * destinations are the four layouts that occur in the wild. The first
-         * one is the shared tree: the archive usually wraps its dump in a folder
-         * of its own, so [GuestData.shared] finds the `Android/obb` or
-         * `Android/data` part wherever it sits and drops everything above it.
+         * one is the shared tree: [GuestData.shared] strips any wrapper above
+         * `Android/obb` or `Android/data`, sends `.obb` entries into the obb
+         * tree, and puts the rest under game data.
          */
         suspend fun unpack(uri: Uri, name: String) {
             val app = zipApp
@@ -855,13 +912,18 @@ class MainActivity : ComponentActivity() {
                 try {
                     val zips = mutableListOf<Pair<Uri, String>>()
                     for (uri in uris) {
-                        val name = GuestData.displayName(this@MainActivity, uri) ?: continue
-                        val expansion = GuestData.expansion(name)
+                        val name = GuestData.displayName(this@MainActivity, uri)
+                        val zip = GuestData.isCacheArchive(this@MainActivity, uri, name)
+                        if (name == null && !zip) {
+                            continue
+                        }
+                        val shown = name ?: uri.lastPathSegment ?: "archive.zip"
+                        val expansion = GuestData.expansion(shown)
                         when {
-                            expansion != null -> placeExpansion(expansion, name, uri)
-                            name.endsWith(".zip", ignoreCase = true) -> zips += uri to name
+                            expansion != null -> placeExpansion(expansion, shown, uri)
+                            zip -> zips += uri to shown
                             else -> notice = Notice(
-                                context.getString(R.string.data_unknown, name),
+                                context.getString(R.string.data_unknown, shown),
                             )
                         }
                     }
@@ -905,15 +967,38 @@ class MainActivity : ComponentActivity() {
             scope.launch { importArchive(uri) }
         }
 
+        val soundPicker = rememberLauncherForActivityResult(
+            ActivityResultContracts.OpenDocument(),
+        ) { uri ->
+            if (uri == null) return@rememberLauncherForActivityResult
+            scope.launch {
+                if (TouchSound.setCustom(context, uri)) {
+                    touchSound = TouchSound.Mode.CUSTOM
+                } else {
+                    notice = Notice(
+                        context.getString(R.string.touch_sound),
+                        context.getString(R.string.touch_sound_unusable),
+                    )
+                }
+            }
+        }
+        LaunchedEffect(Unit) { TouchSound.load(context) }
+
         // An archive opened from a file manager arrives as a VIEW intent with a
         // read grant for its content URI; the activity hands it over once and
-        // clears it so a recreation does not import the same file again. The
-        // handover is cleared only after the import finishes: clearing it first
-        // would change this effect's key and cancel the copy in flight.
+        // clears it so a recreation does not import the same file again. An APK
+        // joins the library, while a ZIP goes straight to the cache placement
+        // panel. The handover is cleared only after the import finishes:
+        // clearing it first would change this effect's key and cancel the copy
+        // in flight.
         val incoming = pendingImport
         LaunchedEffect(incoming) {
             val uri = incoming ?: return@LaunchedEffect
-            importArchive(uri)
+            if (GuestData.isCacheArchive(context, uri)) {
+                importData(listOf(uri))
+            } else {
+                importArchive(uri)
+            }
             pendingImport = null
         }
 
@@ -932,6 +1017,8 @@ class MainActivity : ComponentActivity() {
         BackHandler(enabled = screen != Screen.Home) {
             screen = when (val current = screen) {
                 is Screen.SilenceEdit -> current.back
+                Screen.MicroG, Screen.Themes, Screen.Wallpapers, Screen.OverlaySettings ->
+                    Screen.Settings
                 else -> Screen.Home
             }
         }
@@ -941,16 +1028,20 @@ class MainActivity : ComponentActivity() {
         // before it dismisses anything underneath.
         BackHandler(enabled = dataPercent >= 0) { dataJob?.cancel() }
 
-        Box(Modifier.fillMaxSize().background(HoloBlack)) {
-            Column(
+        val selectedTheme = ArmbatThemes.resolve(themeId)
+        ArmbatThemeProvider(theme = selectedTheme, wallpaper = wallpaperChoice) {
+            Box(
                 Modifier
                     .fillMaxSize()
-                    .padding(top = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()),
+                    .background(LocalArmbatTheme.current.palette.background),
             ) {
+            Column(Modifier.fillMaxSize()) {
+                KitKatStatusBar()
                 Box(Modifier.weight(1f)) {
                     when (val current = screen) {
                         Screen.Home -> HomeScreen(
                             apps = visible,
+                            loading = storageReady && !listed,
                             filtering = filtering,
                             query = query,
                             onQueryChange = { query = it },
@@ -972,12 +1063,14 @@ class MainActivity : ComponentActivity() {
                             app = current.app,
                             launching = running == current.app.path,
                             launchError = launchError,
+                            onBack = { screen = Screen.Home },
                             onLaunch = { run(current.app) },
                             onDelete = { deleteApp = current.app },
                         )
 
                         is Screen.PackageSettings -> PackageSettingsScreen(
                             app = current.app,
+                            onBack = { screen = Screen.Home },
                             onSilence = {
                                 screen = Screen.SilenceEdit(
                                     current.app,
@@ -986,9 +1079,14 @@ class MainActivity : ComponentActivity() {
                             },
                         )
 
+                        Screen.MicroG -> MicroGScreen(
+                            onBack = { screen = Screen.Settings },
+                        )
+
                         Screen.Settings -> SettingsScreen(
                             localeTag = localeTag,
                             logLevel = logLevel,
+                            glFrame = glFrame,
                             widescreen = widescreen,
                             standalone = standalone,
                             resolution = resolution,
@@ -997,6 +1095,21 @@ class MainActivity : ComponentActivity() {
                             channel = channel,
                             version = version,
                             updateStatus = updateStatus,
+                            themeName = stringResource(selectedTheme.name),
+                            wallpaperName = stringResource(
+                                resolvedWallpaper(selectedTheme, wallpaperChoice, context).label,
+                            ),
+                            onTheme = { screen = Screen.Themes },
+                            onWallpaper = { screen = Screen.Wallpapers },
+                            touchSound = touchSound,
+                            onTouchSound = { picked ->
+                                if (picked == TouchSound.Mode.CUSTOM) {
+                                    soundPicker.launch(arrayOf("audio/*"))
+                                } else {
+                                    touchSound = picked
+                                    scope.launch { TouchSound.setMode(context, picked) }
+                                }
+                            },
                             onLocale = { tag ->
                                 localeTag = tag
                                 AppLocale.set(this@MainActivity, tag)
@@ -1004,6 +1117,10 @@ class MainActivity : ComponentActivity() {
                             onLogLevel = { level ->
                                 logLevel = level
                                 ArmbatLog.setLevel(level)
+                            },
+                            onGlFrame = { on ->
+                                glFrame = on
+                                FrameDiagnostics.setEnabled(this@MainActivity, on)
                             },
                             onWidescreen = { on ->
                                 widescreen = on
@@ -1025,6 +1142,8 @@ class MainActivity : ComponentActivity() {
                                 imageMode = picked
                                 GuestImage.setMode(this@MainActivity, picked)
                             },
+                            onOverlaySettings = { screen = Screen.OverlaySettings },
+                            onMicroG = { screen = Screen.MicroG },
                             onChannel = { picked ->
                                 channel = picked
                                 Updates.setChannel(this@MainActivity, picked)
@@ -1033,23 +1152,27 @@ class MainActivity : ComponentActivity() {
                                 // answer about this one.
                                 updateOffer = null
                                 pendingInstall = null
+                                installPermissionAsked = false
                                 // The point of picking a channel is to see what
                                 // it offers, so the check follows the tap.
                                 scope.launch { checkUpdates(manual = true) }
                             },
                             onCheckUpdates = { scope.launch { checkUpdates(manual = true) } },
                             onAbout = { screen = Screen.About },
+                            onBack = { screen = Screen.Home },
                         )
 
                         is Screen.SilenceEdit -> SilenceEditorScreen(
                             packageName = current.app.packageName,
                             title = current.app.label,
                             onDone = { screen = current.back },
+                            onBack = { screen = current.back },
                         )
 
                         Screen.About -> AboutScreen(
                             appCount = apps.size,
                             version = version,
+                            onBack = { screen = Screen.Settings },
                         )
 
                         Screen.Apps -> AppsScreen(
@@ -1060,6 +1183,30 @@ class MainActivity : ComponentActivity() {
                                 menuAnchor = anchor
                                 menuApp = app
                             },
+                            onBack = { screen = Screen.Home },
+                        )
+
+                        Screen.OverlaySettings -> OverlaySettingsScreen(
+                            onBack = { screen = Screen.Settings },
+                        )
+
+                        Screen.Themes -> ThemePickerScreen(
+                            currentThemeId = themeId,
+                            onPick = { id ->
+                                themeId = id
+                                UiCustomization.setThemeId(context, id)
+                            },
+                            onBack = { screen = Screen.Settings },
+                        )
+
+                        Screen.Wallpapers -> WallpaperPickerScreen(
+                            choice = wallpaperChoice,
+                            onApply = { picked ->
+                                wallpaperChoice = picked
+                                UiCustomization.setWallpaper(context, picked)
+                                screen = Screen.Settings
+                            },
+                            onBack = { screen = Screen.Settings },
                         )
                     }
 
@@ -1151,6 +1298,8 @@ class MainActivity : ComponentActivity() {
                     onBack = {
                         when (screen) {
                             Screen.Home -> finish()
+                            Screen.MicroG, Screen.Themes, Screen.Wallpapers,
+                            Screen.OverlaySettings -> screen = Screen.Settings
                             else -> screen = Screen.Home
                         }
                     },
@@ -1165,6 +1314,7 @@ class MainActivity : ComponentActivity() {
                     stage = launchStage,
                 )
             }
+        }
         }
     }
 

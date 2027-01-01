@@ -17,11 +17,16 @@ import java.util.zip.ZipFile
  *  * sharpening keeps an edge from turning into a two-pixel ramp through the
  *    stretch;
  *  * SMAA finds the edges and blends across them, which is the only way to
- *    smooth geometry the guest drew without multisampling.
+ *    smooth geometry the guest drew without multisampling;
+ *  * xBRZ rounds the corners of a diagonal edge, the blend that makes an
+ *    enlarged pixel look like a smooth step instead of a staircase.
  *
- * One setting for every archive, like the rest of the container's choices: the
- * effect is a property of the container's output path, not of one application.
- * A change takes effect on the next launch.
+ * All of them run at the guest's own resolution and do not add pixels.
+ *
+ * The global mode is the default; an archive may override it, like the rest
+ * of the container's choices. The effect is a property of the container's
+ * output path, not of one application, so the pass itself is the same for
+ * every archive. The game menu switches it at the next frame.
  */
 object GuestImage {
     private const val PREFS = "armbat.image"
@@ -38,6 +43,11 @@ object GuestImage {
 
     /** SMAA 1x, three passes. */
     const val MODE_SMAA = 2
+
+    /** xBRZ freescale corner blend, one pass. */
+    const val MODE_XBRZ = 3
+
+    private const val MODE_LAST = MODE_XBRZ
 
     private const val GL_ES_1 = 0x00010000
     private const val GL_ES_2 = 0x00020000
@@ -70,17 +80,36 @@ object GuestImage {
     /** An answer and where it came from. */
     data class Detection(val api: Api, val fromArchive: Boolean)
 
-    fun mode(context: Context): Int {
+    fun mode(context: Context, packageName: String? = null): Int {
         val prefs = prefs(context)
+        if (packageName != null) {
+            val key = "$KEY_MODE.$packageName"
+            if (prefs.contains(key)) {
+                val override = prefs.getInt(key, -1)
+                if (override in MODE_OFF..MODE_LAST) return override
+            }
+        }
         val stored = prefs.getInt(KEY_MODE, -1)
-        if (stored in MODE_OFF..MODE_SMAA) return stored
+        if (stored in MODE_OFF..MODE_LAST) return stored
         // A choice made while the setting was a single switch: it was either
         // on, which meant sharpening, or off.
         return if (prefs.getBoolean(KEY_SHARPEN, false)) MODE_SHARPEN else MODE_OFF
     }
 
+    fun modeOverride(context: Context, packageName: String): Int? {
+        val value = prefs(context).getInt("$KEY_MODE.$packageName", -1)
+        return if (value in MODE_OFF..MODE_LAST) value else null
+    }
+
     fun setMode(context: Context, mode: Int) {
-        prefs(context).edit().putInt(KEY_MODE, mode).apply()
+        prefs(context).edit().putInt(KEY_MODE, mode).commit()
+    }
+
+    fun setModeOverride(context: Context, packageName: String, mode: Int?) {
+        val key = "$KEY_MODE.$packageName"
+        val editor = prefs(context).edit()
+        if (mode == null) editor.remove(key) else editor.putInt(key, mode)
+        editor.commit()
     }
 
     /**

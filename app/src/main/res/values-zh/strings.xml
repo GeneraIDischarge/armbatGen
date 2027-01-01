@@ -8,14 +8,36 @@
 
     <string name="settings">设置</string>
     <string name="section_general">通用</string>
+    <string name="section_personalization">个性化</string>
     <string name="section_display">显示</string>
+    <string name="section_services">服务</string>
+    <string name="section_experimental">实验性</string>
+    <string name="section_debug">调试</string>
     <string name="section_app">此应用</string>
+    <string name="section_launch">启动</string>
     <string name="section_updates">更新</string>
     <string name="section_about">关于</string>
     <string name="language">语言</string>
     <string name="language_system">跟随系统</string>
     <string name="apps">应用</string>
     <string name="about">关于</string>
+    <string name="theme">主题</string>
+    <string name="wallpaper">壁纸</string>
+    <string name="theme_original">Armbat Original</string>
+    <string name="theme_original_summary">Armbat 原始外观</string>
+    <string name="theme_kitkat">Android 4.4 KitKat</string>
+    <string name="theme_kitkat_summary">Android 4.4 原生 Holo 风格</string>
+    <string name="wallpaper_picker_title">壁纸</string>
+    <string name="wallpaper_armbat">Armbat</string>
+    <string name="wallpaper_kitkat">KitKat</string>
+    <string name="wallpaper_custom">自定义图片</string>
+    <string name="wallpaper_set">设置壁纸</string>
+    <string name="wallpaper_pick_image">选择图片</string>
+    <string name="touch_sound">触摸音效</string>
+    <string name="touch_sound_off">关闭</string>
+    <string name="touch_sound_bubble">气泡</string>
+    <string name="touch_sound_custom">自选文件</string>
+    <string name="touch_sound_unusable">无法使用此文件。请选择不超过 1 MB 的短音效。</string>
     <string name="version_label">版本</string>
     <string name="about_description">在 64 位 Android 上运行 32 位 ARM 应用。</string>
     <string name="section_links">链接</string>
@@ -23,8 +45,10 @@
     <string name="link_website">网站</string>
     <string name="link_github">GitHub</string>
     <string name="link_discord">Discord</string>
-    <string name="link_sponsor">赞助</string>
-    <string name="about_license">开源 · Apache-2.0</string>
+    <string name="link_monthly">月度订阅</string>
+    <string name="link_donation">一次性捐赠</string>
+    <string name="link_crypto">Crypto</string>
+    <string name="about_license">开源 · GPL-3.0</string>
     <string name="cancel">取消</string>
 
     <string name="launch">启动</string>
@@ -79,6 +103,9 @@
     <string name="log_level_debug">详细</string>
     <string name="log_level_trace">全部</string>
 
+    <string name="gl_frame">glFrame 诊断</string>
+    <string name="gl_frame_summary">仅用于调试。可能影响性能。</string>
+
     <string name="widescreen">宽屏</string>
     <string name="widescreen_on">开 - 占满整个屏幕</string>
     <string name="widescreen_off">关 - 保持应用原本的屏幕比例</string>
@@ -87,6 +114,8 @@
     <string name="own_window_on">开 - 应用在自己的任务中运行，关闭后返回书库</string>
     <string name="own_window_off">关 - 应用在启动器内打开</string>
     <string name="error_app_running">已有应用在运行，请先关闭它。</string>
+    <string name="error_microg_install">请在 Armbat 设置中安装 microG 以运行此应用。</string>
+    <string name="error_microg_enable">请在 Armbat 设置中启用 microG 以运行此应用。</string>
     <string name="tap_to_close">点击关闭</string>
 
     <string name="screen_size">屏幕分辨率</string>
@@ -98,6 +127,24 @@
     <string name="image_effect_sharpen">锐化</string>
     <string name="image_effect_off">关闭</string>
     <string name="image_effect_smaa">SMAA</string>
+    <string name="image_effect_xbrz">xBRZ</string>
+    <string name="overlay_sections">叠加层分区</string>
+    <string name="overlay_sections_count">已显示 %1$d/%2$d</string>
+    <string name="overlay_section_label">显示的分区</string>
+    <string name="overlay_fps">FPS 和平均值</string>
+    <string name="overlay_fps_summary">FPS、平均 FPS 和 1% low</string>
+    <string name="overlay_frame_time">帧时间和图表</string>
+    <string name="overlay_frame_time_summary">帧时间、目标和帧时间图表</string>
+    <string name="overlay_cpu">CPU 使用率</string>
+    <string name="overlay_cpu_summary">进程和系统 CPU 负载</string>
+    <string name="overlay_ram">内存</string>
+    <string name="overlay_ram_summary">进程内存和可用 RAM</string>
+    <string name="overlay_gpu">GPU</string>
+    <string name="overlay_gpu_summary">负载和频率（如果可用）</string>
+    <string name="overlay_battery">电池</string>
+    <string name="overlay_battery_summary">电量和温度</string>
+    <string name="overlay_display">显示</string>
+    <string name="overlay_display_summary">分辨率和刷新率</string>
     <string name="gl_api_unknown">未知</string>
     <string name="gl_api_es1">1.x</string>
     <string name="gl_api_es2">2.0</string>
@@ -105,6 +152,8 @@
     <string name="gl_api_mixed">1.x 和 2.0</string>
     <string name="gl_api_archive">%1$s（来自 APK）</string>
     <string name="display_inherit">全局 - %1$s</string>
+    <string name="reset_overrides">重置覆盖</string>
+    <string name="reset_overrides_summary">将屏幕和窗口的更改恢复为全局设置</string>
 
     <string name="updates">更新</string>
     <string name="update_check_now">检查更新</string>
@@ -127,6 +176,9 @@
     <string name="silence_state_default">默认</string>
     <string name="silence_state_edited">自有文件</string>
     <string name="silence_state_off">已关闭</string>
+    <string name="network">网络</string>
+    <string name="network_on">联网</string>
+    <string name="network_off">离线</string>
     <string name="silence_hint">每行一条记录。留空即关闭。</string>
     <string name="silence_save">保存</string>
     <string name="silence_reset">重置</string>
@@ -157,4 +209,41 @@
     <string name="delete_confirm_detail">%1$s 将从库中移除。其数据和存档仍保留在设备上。</string>
     <string name="shortcut_title">主屏幕快捷方式</string>
     <string name="shortcut_unsupported">系统启动器不支持固定快捷方式。</string>
+
+    <string name="microg_row_installed">已安装 · 可选</string>
+    <string name="microg_row_disabled">已安装 · 已停用</string>
+    <string name="microg_row_absent">未下载</string>
+    <string name="microg_row_mismatch">版本 %1$s · 推荐 %2$s</string>
+    <string name="microg_title">Google Play 服务 (microG)</string>
+    <string name="microg_summary">可选的真实 microG GmsCore 和 FakeStore，仅在您确认后下载。之后游戏可以看到 Google Play 服务和 Play Store，包括 Play Games 服务。</string>
+    <string name="microg_source_label">来源</string>
+    <string name="microg_source_private">容器私有存储</string>
+    <string name="microg_source_device">已安装在此 Android 设备上</string>
+    <string name="microg_version_label">版本</string>
+    <string name="microg_size_label">大小</string>
+    <string name="microg_size_value">约 %1$s（GmsCore + FakeStore）</string>
+    <string name="microg_installed_date_label">安装日期</string>
+    <string name="microg_installation_label">安装</string>
+    <string name="microg_components_label">组件</string>
+    <string name="microg_component_present">已安装</string>
+    <string name="microg_component_absent">不存在</string>
+    <string name="microg_gmscore_role">Google Play 服务（包括 Play Games）的核心 microG 实现。</string>
+    <string name="microg_fakestore_role">被应用识别为商店的 Play Store 替代品。</string>
+    <string name="microg_warning">GmsCore 和 FakeStore 的 APK 来自 microG 在 GitHub 上的官方发布。Armbat 在使用前会校验固定的 SHA-256 哈希。</string>
+    <string name="microg_footer">microG 是 Android 服务的开源替代实现。GmsCore 和 FakeStore 是独立的 Apache License 2.0 应用；Armbat 仅在您确认后下载并托管它们。</string>
+    <string name="microg_recommended_ok">与推荐版本一致。</string>
+    <string name="microg_recommended_diff">已安装版本与推荐的 %1$s 不同。</string>
+    <string name="microg_install">安装</string>
+    <string name="microg_install_recommended">安装推荐版本</string>
+    <string name="microg_downloading">下载中… %1$d%%</string>
+    <string name="microg_failed">下载失败：%1$s</string>
+    <string name="microg_download">下载</string>
+    <string name="microg_retry">重试下载</string>
+    <string name="microg_delete">删除 microG</string>
+    <string name="microg_deleting">删除中…</string>
+    <string name="microg_delete_title">删除 microG？</string>
+    <string name="microg_delete_text">已下载的 GmsCore 和 FakeStore APK 及其容器数据将被移除。访客应用将不再能看到 Google Play 服务和 Play Store。</string>
+    <string name="microg_consent_title">下载 microG？</string>
+    <string name="microg_consent_text">Armbat 将通过 HTTPS 从 github.com/microg/GmsCore 下载约 %1$s 的 GmsCore 和 FakeStore（版本 %2$s），校验固定的 SHA-256 哈希，并将其私密存储在容器中。两者均为 Apache License 2.0 开源软件。</string>
+    <string name="download_channel_name">下载</string>
 </resources>

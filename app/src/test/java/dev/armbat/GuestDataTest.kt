@@ -10,9 +10,24 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GuestDataTest {
+
+    @Test
+    fun recognizesZipNamesAndMimeTypes() {
+        assertTrue(GuestData.isZipName("cache.zip"))
+        assertTrue(GuestData.isZipName("CACHE.ZIP"))
+        assertFalse(GuestData.isZipName("cache.7z"))
+        assertFalse(GuestData.isZipName(null))
+        assertTrue(GuestData.isZipMime("application/zip"))
+        assertTrue(GuestData.isZipMime("application/x-zip-compressed"))
+        assertTrue(GuestData.isZipMime("application/x-zip"))
+        assertTrue(GuestData.isZipMime(" APPLICATION/ZIP ; charset=binary"))
+        assertFalse(GuestData.isZipMime("application/vnd.android.package-archive"))
+        assertFalse(GuestData.isZipMime(null))
+    }
 
     @Test
     fun readsExpansionName() {
@@ -57,7 +72,7 @@ class GuestDataTest {
             GuestData.shared("Minecraft/Android/obb/com.example/main.1.com.example.obb"),
         )
         assertEquals(
-            "android/data/com.example/files/save.dat",
+            "android/data/com.example/external/files/save.dat",
             GuestData.shared("com.example/Android/data/com.example/files/save.dat"),
         )
     }
@@ -91,13 +106,41 @@ class GuestDataTest {
     }
 
     @Test
-    fun leavesUnrelatedEntriesWhereTheyAre() {
-        assertEquals("game/save.dat", GuestData.shared("game/save.dat"))
-        assertEquals("Minecraft/files/config", GuestData.shared("Minecraft/files/config"))
-        assertEquals("main.1.com.example.obb.bak", GuestData.shared("main.1.com.example.obb.bak"))
-        assertEquals("Android/media/com.example/x.mp3", GuestData.shared(
-            "Android/media/com.example/x.mp3",
-        ))
+    fun putsExpansionFilesWithoutAPrefixIntoTheObbTree() {
+        assertEquals(
+            "android/obb/com.example/game.obb",
+            GuestData.shared("com.example/game.obb"),
+        )
+        assertEquals("android/obb/game.obb", GuestData.shared("game.obb"))
+    }
+
+    @Test
+    fun mapsAndroidDataIntoTheExternalTree() {
+        assertEquals(
+            "android/data/com.example/external/files/save.dat",
+            GuestData.shared("Android/data/com.example/files/save.dat"),
+        )
+        assertEquals(
+            "android/data/com.example/external/cache/icon.dat",
+            GuestData.shared("Android/data/com.example/cache/icon.dat"),
+        )
+        assertEquals(
+            "android/data/com.example/external/files/save.dat",
+            GuestData.shared("Android/data/com.example/external/files/save.dat"),
+        )
+    }
+
+    @Test
+    fun putsEverythingElseUnderSharedData() {
+        assertEquals("android/data/game/save.dat", GuestData.shared("game/save.dat"))
+        assertEquals(
+            "android/data/com.example/files/save.dat",
+            GuestData.shared("com.example/files/save.dat"),
+        )
+        assertEquals(
+            "android/data/main.1.com.example.obb.bak",
+            GuestData.shared("main.1.com.example.obb.bak"),
+        )
     }
 
     @Test
@@ -173,9 +216,37 @@ class GuestDataTest {
             assertEquals(2, result.files)
             assertEquals(4, File(root, "android/obb/com.example/main.1.com.example.obb")
                 .readBytes().size)
-            assertEquals(2, File(root, "android/data/com.example/files/save.dat")
+            assertEquals(2, File(root, "android/data/com.example/external/files/save.dat")
                 .readBytes().size)
             assertFalse(File(root, "Minecraft").exists())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun splitsAnArchiveWithoutAndroidPrefixesByEntryKind() {
+        val root = Files.createTempDirectory("guestdata").toFile()
+        try {
+            val archive = ByteArrayOutputStream()
+            ZipOutputStream(archive).use { zip ->
+                zip.putNextEntry(ZipEntry("save.dat"))
+                zip.write(byteArrayOf(1, 2))
+                zip.closeEntry()
+                zip.putNextEntry(ZipEntry("game.obb"))
+                zip.write(byteArrayOf(3, 4, 5))
+                zip.closeEntry()
+            }
+
+            GuestData.extract(
+                ByteArrayInputStream(archive.toByteArray()),
+                root,
+                expected = archive.size().toLong(),
+                place = GuestData::shared,
+            )
+
+            assertEquals(2, File(root, "android/data/save.dat").readBytes().size)
+            assertEquals(3, File(root, "android/obb/game.obb").readBytes().size)
         } finally {
             root.deleteRecursively()
         }

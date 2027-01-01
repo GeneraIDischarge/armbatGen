@@ -3,6 +3,7 @@ package dev.armbat
 import android.app.Activity
 import android.content.Intent
 import android.content.res.AssetManager
+import android.os.IBinder
 import android.system.Os
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -35,8 +36,9 @@ internal object GuestNatives {
      * (text relocations, DT_NEEDED repair) for applications targeting API 22 or
      * older, and nothing else tells it which application it is loading for.
      *
-     * dataRoot and obbRoot are the guest's folders on the shared storage, the
-     * stand-ins for /data/data/<package> and /sdcard/Android/obb/<package>;
+     * dataRoot, externalRoot and obbRoot are the guest's folders on the shared
+     * storage, the stand-ins for /data/data/<package>,
+     * /sdcard/Android/data/<package> and /sdcard/Android/obb/<package>;
      * packageName is the name the archive was built with, and sharedRoot is the
      * folder the guest's own /sdcard names.
      */
@@ -45,6 +47,7 @@ internal object GuestNatives {
         cacheDir: String,
         targetSdk: Int,
         dataRoot: String,
+        externalRoot: String,
         obbRoot: String,
         packageName: String,
         sharedRoot: String,
@@ -57,19 +60,8 @@ internal object GuestNatives {
      */
     external fun registerNatives(loader: ClassLoader): String
 
-    /**
-     * Answers, instead of running, the native methods of the libraries whose
-     * image path, or whose method name, contains one of the given names: one
-     * substring per line.
-     *
-     * For an archive that carries a protection SDK which ends the process from
-     * its own code when it does not like the device it runs on. The SDK's Java
-     * half cannot tell a check that ran and found nothing from one that never
-     * ran, so answering its native methods with zero leaves the archive working
-     * and the SDK's engine out of the process. Explicit and per archive: with an
-     * empty string nothing changes.
-     */
-    external fun silence(libraries: String): String
+    /** Answers matching native methods and native-called Java methods with zero. */
+    external fun silence(libraries: String, calls: String): String
 
     /**
      * Runs the archive's JNI_OnLoad for the library its Java side is loading
@@ -118,6 +110,16 @@ internal object GuestNatives {
      * the guest's linker refused it.
      */
     private external fun loadFromPath(path: String): String?
+
+    /**
+     * The file native code gets for [path]: `/data/data/<package>/lib` leads
+     * to the archive's libraries.
+     */
+    @JvmStatic
+    external fun hostPath(path: String): String
+
+    /** A copy of this process's memory at [address], or null when it is not mapped. */
+    external fun readMemory(address: Long, size: Int): ByteArray?
 
     /**
      * Set while the guest Application's attachBaseContext runs.
@@ -267,6 +269,9 @@ internal object GuestNatives {
      */
     external fun windowResized()
 
+    /** The surface needs a redraw without changing size. */
+    external fun windowRedrawNeeded()
+
     /**
      * The window is active: the archive gets onInputQueueCreated, the way the
      * platform hands a native activity the queue it reads its touches from.
@@ -336,6 +341,58 @@ internal object GuestNatives {
     external fun setActivityParent(activity: Activity, parent: Activity): Boolean
 
     /**
+     * Reads the result code an archive set before finishing its activity.
+     *
+     * Activity.mResultCode is hidden from this application's classes by the
+     * non-SDK policy, so native code reads it on a thread without Java frames,
+     * the same way as [setActivityUiThread]. Returns Activity.RESULT_CANCELED
+     * when the field cannot be read.
+     */
+    external fun activityResultCode(activity: Activity): Int
+
+    /**
+     * Reads the result data an archive set before finishing its activity, for
+     * the same reason as [activityResultCode]. Returns null when the field is
+     * unset or cannot be read.
+     */
+    external fun activityResultData(activity: Activity): Intent?
+
+    /**
+     * Sets Activity.mFinished, which Activity.isFinishing() reads.
+     *
+     * The framework would set it when finish() is called; the container calls
+     * finish() itself, so the field is written from native code instead of
+     * reflection denied by the non-SDK policy.
+     */
+    external fun setActivityFinished(activity: Activity): Boolean
+
+    /**
+     * Returns the platform token of the guest's parent activity.
+     *
+     * Activity.getActivityToken() is hidden from this application by the
+     * non-SDK policy, so native code resolves it on a thread without Java
+     * frames and invokes it on the caller's thread, as [dispatchActivityResult]
+     * does with its dispatcher.
+     */
+    external fun activityToken(activity: Activity): IBinder?
+
+    /**
+     * Reads the platform's IPackageManager handle, the static field an archive
+     * of the pre-API-33 era replaces with its own proxy.
+     *
+     * Returns null when the platform keeps the handle somewhere else.
+     */
+    external fun activityThreadPackageManager(): Any?
+
+    /**
+     * Writes the platform's IPackageManager handle back.
+     *
+     * The field is hidden from this application's classes, so native code
+     * reaches it, the same way and for the same reason as [setActivityParent].
+     */
+    external fun setActivityThreadPackageManager(manager: Any): Boolean
+
+    /**
      * Delivers a result the platform would have sent to the guest activity.
      *
      * A guest activity is attached by hand and has no ActivityClientRecord, so
@@ -376,6 +433,16 @@ internal object GuestNatives {
     external fun network(enabled: Boolean)
 
     /**
+     * Whether the archive's textures are S3TC. The container then decodes them
+     * and offers the extension, whatever the phone's GPU supports. Call before
+     * the guest starts.
+     */
+    external fun s3tcTextures(declared: Boolean)
+
+    /** Enables glFrame diagnostics; opt-in, debug only, and may affect performance. */
+    external fun frameDiagnostics(enabled: Boolean)
+
+    /**
      * Faster, slightly less exact floating point in the JIT (dynarmic's unsafe
      * FP optimizations). Only for games with a profile that asks for it; call
      * before the guest starts.
@@ -384,7 +451,8 @@ internal object GuestNatives {
 
     /**
      * How the finished frame reaches the panel: zero leaves it exactly as the
-     * guest drew it, one sharpens it, two runs SMAA over it (see GuestImage).
+     * guest drew it, one sharpens it, two runs SMAA over it, three runs the
+     * xBRZ corner blend (see GuestImage).
      * Called before the guest starts, because the native side reads it when the
      * guest's context is created.
      *
@@ -393,6 +461,18 @@ internal object GuestNatives {
      * pass can do anything for it.
      */
     external fun imageEnhance(mode: Int, probePath: String)
+
+    /** Tells native whether the host view downscales the guest surface. */
+    external fun imageDownscaled(downscaled: Boolean)
+
+    /** Switches the post-processing pass at the next frame without relaunching. */
+    external fun imageMode(mode: Int)
+
+    /** Enables the native frame recorder for the performance overlay. */
+    external fun perfOverlay(enabled: Boolean)
+
+    /** Copies the most recent frame timestamps in nanoseconds; returns the count. */
+    external fun perfFrames(out: LongArray): Int
 
     private val directReleases = ReferenceQueue<ByteBuffer>()
     private val directBlocks = HashMap<PhantomReference<ByteBuffer>, Long>()

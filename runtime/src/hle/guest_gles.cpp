@@ -14,15 +14,23 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
+#include "armbat/guest_container.h"
 #include "armbat/guest_modules.h"
+#include "armbat/frame_diagnostics.h"
 #include "armbat/hle.h"
 #include "armbat/handles.h"
 #include "armbat/image_enhance.h"
+#include "armbat/pvrtc.h"
+#include "armbat/s3tc.h"
+#include "armbat/trace.h"
+#include "generated/guest_gles_auto.h"
+#include "guest_gles_internal.h"
 
 // GLES is forwarded to the host driver. The guest address space is the
 // arena and the arena is ordinary host memory, so a guest pointer is already a
@@ -48,73 +56,204 @@
 namespace armbat {
 namespace {
 
-// The ES 3.0 entry points are exported by libGLESv3.so; libGLESv2.so carries the
-// ES 2.0 set and, depending on the platform build, an incomplete copy of the 3.0
-// one. Resolving through the ES 2.0 library alone left every 3.0 call null --
-// glTexStorage2D, glBindSampler, glDrawBuffers, glMapBufferRange and the rest --
-// and a null entry point is silently dropped by the handlers below. An engine on
-// the 3.0 path then draws from textures that never received storage and presents
-// a black frame with no error anywhere in the log. Both libraries are asked, the
-// 3.0 one first.
-void* GlSymbol(const char* name) {
-    static void* es3 = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
-    static void* es2 = dlopen("libGLESv2.so", RTLD_NOW | RTLD_LOCAL);
-    if (es3 != nullptr) {
-        if (void* symbol = ::dlsym(es3, name)) {
-            return symbol;
-        }
-    }
-    if (es2 != nullptr) {
-        if (void* symbol = ::dlsym(es2, name)) {
-            return symbol;
-        }
-    }
-    // A missing entry point used to be indistinguishable from a call that did
-    // nothing, which is how the entire ES 3.0 surface stayed dead without a line
-    // in the log. Say it once per name.
-    static std::mutex reported_mutex;
-    static std::set<std::string> reported;
-    {
-        const std::lock_guard lock(reported_mutex);
-        if (reported.insert(name).second) {
-            ARMBAT_LOG_WARN("Armbat", "gles: entry point %s is not on this driver", name);
-        }
-    }
-    return nullptr;
-}
-
+// Extension entry points used by ES 2 engines may be aliases of core functions.
 template <typename Function>
-Function Gl(const char* name) {
-    return reinterpret_cast<Function>(GlSymbol(name));
+Function GlExtensionOrCore(const char* extension, const char* core) {
+    if (EglProc symbol = FindEsSymbol(extension)) {
+        return reinterpret_cast<Function>(symbol);
+    }
+    if (EglProc symbol = HostEglProcAddress(extension)) {
+        return reinterpret_cast<Function>(symbol);
+    }
+    return Gl<Function>(core);
 }
 
-// GLES 1.x entry points live in a different host library than the ES2 ones, and
-// the fixed-function calls below exist only there. The guest asks EGL for a 1.0
-// context, so the driver state those calls touch is the state its draw uses.
-void* Gl1Symbol(const char* name) {
-    static void* library = dlopen("libGLESv1_CM.so", RTLD_NOW | RTLD_LOCAL);
-    if (library != nullptr) {
-        if (void* symbol = ::dlsym(library, name)) {
-            return symbol;
-        }
-    }
-    // Same reasoning as above: an ES1 entry point the host library does not
-    // export silently turns the call into a no-op, and the guest state that call
-    // would have set never appears.
-    static std::mutex reported_mutex;
-    static std::set<std::string> reported;
-    {
-        const std::lock_guard lock(reported_mutex);
-        if (reported.insert(name).second) {
-            ARMBAT_LOG_WARN("Armbat", "gles: ES1 entry point %s is not on this driver", name);
-        }
-    }
-    return nullptr;
+int CurrentContextVersion();
+
+bool DriverHasExtension(const char* name);
+
+
+bool ShaderNameChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
 }
 
+bool ShaderWordAt(const std::string& text, std::size_t at, const char* word) {
+    const std::size_t length = std::strlen(word);
+    if (at + length > text.size() || text.compare(at, length, word) != 0) {
+        return false;
+    }
+    return (at == 0 || !ShaderNameChar(text[at - 1])) &&
+           (at + length == text.size() || !ShaderNameChar(text[at + length]));
+}
+
+bool ShaderContainsToken(const std::string& text, const char* token) {
+    const std::size_t length = std::strlen(token);
+    for (std::size_t i = 0; i + length <= text.size(); ++i) {
+        if (ShaderWordAt(text, i, token)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ShaderDirective(const std::string& code, const char* directive) {
+    std::size_t at = 0;
+    while (at < code.size() && (code[at] == ' ' || code[at] == '\t' || code[at] == '\r')) {
+        ++at;
+    }
+    if (at >= code.size() || code[at] != '#') {
+        return false;
+    }
+    ++at;
+    while (at < code.size() && (code[at] == ' ' || code[at] == '\t')) {
+        ++at;
+    }
+    return ShaderWordAt(code, at, directive);
+}
+
+// Ignores depth writes when the driver lacks GL_EXT_frag_depth.
+std::string IgnoreFragmentDepth(const std::string& source) {
+    static constexpr const char kDepth[] = "gl_FragDepthEXT";
+    static constexpr const char kReplacement[] = "armbatFragDepthEXT";
+    constexpr std::size_t kLength = sizeof(kDepth) - 1;
+    std::string out;
+    out.reserve(source.size() + 32);
+    std::size_t insert_at = 0;
+    bool insert_pending = false;
+    bool in_block_comment = false;
+    bool uses_depth = false;
+    bool changed = false;
+    std::size_t pos = 0;
+    while (pos < source.size()) {
+        std::size_t end = source.find('\n', pos);
+        if (end == std::string::npos) {
+            end = source.size();
+        }
+        const std::string line = source.substr(pos, end - pos);
+        std::string rewritten;
+        std::string code;
+        std::string comments;
+        rewritten.reserve(line.size());
+        code.reserve(line.size());
+        comments.reserve(line.size());
+        std::size_t line_insert = std::string::npos;
+        bool line_comment = false;
+        std::size_t i = 0;
+        while (i < line.size()) {
+            if (in_block_comment) {
+                if (line[i] == '*' && i + 1 < line.size() && line[i + 1] == '/') {
+                    rewritten.append("*/");
+                    code.append("  ");
+                    comments.append("*/");
+                    in_block_comment = false;
+                    i += 2;
+                    if (insert_pending) {
+                        line_insert = rewritten.size();
+                    }
+                } else {
+                    rewritten.push_back(line[i]);
+                    code.push_back(' ');
+                    comments.push_back(line[i++]);
+                }
+                continue;
+            }
+            if (line_comment) {
+                rewritten.push_back(line[i]);
+                code.push_back(' ');
+                comments.push_back(line[i++]);
+                continue;
+            }
+            if (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '*') {
+                rewritten.append("/*");
+                code.append("  ");
+                comments.append("/*");
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            if (line[i] == '/' && i + 1 < line.size() && line[i + 1] == '/') {
+                rewritten.append("//");
+                code.append("  ");
+                comments.append("//");
+                line_comment = true;
+                i += 2;
+                continue;
+            }
+            if (line.compare(i, kLength, kDepth) == 0 &&
+                (i == 0 || !ShaderNameChar(line[i - 1])) &&
+                (i + kLength == line.size() || !ShaderNameChar(line[i + kLength]))) {
+                rewritten += kReplacement;
+                code += kReplacement;
+                uses_depth = true;
+                changed = true;
+                i += kLength;
+                continue;
+            }
+            rewritten.push_back(line[i]);
+            code.push_back(line[i++]);
+        }
+        const bool is_extension = ShaderDirective(code, "extension");
+        const bool is_version = ShaderDirective(code, "version");
+        const bool drop = is_extension && ShaderContainsToken(code, "GL_EXT_frag_depth");
+        const std::size_t before = out.size();
+        if (drop) {
+            changed = true;
+            out += comments;
+        } else {
+            out += rewritten;
+        }
+        if (end < source.size()) {
+            out.push_back('\n');
+        }
+        if (is_version || (is_extension && !drop)) {
+            insert_pending = true;
+        }
+        if (insert_pending && !in_block_comment) {
+            if (drop) {
+                insert_at = out.size();
+            } else if (line_insert != std::string::npos) {
+                insert_at = before + line_insert;
+            } else {
+                insert_at = out.size();
+            }
+            insert_pending = false;
+        }
+        if (end == source.size()) {
+            break;
+        }
+        pos = end + 1;
+    }
+    if (!changed) {
+        return source;
+    }
+    if (uses_depth) {
+        if (insert_at > 0 && out[insert_at - 1] != '\n') {
+            out.insert(insert_at, 1, '\n');
+            ++insert_at;
+        }
+        out.insert(insert_at, "highp float armbatFragDepthEXT;\n");
+    }
+    return out;
+}
+
+// GLES 2.0 exposes program binaries only through OES when the extension is present;
+// core entry points are valid in an ES 3 context alone.
 template <typename Function>
-Function Gl1(const char* name) {
-    return reinterpret_cast<Function>(Gl1Symbol(name));
+Function GlProgramBinaryEntry(const char* extension, const char* core) {
+    const bool es3 = CurrentContextVersion() >= 3;
+    if (!es3 && !DriverHasExtension("GL_OES_get_program_binary")) {
+        return nullptr;
+    }
+    if (es3) {
+        if (Function function = Gl<Function>(core)) {
+            return function;
+        }
+    }
+    if (!DriverHasExtension("GL_OES_get_program_binary")) {
+        return nullptr;
+    }
+    return GlExtension<Function>(extension);
 }
 
 // Client version of the EGL context that is current on this thread, or 0 when
@@ -123,31 +262,94 @@ Function Gl1(const char* name) {
 // eglCreateContext and cannot remember the version at creation time. A GLES 1.x
 // context has neither shaders nor the ES2 entry points, and telling an engine
 // that it has an ES 3 context sends it down a path the context cannot serve.
+void* CurrentEglContext();
+
 int CurrentContextVersion() {
-    using GetCurrentDisplay = void* (*)(void);
-    using GetCurrentContext = void* (*)(void);
-    using QueryContext = int (*)(void*, void*, int, int*);
-    static void* library = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
-    if (library == nullptr) {
-        return 0;
+    void* const context = CurrentEglContext();
+    const std::uint64_t generation = image::ContextGeneration();
+    thread_local void* cached_context = nullptr;
+    thread_local std::uint64_t cached_generation = 0;
+    thread_local int cached_version = -1;
+    if (context == cached_context && generation == cached_generation && cached_version >= 0) {
+        return cached_version;
     }
-    static const auto get_display =
-        reinterpret_cast<GetCurrentDisplay>(::dlsym(library, "eglGetCurrentDisplay"));
-    static const auto get_context =
-        reinterpret_cast<GetCurrentContext>(::dlsym(library, "eglGetCurrentContext"));
-    static const auto query_context =
-        reinterpret_cast<QueryContext>(::dlsym(library, "eglQueryContext"));
-    if (get_display == nullptr || get_context == nullptr || query_context == nullptr) {
-        return 0;
-    }
-    void* display = get_display();
-    void* context = get_context();
     int version = 0;
-    if (display == nullptr || context == nullptr ||
-        query_context(display, context, 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, &version) == 0) {
+    if (context != nullptr) {
+        using GetCurrentDisplay = void* (*)(void);
+        using QueryContext = int (*)(void*, void*, int, int*);
+        static void* library = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+        static const auto get_display =
+            library != nullptr
+                ? reinterpret_cast<GetCurrentDisplay>(::dlsym(library, "eglGetCurrentDisplay"))
+                : nullptr;
+        static const auto query_context =
+            library != nullptr
+                ? reinterpret_cast<QueryContext>(::dlsym(library, "eglQueryContext"))
+                : nullptr;
+        void* const display = get_display != nullptr ? get_display() : nullptr;
+        if (display != nullptr && query_context != nullptr &&
+            query_context(display, context, 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, &version) ==
+                0) {
+            version = 0;
+        }
+    }
+    cached_context = context;
+    cached_generation = generation;
+    cached_version = version;
+    return version;
+}
+
+// Major version of the current context by the driver's own words. glGetString
+// costs microseconds, so the answer is cached per EGL context and thread.
+int DriverContextVersion() {
+    ARMBAT_ZONE("gles.driver_version");
+    void* const context = CurrentEglContext();
+    thread_local void* cached_context = nullptr;
+    thread_local int cached_version = -1;
+    thread_local std::uint64_t cached_generation = 0;
+    if (context == nullptr) {
+        cached_context = nullptr;
+        cached_version = -1;
+        cached_generation = 0;
         return 0;
     }
+    const std::uint64_t generation = image::ContextGeneration();
+    if (context == cached_context && generation == cached_generation && cached_version >= 0) {
+        return cached_version;
+    }
+    static const auto get_string =
+        Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+    const char* const text =
+        get_string != nullptr ? reinterpret_cast<const char*>(get_string(0x1f02 /* GL_VERSION */))
+                              : nullptr;
+    const char* const digit = text != nullptr ? std::strpbrk(text, "0123456789") : nullptr;
+    const int version = digit != nullptr ? *digit - '0' : 0;
+    cached_context = context;
+    cached_version = version;
+    cached_generation = generation;
     return version;
+}
+
+// Whether the current context has an extension.
+bool ContextHasExtension(const char* name) {
+    void* const context = CurrentEglContext();
+    const std::uint64_t generation = image::ContextGeneration();
+    thread_local void* cached_context = nullptr;
+    thread_local std::uint64_t cached_generation = 0;
+    thread_local bool cached_has_list = false;
+    thread_local std::string cached_list;
+    if (context != cached_context || generation != cached_generation) {
+        static const auto get_string = Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+        const char* const all =
+            get_string != nullptr
+                ? reinterpret_cast<const char*>(get_string(0x1f03 /* GL_EXTENSIONS */))
+                : nullptr;
+        cached_has_list = all != nullptr;
+        cached_list.assign(all != nullptr ? all : "");
+        cached_context = context;
+        cached_generation = generation;
+    }
+    return cached_has_list && cached_list.find(name) != std::string::npos;
 }
 
 // The EGL context current on this thread, or null when EGL cannot say. The
@@ -165,37 +367,29 @@ void* CurrentEglContext() {
     return get_context != nullptr ? get_context() : nullptr;
 }
 
-float FloatArg(HleCall& call, std::size_t index) {
-    const std::uint32_t bits = call.Arg(index);
-    float value = 0.0f;
-    std::memcpy(&value, &bits, sizeof(value));
-    return value;
-}
-
 // A guest range the driver is about to read or write. `valid` is false when the
 // guest passed a non-null address whose range is not mapped: that is a guest
 // bug, and calling the driver with it would be a host crash, so the call is
 // skipped. A null address is a legitimate GL null argument.
 struct Buffer {
+    GuestArena::ReadLease lease;
     void* bytes = nullptr;
     bool valid = true;
 };
 
 Buffer GuestBuffer(HleCall& call, std::uint32_t address, std::size_t length) {
     if (address == 0) {
-        return Buffer{nullptr, true};
+        return Buffer{};
     }
-    std::byte* bytes = call.Mapped(address, length);
-    return Buffer{bytes, bytes != nullptr};
-}
-
-void RejectBuffer(const char* name, std::uint32_t address, std::size_t length) {
-    static std::atomic<int> reported{0};
-    if (reported.fetch_add(1) < 32) {
-        ARMBAT_LOG_WARN("Armbat",
-                            "gles: %s got unmapped guest range 0x%08x+%zu", name, address,
-                            length);
+    if (length == 0) {
+        return Buffer{{}, nullptr, false};
     }
+    GuestArena::ReadLease lease = call.Lease(address, length);
+    if (!lease.ok() || lease.data() == nullptr) {
+        return Buffer{std::move(lease), nullptr, false};
+    }
+    void* bytes = lease.data();
+    return Buffer{std::move(lease), bytes, true};
 }
 
 // An engine that reflects a program it could not build passes handle 0 to the
@@ -288,6 +482,95 @@ Element* QueryArg(HleCall& call, std::uint32_t address, std::size_t count, const
         RejectBuffer(name, address, length);
     }
     return out;
+}
+
+std::size_t ParamValueCount(unsigned int pname) {
+    switch (pname) {
+        case 0x1004:  // GL_TEXTURE_BORDER_COLOR
+        case 0x8e46:  // GL_TEXTURE_SWIZZLE_RGBA
+        case 0x8b9d:  // GL_TEXTURE_CROP_RECT_OES
+        case 0x0c23:  // GL_COLOR_WRITEMASK
+        case 0x8626:  // GL_CURRENT_VERTEX_ATTRIB
+            return 4;
+        default:
+            return 1;
+    }
+}
+
+// A setter whose pointer argument holds the components of one pname.
+template <typename T>
+void AddConstParam(HleRegistry& registry, const char* name, const char* extension,
+                   const char* core, std::size_t pname_index = 1) {
+    using Function = void (*)(unsigned int, unsigned int, const T*);
+    registry.Add(name, [name, extension, core, pname_index, function = Function(nullptr),
+                        tried = false](HleCall& call) mutable {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        if (!tried) {
+            tried = true;
+            function = extension != nullptr
+                ? GlExtensionOrCore<Function>(extension, core)
+                : Gl<Function>(core);
+        }
+        if (function == nullptr) {
+            return;
+        }
+        const std::size_t length = ParamValueCount(call.Arg(pname_index)) * sizeof(T);
+        const Buffer values = GuestBuffer(call, call.Arg(2), length);
+        if (RequireArray(name, call.Arg(2), values, length, 1)) {
+            function(call.Arg(0), call.Arg(1), static_cast<const T*>(values.bytes));
+        }
+    });
+}
+
+// A getter whose pointer argument holds the components of one pname.
+template <typename T>
+void AddOutParam(HleRegistry& registry, const char* name, const char* extension,
+                 const char* core, std::size_t pname_index = 1) {
+    using Function = void (*)(unsigned int, unsigned int, T*);
+    registry.Add(name, [name, extension, core, pname_index, function = Function(nullptr),
+                        tried = false](HleCall& call) mutable {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        if (!tried) {
+            tried = true;
+            function = extension != nullptr
+                ? GlExtensionOrCore<Function>(extension, core)
+                : Gl<Function>(core);
+        }
+        if (function == nullptr) {
+            return;
+        }
+        const std::size_t length = ParamValueCount(call.Arg(pname_index)) * sizeof(T);
+        T* out = reinterpret_cast<T*>(call.Mapped(call.Arg(2), length));
+        if (out != nullptr) {
+            function(call.Arg(0), call.Arg(1), out);
+        } else {
+            RejectBuffer(name, call.Arg(2), length);
+        }
+    });
+}
+
+// A getter with one indexed selector and a single value out.
+template <typename T>
+void AddOutValue(HleRegistry& registry, const char* name, const char* extension,
+                 const char* core) {
+    using Function = void (*)(unsigned int, unsigned int, T*);
+    registry.Add(name, [name, extension, core, function = Function(nullptr),
+                        tried = false](HleCall& call) mutable {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        if (!tried) {
+            tried = true;
+            function = extension != nullptr
+                ? GlExtensionOrCore<Function>(extension, core)
+                : Gl<Function>(core);
+        }
+        if (function == nullptr) {
+            return;
+        }
+        T* out = QueryArg<T>(call, call.Arg(2), 1, name);
+        if (out != nullptr) {
+            function(call.Arg(0), call.Arg(1), out);
+        }
+    });
 }
 
 // Bytes per pixel of a client texture / readback buffer, or 0 for a format the
@@ -517,6 +800,44 @@ std::size_t FixedQueryCount(unsigned pname) {
 // given, and a guest that cross-checks the two skips the pages it was told it
 // could upload.
 constexpr unsigned kEtc1Format = 0x8d64;  // GL_ETC1_RGB8_OES
+constexpr unsigned kPvrtcRgb4Format = 0x8c00;   // GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG
+constexpr unsigned kPvrtcRgb2Format = 0x8c01;   // GL_COMPRESSED_RGB_PVRTC_2BPPV1_IMG
+constexpr unsigned kPvrtcRgba4Format = 0x8c02;  // GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG
+constexpr unsigned kPvrtcRgba2Format = 0x8c03;  // GL_COMPRESSED_RGBA_PVRTC_2BPPV1_IMG
+
+// S3TC/DXT formats are withheld from the guest together with the extension
+// names that advertise them: an engine that picks a cooked texture directory
+// by capability priority would otherwise prefer DXT assets this container
+// does not decode when the archive only carries another format (PVRTC).
+bool IsWithheldCompressedFormat(unsigned format) {
+    switch (format) {
+        case 0x83f0:  // GL_COMPRESSED_RGB_S3TC_DXT1_EXT
+        case 0x83f1:  // GL_COMPRESSED_RGBA_S3TC_DXT1_EXT
+        case 0x83f2:  // GL_COMPRESSED_RGBA_S3TC_DXT3_EXT
+        case 0x83f3:  // GL_COMPRESSED_RGBA_S3TC_DXT5_EXT
+        case 0x8c4c:  // GL_COMPRESSED_SRGB_S3TC_DXT1_EXT
+        case 0x8c4d:  // GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT1_EXT
+        case 0x8c4e:  // GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT3_EXT
+        case 0x8c4f:  // GL_COMPRESSED_SRGB_ALPHA_S3TC_DXT5_EXT
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Set for an archive whose manifest says its assets are S3TC. The container
+// decodes them then, and only then says so.
+std::atomic<bool> g_s3tc_textures{false};
+
+bool IsDecodedS3tcFormat(unsigned format) {
+    return format >= 0x83f0 && format <= 0x83f3 &&
+           g_s3tc_textures.load(std::memory_order_relaxed);
+}
+
+bool IsPvrtcFormat(unsigned format) {
+    return format == kPvrtcRgb4Format || format == kPvrtcRgba4Format ||
+           format == kPvrtcRgb2Format || format == kPvrtcRgba2Format;
+}
 
 // One cap for the count, for the guest buffer sizing and for the append below.
 // The three used to read different limits, so a driver listing a full table
@@ -528,12 +849,109 @@ constexpr int kMaxCompressedFormats = 64;
 // host call write past whatever was allocated.
 constexpr int kMaxDriverFormats = 1024;
 
+// Calls that GLES 1.x has as extensions and later versions in the core. The two
+// names are not interchangeable: in a 1.x context the core entry point is an
+// empty slot that ends the process, and in a later one the OES name is an
+// invalid operation.
+struct ExtensionCall {
+    const char* oes;
+    const char* core;
+    const char* extension;
+};
+constexpr ExtensionCall kGenerateMipmap = {"glGenerateMipmapOES", "glGenerateMipmap",
+                                           "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kBlendFuncSeparate = {"glBlendFuncSeparateOES", "glBlendFuncSeparate",
+                                              "GL_OES_blend_func_separate"};
+constexpr ExtensionCall kBlendEquation = {"glBlendEquationOES", "glBlendEquation",
+                                          "GL_OES_blend_subtract"};
+constexpr ExtensionCall kBlendEquationSeparate = {"glBlendEquationSeparateOES",
+                                                  "glBlendEquationSeparate",
+                                                  "GL_OES_blend_equation_separate"};
+constexpr ExtensionCall kGenFramebuffers = {"glGenFramebuffersOES", "glGenFramebuffers",
+                                            "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kDeleteFramebuffers = {"glDeleteFramebuffersOES",
+                                               "glDeleteFramebuffers",
+                                               "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kBindFramebuffer = {"glBindFramebufferOES", "glBindFramebuffer",
+                                            "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kIsFramebuffer = {"glIsFramebufferOES", "glIsFramebuffer",
+                                          "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kCheckFramebufferStatus = {"glCheckFramebufferStatusOES",
+                                                   "glCheckFramebufferStatus",
+                                                   "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kFramebufferTexture2D = {"glFramebufferTexture2DOES",
+                                                 "glFramebufferTexture2D",
+                                                 "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kFramebufferRenderbuffer = {"glFramebufferRenderbufferOES",
+                                                    "glFramebufferRenderbuffer",
+                                                    "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kGenRenderbuffers = {"glGenRenderbuffersOES", "glGenRenderbuffers",
+                                             "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kDeleteRenderbuffers = {"glDeleteRenderbuffersOES",
+                                                "glDeleteRenderbuffers",
+                                                "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kBindRenderbuffer = {"glBindRenderbufferOES", "glBindRenderbuffer",
+                                             "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kIsRenderbuffer = {"glIsRenderbufferOES", "glIsRenderbuffer",
+                                           "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kRenderbufferStorage = {"glRenderbufferStorageOES",
+                                                "glRenderbufferStorage",
+                                                "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kGetFramebufferAttachmentParameteriv = {
+    "glGetFramebufferAttachmentParameterivOES", "glGetFramebufferAttachmentParameteriv",
+    "GL_OES_framebuffer_object"};
+constexpr ExtensionCall kGetRenderbufferParameteriv = {
+    "glGetRenderbufferParameterivOES", "glGetRenderbufferParameteriv",
+    "GL_OES_framebuffer_object"};
+
 // A driver error the container caused itself, held until the guest asks. Objects
 // of this live in GlesState, one per context, because the host error state is per
 // context as well.
 struct PendingGlError {
-    std::atomic<unsigned int> value{0};
+    // Four 16-bit errors in arrival order; a slot holds zero when empty.
+    std::atomic<std::uint64_t> values{0};
 };
+
+void PushGlError(PendingGlError& pending, unsigned int error) {
+    if (error == 0) {
+        return;
+    }
+    const std::uint64_t slot = static_cast<std::uint16_t>(error);
+    std::uint64_t current = pending.values.load(std::memory_order_relaxed);
+    for (;;) {
+        std::uint64_t desired = 0;
+        bool placed = false;
+        for (int shift = 0; shift < 64; shift += 16) {
+            if (((current >> shift) & 0xffffu) == 0) {
+                desired = current | (slot << shift);
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) {
+            return;
+        }
+        if (pending.values.compare_exchange_weak(current, desired, std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+            return;
+        }
+    }
+}
+
+unsigned int TakeGlError(PendingGlError& pending) {
+    std::uint64_t current = pending.values.load(std::memory_order_acquire);
+    for (;;) {
+        if ((current & 0xffffu) == 0) {
+            return 0;
+        }
+        const unsigned int error = static_cast<unsigned int>(current & 0xffffu);
+        if (pending.values.compare_exchange_weak(current, current >> 16,
+                                                 std::memory_order_acq_rel,
+                                                 std::memory_order_relaxed)) {
+            return error;
+        }
+    }
+}
 
 // These two queries are the container's own. Whatever the driver reports for one
 // of them must not be picked up by the guest: a query that fails without a
@@ -546,25 +964,92 @@ struct PendingGlError {
 // aside, and the guest's glGetError answer is the older of the two -- the error
 // the guest earned keeps its place, and the container's own probe is never
 // visible to it.
-void StashHostError(PendingGlError& pending) {
-    const auto take_error = Gl<unsigned int (*)(void)>("glGetError");
+bool StashHostError(PendingGlError& pending) {
+    static const auto take_error = Gl<unsigned int (*)(void)>("glGetError");
     if (take_error == nullptr) {
-        return;
+        return false;
     }
     const unsigned int error = take_error();
     if (error == 0) {
-        return;
+        return false;
     }
-    unsigned int expected = 0;
-    pending.value.compare_exchange_strong(expected, error);
+    PushGlError(pending, error);
+    return true;
 }
+
+bool ValidateMapBufferAccess(PendingGlError& pending, unsigned int access) {
+    constexpr unsigned int kReadBit = 0x0001u;
+    constexpr unsigned int kWriteBit = 0x0002u;
+    constexpr unsigned int kInvalidateBits = 0x0004u | 0x0008u;
+    constexpr unsigned int kFlushExplicitBit = 0x0010u;
+    constexpr unsigned int kUnsynchronizedBit = 0x0020u;
+    if ((access & ~(kReadBit | kWriteBit | kInvalidateBits | kFlushExplicitBit |
+                    kUnsynchronizedBit)) != 0) {
+        PushGlError(pending, 0x0501u /* GL_INVALID_VALUE */);
+        return false;
+    }
+    const bool read = (access & kReadBit) != 0;
+    const bool write = (access & kWriteBit) != 0;
+    const bool invalidated = (access & kInvalidateBits) != 0;
+    const bool flush_explicit = (access & kFlushExplicitBit) != 0;
+    const bool unsynchronized = (access & kUnsynchronizedBit) != 0;
+    // INVALIDATE_RANGE_BIT and INVALIDATE_BUFFER_BIT may be combined.
+    if ((!read && !write) || (read && (invalidated || unsynchronized)) ||
+        (unsynchronized && !write) || (flush_explicit && !write)) {
+        PushGlError(pending, 0x0502u /* GL_INVALID_OPERATION */);
+        return false;
+    }
+    return true;
+}
+
+// The host's entry point for `call` in the current context. When the driver has
+// none, the guest gets the GL error of a call that is not supported.
+bool DriverHasExtension(const char* name);
+
+template <typename Function>
+class HostExtension {
+public:
+    explicit HostExtension(const ExtensionCall& call)
+        : legacy_(Gl1Extension<Function>(call.oes)), core_(Gl<Function>(call.core)),
+          extension_(call.extension) {}
+
+    template <typename... Arguments>
+    auto operator()(PendingGlError& pending, Arguments... arguments) const
+        -> std::invoke_result_t<Function, Arguments...> {
+        using Result = std::invoke_result_t<Function, Arguments...>;
+        const bool legacy = CurrentContextVersion() == 1;
+        if (legacy && !DriverHasExtension(extension_)) {
+            StashHostError(pending);
+            PushGlError(pending, 0x0502u /* GL_INVALID_OPERATION */);
+            if constexpr (std::is_void_v<Result>) {
+                return;
+            } else {
+                return Result{};
+            }
+        }
+        const Function function = legacy ? legacy_ : core_;
+        if (function != nullptr) {
+            return function(arguments...);
+        }
+        StashHostError(pending);
+        PushGlError(pending, 0x0502u /* GL_INVALID_OPERATION */);
+        if constexpr (!std::is_void_v<Result>) {
+            return Result{};
+        }
+    }
+
+private:
+    Function legacy_;
+    Function core_;
+    const char* extension_;
+};
 
 // The driver's own count, left exactly as the driver reports it: the list below
 // is read into a buffer sized from it, so the host call never writes more
 // entries than the buffer holds. The caller compares it with kMaxDriverFormats
 // before it allocates anything.
 int DriverCompressedFormatCountRaw(PendingGlError& pending) {
-    const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
     if (get_integer == nullptr) {
         return 0;
     }
@@ -582,7 +1067,7 @@ std::vector<int> DriverCompressedFormats(PendingGlError& pending, int raw) {
     if (raw <= 0) {
         return formats;
     }
-    const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
     if (get_integer == nullptr) {
         formats.clear();
         return formats;
@@ -603,10 +1088,22 @@ std::vector<int> AdvertisedCompressedFormats(PendingGlError& pending) {
     std::vector<int> out;
     out.reserve(kMaxCompressedFormats);
     out.push_back(static_cast<int>(kEtc1Format));
+    out.push_back(static_cast<int>(kPvrtcRgb4Format));
+    out.push_back(static_cast<int>(kPvrtcRgba4Format));
+    out.push_back(static_cast<int>(kPvrtcRgb2Format));
+    out.push_back(static_cast<int>(kPvrtcRgba2Format));
+    for (int format = 0x83f0; format <= 0x83f3; ++format) {
+        if (IsDecodedS3tcFormat(static_cast<unsigned>(format))) {
+            out.push_back(format);
+        }
+    }
     const int raw = DriverCompressedFormatCountRaw(pending);
     if (raw > 0 && raw <= kMaxDriverFormats) {
         for (const int format : DriverCompressedFormats(pending, raw)) {
-            if (static_cast<unsigned>(format) == kEtc1Format) {
+            const unsigned value = static_cast<unsigned>(format);
+            if (value == kEtc1Format || value == kPvrtcRgb4Format ||
+                value == kPvrtcRgba4Format || value == kPvrtcRgb2Format ||
+                value == kPvrtcRgba2Format || IsWithheldCompressedFormat(value)) {
                 continue;
             }
             if (static_cast<int>(out.size()) >= kMaxCompressedFormats) {
@@ -643,7 +1140,7 @@ std::size_t ValueCountQuery(PendingGlError& pending, unsigned pname) {
         default:
             return ValueCount(pname);
     }
-    const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
     if (get_integer == nullptr) {
         return 0;
     }
@@ -669,11 +1166,10 @@ std::size_t IndexSize(unsigned type) {
     }
 }
 
-// Per-container GL state. The bindings drive the offset/pointer decision for the
-// vertex and index calls, the string cache exists because the driver's strings
+// Per-container GL state. The string cache exists because the driver's strings
 // live on the host and the guest needs a stable copy in its own address space.
-// Keeping both here means a second container in the same process never sees the
-// previous container's cells or bindings.
+// Keeping it here means a second container in the same process never sees the
+// previous container's cells.
 struct StringCell {
     std::uint32_t address = 0;
     std::string text;
@@ -686,12 +1182,6 @@ struct GlesState {
     PendingGlError pending_error;
     std::unordered_map<unsigned int, StringCell> strings;
     std::unordered_map<unsigned long long, StringCell> indexed_strings;
-    std::uint32_t array_buffer = 0;
-    std::uint32_t element_buffer = 0;
-    // A bound pixel buffer turns the pixels argument into an offset, so the two
-    // have to be told apart before anything is range-checked.
-    std::uint32_t unpack_buffer = 0;  // GL_PIXEL_UNPACK_BUFFER
-    std::uint32_t pack_buffer = 0;    // GL_PIXEL_PACK_BUFFER
     int unpack_alignment = 4;
     int pack_alignment = 4;
     // Pixel store state that moves the first pixel of an image away from the
@@ -718,40 +1208,30 @@ struct GlesState {
         std::uint32_t buffer = 0;
         unsigned int target = 0;
         bool writable = false;
+        bool explicit_flush = false;
+        std::uint64_t key = 0;
     };
-    // Keyed by buffer object.
-    std::unordered_map<unsigned int, Mapping> mappings;
-    // Every binding the driver reports, by target. The four named fields above
-    // are the hot paths; a target the container has no field for still has to be
-    // known, because a mapped range is looked up by the buffer bound to its
-    // target when the guest unmaps it. Both are written only through
-    // SetTrackedBinding, so they cannot disagree.
-    std::unordered_map<unsigned int, unsigned int> bindings;
-    // Client-side vertex arrays: the driver dereferences these only at the draw
-    // that reads them, so the range has to be checked there, not at the call
-    // that sets the pointer.
-    struct ClientArray {
-        bool enabled = false;
-        std::uint32_t pointer = 0;
-        unsigned int buffer = 0;  // non-zero: the pointer is an offset and the data is safe
-        int size = 4;
-        unsigned int type = 0x1406;  // GL_FLOAT
-        int stride = 0;
+    // The tracking tables are keyed by BufferKey: a buffer's name means
+    // something in its share group only.
+    std::unordered_map<std::uint64_t, Mapping> mappings;
+    // CPU copies of tracked buffer contents. A draw with client arrays needs
+    // the index range of the slice it reads; entries marked invalid are read
+    // back from the driver instead of trusted.
+    struct BufferShadow {
+        std::vector<std::byte> bytes;
+        bool valid = false;
     };
-    std::array<ClientArray, 16> attribs{};
-    ClientArray legacy_vertex;
-    ClientArray legacy_color;
-    ClientArray legacy_normal;
-    ClientArray legacy_texcoord;
-    // Largest index value an element buffer holds, per index width: a draw with
-    // client arrays has no other way to know how far the arrays are read.
-    struct IndexMax {
-        std::uint32_t bytes = 0;
-        std::uint32_t shorts = 0;
-        std::uint32_t words = 0;
+    std::unordered_map<std::uint64_t, BufferShadow> element_data;
+    // The share group each context was last seen in, with the context
+    // generation it was found under so a reused context pointer is re-probed.
+    struct ShareGroupEntry {
+        std::uint64_t generation = 0;
+        std::uint32_t group = 0;
     };
-    std::unordered_map<unsigned int, IndexMax> index_max;
+    std::unordered_map<void*, ShareGroupEntry> share_groups;
 };
+
+std::shared_ptr<GlesState> g_gles_state;
 
 // Pixel store state, copied out under the state lock so a call site can compute
 // a buffer layout without holding it.
@@ -784,6 +1264,131 @@ PixelStore PackStoreLocked(const GlesState& state) {
     return store;
 }
 
+// The query that reads back a glBindBuffer target, for every buffer target of
+// ES 3.2 (table 6.1). 0 for anything else, which the driver refuses.
+unsigned int BufferBindingQuery(unsigned int target) {
+    switch (target) {
+        case 0x8892: return 0x8894;  // GL_ARRAY_BUFFER
+        case 0x8893: return 0x8895;  // GL_ELEMENT_ARRAY_BUFFER
+        case 0x88eb: return 0x88ed;  // GL_PIXEL_PACK_BUFFER
+        case 0x88ec: return 0x88ef;  // GL_PIXEL_UNPACK_BUFFER
+        case 0x8f36: return 0x8f36;  // GL_COPY_READ_BUFFER, same value as its binding
+        case 0x8f37: return 0x8f37;  // GL_COPY_WRITE_BUFFER, same value as its binding
+        case 0x8c8e: return 0x8c8f;  // GL_TRANSFORM_FEEDBACK_BUFFER
+        case 0x8a11: return 0x8a28;  // GL_UNIFORM_BUFFER
+        case 0x92c0: return 0x92c1;  // GL_ATOMIC_COUNTER_BUFFER
+        case 0x90ee: return 0x90ef;  // GL_DISPATCH_INDIRECT_BUFFER
+        case 0x8f3f: return 0x8f43;  // GL_DRAW_INDIRECT_BUFFER
+        case 0x90d2: return 0x90d3;  // GL_SHADER_STORAGE_BUFFER
+        case 0x8c2a: return 0x8c2a;  // GL_TEXTURE_BUFFER, same value as its binding
+        default: return 0;
+    }
+}
+
+// The buffer bound to `target`, asked of the driver where it is needed. The
+// binding belongs to the current context, and the element buffer to the bound
+// vertex array object, so a record of the guest's glBindBuffer calls is wrong
+// once either is switched: an offset passes for a guest address, or a guest
+// address for an offset.
+std::uint32_t BoundBuffer(unsigned int target) {
+    ARMBAT_ZONE("gles.bound_buffer");
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    const unsigned int query = BufferBindingQuery(target);
+    int bound = 0;
+    if (query != 0 && get_integer != nullptr) {
+        get_integer(query, &bound);
+    }
+    return static_cast<std::uint32_t>(bound);
+}
+
+// The same for GL_PIXEL_UNPACK_BUFFER and GL_PIXEL_PACK_BUFFER. A context without
+// them refuses the query, and the guest would read that error as its own.
+std::uint32_t BoundPixelBuffer(unsigned int target) {
+    const int version = DriverContextVersion();
+    const bool known =
+        version >= 3 || (version == 2 && ContextHasExtension("GL_NV_pixel_buffer_object"));
+    return known ? BoundBuffer(target) : 0;
+}
+
+// Drops what is kept for share groups whose contexts are all gone: a game that
+// loses its context on every pause would add a copy of its element buffers each
+// time. The caller holds the state mutex.
+void ForgetLostGroups(GlesState& state) {
+    static void* library = dlopen("libEGL.so", RTLD_NOW | RTLD_LOCAL);
+    if (library == nullptr) {
+        return;
+    }
+    static const auto get_display =
+        reinterpret_cast<void* (*)(void)>(::dlsym(library, "eglGetCurrentDisplay"));
+    static const auto query_context =
+        reinterpret_cast<int (*)(void*, void*, int, int*)>(::dlsym(library, "eglQueryContext"));
+    static const auto get_error =
+        reinterpret_cast<int (*)(void)>(::dlsym(library, "eglGetError"));
+    if (get_display == nullptr || query_context == nullptr || get_error == nullptr) {
+        return;
+    }
+    void* const display = get_display();
+    std::erase_if(state.share_groups, [&](const auto& entry) {
+        int version = 0;
+        return query_context(display, entry.first, 0x3098 /* EGL_CONTEXT_CLIENT_VERSION */,
+                             &version) == 0;
+    });
+    get_error();  // a lost context leaves EGL_BAD_CONTEXT, which is not the guest's
+    const auto lost = [&](const auto& entry) {
+        const auto group = static_cast<std::uint32_t>(entry.first >> 32);
+        return std::none_of(state.share_groups.begin(), state.share_groups.end(),
+                            [&](const auto& seen) { return seen.second.group == group; });
+    };
+    std::erase_if(state.element_data, lost);
+}
+
+// The share group of the current context, 0 without one. EGL has no query for
+// it, and the guest's Java half creates contexts the container never sees. So
+// each group gets a buffer of the container's own, under a name no generator
+// reaches, and its size is the group's number. The caller holds the state mutex.
+std::uint32_t ShareGroup(GlesState& state) {
+    constexpr unsigned int kMarker = 0x41524d42;
+    constexpr unsigned int kArrayBuffer = 0x8892;
+    constexpr unsigned int kBufferSize = 0x8764;
+    static const auto bind = Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
+    static const auto get_parameter =
+        Gl<void (*)(unsigned int, unsigned int, int*)>("glGetBufferParameteriv");
+    static const auto set_data =
+        Gl<void (*)(unsigned int, std::intptr_t, const void*, unsigned int)>("glBufferData");
+    static std::atomic<int> last_group{0};
+    void* const context = CurrentEglContext();
+    if (context == nullptr || bind == nullptr || get_parameter == nullptr ||
+        set_data == nullptr) {
+        return 0;
+    }
+    const std::uint64_t generation = image::ContextGeneration();
+    const auto cached = state.share_groups.find(context);
+    if (cached != state.share_groups.end() && cached->second.generation == generation) {
+        return cached->second.group;
+    }
+    const std::uint32_t bound = BoundBuffer(kArrayBuffer);
+    bind(kArrayBuffer, kMarker);
+    int group = 0;
+    get_parameter(kArrayBuffer, kBufferSize, &group);
+    const bool first_seen = group == 0;
+    if (first_seen) {
+        set_data(kArrayBuffer, ++last_group, nullptr, 0x88e4 /* GL_STATIC_DRAW */);
+        get_parameter(kArrayBuffer, kBufferSize, &group);
+        StashHostError(state.pending_error);
+    }
+    bind(kArrayBuffer, bound);
+    state.share_groups[context] = GlesState::ShareGroupEntry{
+        generation, static_cast<std::uint32_t>(group)};
+    if (first_seen) {
+        ForgetLostGroups(state);
+    }
+    return static_cast<std::uint32_t>(group);
+}
+
+std::uint64_t BufferKey(std::uint32_t group, std::uint32_t name) {
+    return static_cast<std::uint64_t>(group) << 32 | name;
+}
+
 // Largest upload the container copies through the data area. Staging is the
 // fallback for a range that is not entirely mapped, not the normal path.
 constexpr std::size_t kMaxStagedBytes = 32u << 20;
@@ -812,8 +1417,9 @@ public:
         if (static_cast<std::uint64_t>(address) + length > 0xffffffffull) {
             return;
         }
-        if (std::byte* mapped = call.Mapped(address, length)) {
-            bytes_ = mapped;
+        lease_ = call.Lease(address, length);
+        if (lease_.ok() && lease_.data() != nullptr) {
+            bytes_ = lease_.data();
             ok_ = true;
             return;
         }
@@ -836,9 +1442,10 @@ public:
         for (std::size_t offset = 0; offset < length;) {
             const std::size_t to_page = 4096 - ((address + offset) & 4095u);
             const std::size_t chunk = to_page < length - offset ? to_page : length - offset;
-            if (std::byte* source =
-                    call.Mapped(static_cast<std::uint32_t>(address + offset), chunk)) {
-                std::memcpy(staging + offset, source, chunk);
+            GuestArena::ReadLease chunk_lease =
+                call.Lease(static_cast<std::uint32_t>(address + offset), chunk);
+            if (chunk_lease.ok() && chunk_lease.data() != nullptr) {
+                std::memcpy(staging + offset, chunk_lease.data(), chunk);
             }
             offset += chunk;
         }
@@ -860,71 +1467,167 @@ public:
 
 private:
     HleRegistry& registry_;
+    GuestArena::ReadLease lease_;
     std::uint32_t cell_ = 0;
     std::byte* bytes_ = nullptr;
     bool ok_ = false;
 };
 
-// Largest index value in an element buffer, for every index width. A draw that
-// reads a client-side vertex array with an element buffer bound has no other way
-// to know how far that array is read: the driver resolves the indices itself.
-GlesState::IndexMax ScanIndexMax(const std::byte* data, std::size_t length) {
-    GlesState::IndexMax out;
-    if (data == nullptr) {
-        return out;
+bool ScanIndexBytes(const std::byte* data, int count, std::size_t index_size,
+                    bool primitive_restart, std::uint64_t* min_index,
+                    std::uint64_t* max_index, bool* has_indices) {
+    if (data == nullptr || count <= 0 || (index_size != 1 && index_size != 2 && index_size != 4)) {
+        return false;
     }
-    for (std::size_t i = 0; i < length; ++i) {
-        const auto value = static_cast<std::uint32_t>(data[i]);
-        if (value > out.bytes) {
-            out.bytes = value;
-        }
-    }
-    for (std::size_t i = 0; i + 1 < length; i += 2) {
-        std::uint16_t value = 0;
-        std::memcpy(&value, data + i, sizeof(value));
-        if (value > out.shorts) {
-            out.shorts = value;
-        }
-    }
-    for (std::size_t i = 0; i + 3 < length; i += 4) {
+    const std::uint32_t restart =
+        index_size == 1 ? 0xffu : index_size == 2 ? 0xffffu : 0xffffffffu;
+    std::uint64_t smallest = ~std::uint64_t{0};
+    std::uint64_t largest = 0;
+    bool any = false;
+    for (int i = 0; i < count; ++i) {
+        const std::byte* at = data + static_cast<std::size_t>(i) * index_size;
         std::uint32_t value = 0;
-        std::memcpy(&value, data + i, sizeof(value));
-        if (value > out.words) {
-            out.words = value;
+        if (index_size == 1) {
+            value = std::to_integer<unsigned char>(at[0]);
+        } else if (index_size == 2) {
+            std::uint16_t half = 0;
+            std::memcpy(&half, at, sizeof(half));
+            value = half;
+        } else {
+            std::memcpy(&value, at, sizeof(value));
+        }
+        if (primitive_restart && value == restart) {
+            continue;
+        }
+        any = true;
+        if (value < smallest) {
+            smallest = value;
+        }
+        if (value > largest) {
+            largest = value;
         }
     }
-    return out;
+    *min_index = any ? smallest : 0;
+    *max_index = any ? largest : 0;
+    *has_indices = any;
+    return true;
 }
 
-// Keeps the element-buffer index bounds current. A draw that reads client-side
-// vertex arrays needs the largest index the buffer can hold; reading it back from
-// the driver at draw time would stall the pipeline, so the bound is taken when
-// the buffer is uploaded.
-void UpdateIndexMax(const std::shared_ptr<GlesState>& state, unsigned int target,
-                    std::size_t length, bool replace, const std::byte* data) {
-    if (target != 0x8893) {  // GL_ELEMENT_ARRAY_BUFFER
-        return;
-    }
-    std::uint32_t name = 0;
-    {
-        const std::lock_guard lock(state->mutex);
-        name = state->element_buffer;
-    }
+// Keeps the tracked copy of a buffer current for every write path.
+void UpdateBufferShadow(const std::shared_ptr<GlesState>& state, unsigned int target,
+                        std::size_t offset, std::size_t length, bool replace,
+                        const std::byte* data, bool known) {
+    const std::uint32_t name = BoundBuffer(target);
     if (name == 0) {
         return;
     }
-    const GlesState::IndexMax scan = ScanIndexMax(data, length);
     const std::lock_guard lock(state->mutex);
-    GlesState::IndexMax& cell = state->index_max[name];
+    const std::uint64_t key = BufferKey(ShareGroup(*state), name);
+    auto found = state->element_data.find(key);
+    if (found == state->element_data.end()) {
+        if (target != 0x8893 || !replace) {  // only track element-target allocation
+            return;
+        }
+        found = state->element_data.emplace(key, GlesState::BufferShadow{}).first;
+    }
+    GlesState::BufferShadow& shadow = found->second;
     if (replace) {
-        cell = scan;
+        if (!known || (data == nullptr && length != 0)) {
+            shadow.bytes.clear();
+            shadow.valid = false;
+            return;
+        }
+        if (length != 0) {
+            shadow.bytes.assign(data, data + length);
+        } else {
+            shadow.bytes.clear();
+        }
+        shadow.valid = true;
         return;
     }
-    // A partial update can only raise the bound: an over-estimate keeps the check
-    // valid, an under-estimate would let a bad index through unread.
-    if (scan.bytes > cell.bytes) cell.bytes = scan.bytes;
-    if (scan.shorts > cell.shorts) cell.shorts = scan.shorts;
-    if (scan.words > cell.words) cell.words = scan.words;
+    if (!shadow.valid || offset > shadow.bytes.size() ||
+        length > shadow.bytes.size() - offset) {
+        shadow.valid = false;
+        return;
+    }
+    if (!known || (data == nullptr && length != 0)) {
+        shadow.valid = false;
+        return;
+    }
+    if (length != 0) {
+        std::memcpy(shadow.bytes.data() + offset, data, length);
+    }
+}
+
+void InvalidateTrackedBuffer(const std::shared_ptr<GlesState>& state, std::uint32_t name) {
+    if (name == 0) {
+        return;
+    }
+    const std::lock_guard lock(state->mutex);
+    const auto found = state->element_data.find(BufferKey(ShareGroup(*state), name));
+    if (found != state->element_data.end()) {
+        found->second.valid = false;
+    }
+}
+
+void InvalidateBoundBuffer(const std::shared_ptr<GlesState>& state, unsigned int target) {
+    InvalidateTrackedBuffer(state, BoundBuffer(target));
+}
+
+bool BufferTargetMayWrite(unsigned int target) {
+    return target == 0x8c8e ||  // GL_TRANSFORM_FEEDBACK_BUFFER
+           target == 0x88eb ||  // GL_PIXEL_PACK_BUFFER
+           target == 0x90d2 ||  // GL_SHADER_STORAGE_BUFFER
+           target == 0x92c0;    // GL_ATOMIC_COUNTER_BUFFER
+}
+
+bool ReadBackRange(PendingGlError& pending, unsigned int target, std::intptr_t offset,
+                   std::intptr_t length, void* out);
+
+// The shadow is read directly while it is valid; otherwise the driver answer is
+// authoritative and is read back for this draw.
+// Largest index in the slice of an element buffer a draw reads, or false when the
+// container never saw that slice written.
+bool PrimitiveRestartEnabled() {
+    static const auto is_enabled = Gl<unsigned char (*)(unsigned int)>("glIsEnabled");
+    if (is_enabled == nullptr || DriverContextVersion() < 3) {
+        return false;
+    }
+    return is_enabled(0x8d69 /* GL_PRIMITIVE_RESTART_FIXED_INDEX */) != 0;
+}
+
+bool ScanElementSlice(const std::shared_ptr<GlesState>& state, unsigned int buffer,
+                      std::size_t offset, int count, std::size_t index_size,
+                      bool primitive_restart, std::uint64_t* min_index,
+                      std::uint64_t* max_index, bool* has_indices) {
+    if (buffer == 0 || index_size == 0 || count <= 0) {
+        return false;
+    }
+    const std::size_t length = static_cast<std::size_t>(count) * index_size;
+    bool scanned = false;
+    bool result = false;
+    {
+        const std::lock_guard lock(state->mutex);
+        const auto found =
+            state->element_data.find(BufferKey(ShareGroup(*state), buffer));
+        if (found != state->element_data.end() && found->second.valid &&
+            offset <= found->second.bytes.size() &&
+            length <= found->second.bytes.size() - offset) {
+            result = ScanIndexBytes(found->second.bytes.data() + offset, count, index_size,
+                                    primitive_restart, min_index, max_index, has_indices);
+            scanned = true;
+        }
+    }
+    if (scanned) {
+        return result;
+    }
+    std::vector<std::byte> bytes(length);
+    if (!ReadBackRange(state->pending_error, 0x8893, static_cast<std::intptr_t>(offset),
+                       static_cast<std::intptr_t>(length), bytes.data())) {
+        return false;
+    }
+    return ScanIndexBytes(bytes.data(), count, index_size, primitive_restart, min_index,
+                          max_index, has_indices);
 }
 
 // Bytes one vertex array element occupies in guest memory.
@@ -948,65 +1651,379 @@ std::size_t AttributeElementSize(unsigned int type) {
     }
 }
 
-bool HasClientArrays(const std::shared_ptr<GlesState>& state) {
-    const std::lock_guard lock(state->mutex);
-    for (const GlesState::ClientArray& array : state->attribs) {
-        if (array.enabled && array.buffer == 0) {
-            return true;
-        }
+// An enabled vertex array without a buffer, which the driver reads from client
+// memory.
+struct ClientArray {
+    const void* pointer = nullptr;
+    int size = 0;
+    int type = 0;
+    int stride = 0;
+    int attribute = -1;  // -1 for the arrays of a GLES 1.x context
+    int unit = -1;       // the texture unit of a GL_TEXTURE_COORD_ARRAY
+    // -1 when the driver cannot report it, otherwise the instance divisor.
+    int divisor = 0;
+};
+
+// The names of a GLES 1.x array.
+struct FixedArrayNames {
+    unsigned int enabled, size, type, stride, pointer, buffer;
+};
+constexpr FixedArrayNames kVertexArray{0x8074, 0x807a, 0x807b, 0x807c, 0x808e, 0x8896};
+constexpr FixedArrayNames kNormalArray{0x8075, 0, 0x807e, 0x807f, 0x808f, 0x8897};
+constexpr FixedArrayNames kColorArray{0x8076, 0x8081, 0x8082, 0x8083, 0x8090, 0x8898};
+constexpr FixedArrayNames kTexCoordArray{0x8078, 0x8088, 0x8089, 0x808a, 0x8092, 0x889a};
+
+std::vector<ClientArray> FixedClientArrays() {
+    static const auto is_enabled = Gl1<unsigned char (*)(unsigned int)>("glIsEnabled");
+    static const auto get_integer = Gl1<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto get_pointer = Gl1<void (*)(unsigned int, void**)>("glGetPointerv");
+    static const auto select_unit = Gl1<void (*)(unsigned int)>("glClientActiveTexture");
+    std::vector<ClientArray> arrays;
+    if (is_enabled == nullptr || get_integer == nullptr || get_pointer == nullptr ||
+        select_unit == nullptr) {
+        return arrays;
     }
-    return state->legacy_vertex.enabled || state->legacy_color.enabled ||
-           state->legacy_normal.enabled || state->legacy_texcoord.enabled;
+    const auto add = [&](const FixedArrayNames& names, int unit) {
+        int buffer = 0;
+        if (is_enabled(names.enabled) == 0) {
+            return;
+        }
+        get_integer(names.buffer, &buffer);
+        if (buffer != 0) {
+            return;
+        }
+        ClientArray array;
+        array.size = 3;  // a normal
+        array.unit = unit;
+        if (names.size != 0) {
+            get_integer(names.size, &array.size);
+        }
+        get_integer(names.type, &array.type);
+        get_integer(names.stride, &array.stride);
+        void* pointer = nullptr;
+        get_pointer(names.pointer, &pointer);
+        array.pointer = pointer;
+        arrays.push_back(array);
+    };
+    add(kVertexArray, -1);
+    add(kNormalArray, -1);
+    add(kColorArray, -1);
+    int units = 0;
+    int current = 0;
+    get_integer(0x84e2 /* GL_MAX_TEXTURE_UNITS */, &units);
+    get_integer(0x84e1 /* GL_CLIENT_ACTIVE_TEXTURE */, &current);
+    for (int unit = 0; unit < units; ++unit) {
+        select_unit(0x84c0u /* GL_TEXTURE0 */ + static_cast<unsigned int>(unit));
+        add(kTexCoordArray, unit);
+    }
+    select_unit(static_cast<unsigned int>(current));
+    return arrays;
 }
 
-// The driver dereferences a client-side array only when the draw runs, so the
-// check belongs here, with the largest vertex index the draw can reach. Only
-// arrays without a buffer object need it: with a buffer bound the driver reads
-// its own memory.
-bool ValidateDrawArrays(HleCall& call, const std::shared_ptr<GlesState>& state,
-                        const char* name, std::uint64_t max_index, bool bounded) {
-    if (!bounded) {
+// GL_MAX_VERTEX_ATTRIBS belongs to the current context; the query is cached per
+// thread and EGL context because it costs more than the attribute queries.
+int MaxVertexAttribs() {
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    void* const context = CurrentEglContext();
+    thread_local void* cached_context = nullptr;
+    thread_local int cached_limit = -1;
+    thread_local std::uint64_t cached_generation = 0;
+    if (context == nullptr) {
+        cached_context = nullptr;
+        cached_limit = -1;
+        cached_generation = 0;
+        return 0;
+    }
+    if (get_integer == nullptr) {
+        return 0;
+    }
+    const std::uint64_t generation = image::ContextGeneration();
+    if (context == cached_context && generation == cached_generation && cached_limit >= 0) {
+        return cached_limit;
+    }
+    int limit = 0;
+    get_integer(0x8869 /* GL_MAX_VERTEX_ATTRIBS */, &limit);
+    cached_context = context;
+    cached_limit = limit;
+    cached_generation = generation;
+    return limit;
+}
+
+// Whether the current context exposes the instancing divisor state to query.
+bool CanQueryDivisors() {
+    void* const context = CurrentEglContext();
+    thread_local void* cached_context = nullptr;
+    thread_local bool cached_supported = false;
+    thread_local std::uint64_t cached_generation = 0;
+    if (context == nullptr) {
+        cached_context = nullptr;
+        cached_supported = false;
+        cached_generation = 0;
+        return false;
+    }
+    const std::uint64_t generation = image::ContextGeneration();
+    if (context == cached_context && generation == cached_generation) {
+        return cached_supported;
+    }
+    const bool supported = DriverContextVersion() >= 3 ||
+        DriverHasExtension("GL_ANGLE_instanced_arrays") ||
+        DriverHasExtension("GL_EXT_instanced_arrays") ||
+        DriverHasExtension("GL_NV_instanced_arrays");
+    cached_context = context;
+    cached_supported = supported;
+    cached_generation = generation;
+    return supported;
+}
+
+// The client arrays of the next draw, asked of the driver: they belong to the
+// current context and its vertex array object, and a record of the guest's calls
+// can miss one after either is switched.
+std::vector<ClientArray> ClientArrays() {
+    ARMBAT_ZONE("gles.client_arrays");
+    static const auto get_attrib =
+        Gl<void (*)(unsigned int, unsigned int, int*)>("glGetVertexAttribiv");
+    static const auto get_pointer =
+        Gl<void (*)(unsigned int, unsigned int, void**)>("glGetVertexAttribPointerv");
+    std::vector<ClientArray> arrays;
+    const int version = DriverContextVersion();
+    if (version == 1) {
+        return FixedClientArrays();
+    }
+    if (version == 0 || get_attrib == nullptr || get_pointer == nullptr) {
+        return arrays;
+    }
+    const bool divisors = CanQueryDivisors();
+    const int count = MaxVertexAttribs();
+    for (int i = 0; i < count; ++i) {
+        const auto index = static_cast<unsigned int>(i);
+        int enabled = 0;
+        int buffer = 0;
+        get_attrib(index, 0x8622 /* GL_VERTEX_ATTRIB_ARRAY_ENABLED */, &enabled);
+        if (enabled == 0) {
+            continue;
+        }
+        get_attrib(index, 0x889f /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */, &buffer);
+        if (buffer != 0) {
+            continue;
+        }
+        ClientArray array;
+        array.attribute = i;
+        get_attrib(index, 0x8623 /* GL_VERTEX_ATTRIB_ARRAY_SIZE */, &array.size);
+        get_attrib(index, 0x8625 /* GL_VERTEX_ATTRIB_ARRAY_TYPE */, &array.type);
+        get_attrib(index, 0x8624 /* GL_VERTEX_ATTRIB_ARRAY_STRIDE */, &array.stride);
+        if (divisors) {
+            get_attrib(index, 0x88fe /* GL_VERTEX_ATTRIB_ARRAY_DIVISOR */, &array.divisor);
+        } else {
+            array.divisor = -1;
+        }
+        void* pointer = nullptr;
+        get_pointer(index, 0x8645 /* GL_VERTEX_ATTRIB_ARRAY_POINTER */, &pointer);
+        array.pointer = pointer;
+        arrays.push_back(array);
+    }
+    return arrays;
+}
+
+// Active attribute slots of the current program, read fresh for one refused draw.
+struct ActiveAttributes {
+    bool known = false;
+    std::vector<unsigned char> slots;
+};
+
+// Host reflection of the current program; no program state is kept between draws.
+ActiveAttributes ProgramActiveAttributes() {
+    static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto get_program =
+        Gl<void (*)(unsigned int, unsigned int, int*)>("glGetProgramiv");
+    static const auto get_active =
+        Gl<void (*)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*)>(
+            "glGetActiveAttrib");
+    static const auto get_location = Gl<int (*)(unsigned int, const char*)>("glGetAttribLocation");
+    ActiveAttributes result;
+    if (get_integer == nullptr || get_program == nullptr || get_active == nullptr ||
+        get_location == nullptr) {
+        return result;
+    }
+    const int max_slots = MaxVertexAttribs();
+    if (max_slots <= 0) {
+        return result;
+    }
+    int current = 0;
+    get_integer(0x8b8d /* GL_CURRENT_PROGRAM */, &current);
+    if (current == 0) {
+        return result;  // a program pipeline cannot be reduced to one active list
+    }
+    const auto program = static_cast<unsigned int>(current);
+    int linked = 0;
+    get_program(program, 0x8b82 /* GL_LINK_STATUS */, &linked);
+    if (linked == 0) {
+        return result;  // failed link or binary load leaves no trustworthy list
+    }
+    int count = 0;
+    int longest = 0;  // with the terminating zero
+    get_program(program, 0x8b89 /* GL_ACTIVE_ATTRIBUTES */, &count);
+    get_program(program, 0x8b8a /* GL_ACTIVE_ATTRIBUTE_MAX_LENGTH */, &longest);
+    if (count < 0 || count > 4096 || longest < 0 || longest > (1 << 20) ||
+        (count > 0 && longest == 0)) {
+        return result;
+    }
+    std::vector<unsigned char> slots(static_cast<std::size_t>(max_slots), 0);
+    if (count > 0) {
+        std::vector<char> name(static_cast<std::size_t>(longest), '\0');
+        for (int i = 0; i < count; ++i) {
+            int size = 0;
+            unsigned int type = 0;
+            get_active(program, static_cast<unsigned int>(i), longest, nullptr, &size, &type,
+                       name.data());
+            int columns = 1;  // a matrix takes one attribute per column
+            switch (type) {
+                case 0x1406:  // GL_FLOAT
+                case 0x1404:  // GL_INT
+                case 0x1405:  // GL_UNSIGNED_INT
+                case 0x8b50: case 0x8b51: case 0x8b52:  // GL_FLOAT_VEC2..4
+                case 0x8b53: case 0x8b54: case 0x8b55:  // GL_INT_VEC2..4
+                case 0x8dc6: case 0x8dc7: case 0x8dc8:  // GL_UNSIGNED_INT_VEC2..4
+                    break;
+                case 0x8b5a: case 0x8b65: case 0x8b66: columns = 2; break;  // GL_FLOAT_MAT2*
+                case 0x8b5b: case 0x8b67: case 0x8b68: columns = 3; break;  // GL_FLOAT_MAT3*
+                case 0x8b5c: case 0x8b69: case 0x8b6a: columns = 4; break;  // GL_FLOAT_MAT4*
+                default:
+                    return result;  // unknown type: check every enabled array
+            }
+            if (name.size() >= 3 && std::strncmp(name.data(), "gl_", 3) == 0) {
+                continue;  // built-in inputs such as gl_VertexID take no generic slot
+            }
+            const int first = get_location(program, name.data());
+            if (first < 0 || first >= max_slots || size <= 0 ||
+                size > (max_slots - first) / columns) {
+                return result;  // incomplete reflection: check every enabled array
+            }
+            const int span = columns * size;
+            for (int offset = 0; offset < span; ++offset) {
+                slots[static_cast<std::size_t>(first + offset)] = 1;
+            }
+        }
+    }
+    result.known = true;
+    result.slots = std::move(slots);
+    return result;
+}
+
+// Whether a GLES 1.x draw samples a texture on `unit`.
+bool UnitSamplesTexture(int unit) {
+    static const auto is_enabled = Gl1<unsigned char (*)(unsigned int)>("glIsEnabled");
+    static const auto get_integer = Gl1<void (*)(unsigned int, int*)>("glGetIntegerv");
+    static const auto select_unit = Gl1<void (*)(unsigned int)>("glActiveTexture");
+    if (is_enabled == nullptr || get_integer == nullptr || select_unit == nullptr) {
         return true;
     }
-    const auto check = [&](const GlesState::ClientArray& array) {
-        if (!array.enabled || array.buffer != 0 || array.size <= 0) {
-            return true;
+    int current = 0;
+    int cube_map = 0;
+    get_integer(0x84e0 /* GL_ACTIVE_TEXTURE */, &current);
+    select_unit(0x84c0u /* GL_TEXTURE0 */ + static_cast<unsigned int>(unit));
+    // A bound cube map counts as sampled: a Mali-G715 answers glIsEnabled for
+    // cube maps with GL_INVALID_ENUM.
+    if (ContextHasExtension("GL_OES_texture_cube_map")) {
+        get_integer(0x8514 /* GL_TEXTURE_BINDING_CUBE_MAP_OES */, &cube_map);
+    }
+    const bool samples = cube_map != 0 || is_enabled(0x0de1 /* GL_TEXTURE_2D */) != 0 ||
+                         (ContextHasExtension("GL_OES_EGL_image_external") &&
+                          is_enabled(0x8d65 /* GL_TEXTURE_EXTERNAL_OES */) != 0);
+    select_unit(static_cast<unsigned int>(current));
+    return samples;
+}
+
+// A guest can leave an array enabled that the draw never reads, with a pointer
+// that is long gone: a device draws it. Reflection runs only for a refused range.
+bool ValidateDrawArrays(HleCall& call, GuestArena& arena, const std::vector<ClientArray>& arrays,
+                        const char* name, std::uint64_t index_min, std::uint64_t index_max,
+                        int base_vertex, int instance_count, std::uint32_t base_instance = 0) {
+    ARMBAT_ZONE("gles.validate_draw");
+    ActiveAttributes program;
+    bool program_ready = false;
+    const std::int64_t vertex_min = static_cast<std::int64_t>(index_min) + base_vertex;
+    const std::int64_t vertex_max = static_cast<std::int64_t>(index_max) + base_vertex;
+    for (const ClientArray& array : arrays) {
+        const std::size_t element = AttributeElementSize(static_cast<unsigned int>(array.type));
+        if (element == 0 || array.size <= 0) {
+            continue;
         }
-        const std::size_t element = AttributeElementSize(array.type);
-        if (element == 0) {
-            return true;
+        std::uint64_t max_index = 0;
+        bool negative = false;
+        if (array.attribute < 0) {
+            // GLES 1.x fixed arrays use the vertex index directly.
+            max_index = index_max;
+        } else if (array.divisor > 0) {
+            if (instance_count <= 0) {
+                continue;
+            }
+            max_index = static_cast<std::uint64_t>(base_instance) +
+                        static_cast<std::uint64_t>(instance_count - 1) /
+                            static_cast<std::uint64_t>(array.divisor);
+        } else if (array.divisor == 0) {
+            // Vertex-indexed arrays add baseVertex to every index.
+            if (vertex_min < 0) {
+                negative = true;
+            } else {
+                max_index = static_cast<std::uint64_t>(vertex_max);
+            }
+        } else {
+            // Divisor state could not be queried: cover both addressing modes.
+            negative = vertex_min < 0;
+            const std::uint64_t instance_max = instance_count > 0
+                ? static_cast<std::uint64_t>(base_instance) +
+                    static_cast<std::uint64_t>(instance_count - 1)
+                : static_cast<std::uint64_t>(base_instance);
+            const std::uint64_t vertex_max_u =
+                vertex_max > 0 ? static_cast<std::uint64_t>(vertex_max) : 0;
+            max_index = instance_max > vertex_max_u ? instance_max : vertex_max_u;
         }
+        const std::uint32_t address = GuestAddress(arena, array.pointer);
+        if (address == 0 && array.pointer != nullptr) {
+            continue;  // set by the guest's Java half, from memory of its own
+        }
+        const std::uint64_t element_size =
+            static_cast<std::uint64_t>(array.size) * static_cast<std::uint64_t>(element);
         const std::uint64_t stride =
-            array.stride > 0 ? static_cast<std::uint64_t>(array.stride)
-                             : static_cast<std::uint64_t>(array.size) * element;
-        const std::uint64_t end = static_cast<std::uint64_t>(array.pointer) +
-                                  max_index * stride +
-                                  static_cast<std::uint64_t>(array.size) * element;
-        if (end > 0xffffffffull) {
-            RejectBuffer(name, array.pointer, 1);
+            array.stride > 0 ? static_cast<std::uint64_t>(array.stride) : element_size;
+        if (!negative && stride != 0 &&
+            max_index > (~std::uint64_t{0} - element_size) / stride) {
+            RejectBuffer(name, address, 1);
             return false;
         }
-        const std::size_t length = static_cast<std::size_t>(end - array.pointer);
-        if (call.Mapped(array.pointer, length) == nullptr) {
-            RejectBuffer(name, array.pointer, length);
-            return false;
+        const std::uint64_t length =
+            negative ? 0 : max_index * stride + element_size;
+        const bool mapped =
+            !negative && address + length <= 0xffffffffull &&
+            call.Mapped(address, static_cast<std::size_t>(length)) != nullptr;
+        if (mapped) {
+            continue;
         }
-        return true;
-    };
-    const std::lock_guard lock(state->mutex);
-    for (const GlesState::ClientArray& array : state->attribs) {
-        if (!check(array)) {
+        bool reads = true;
+        if (array.attribute < 0) {
+            reads = array.unit < 0 || UnitSamplesTexture(array.unit);
+        } else {
+            if (!program_ready) {
+                program = ProgramActiveAttributes();
+                program_ready = true;
+            }
+            reads = !program.known ||
+                    static_cast<std::size_t>(array.attribute) >= program.slots.size() ||
+                    program.slots[static_cast<std::size_t>(array.attribute)] != 0;
+        }
+        if (reads) {
+            RejectBuffer(name, address, negative ? 1 : static_cast<std::size_t>(length));
             return false;
         }
     }
-    return check(state->legacy_vertex) && check(state->legacy_color) &&
-           check(state->legacy_normal) && check(state->legacy_texcoord);
+    return true;
 }
 
 // Largest index in a guest-side index array, or false when the array cannot be
 // read. Only the legacy path (no element buffer) reaches this.
 bool ScanClientIndices(HleCall& call, std::uint32_t address, int count, unsigned int type,
-                       std::uint64_t* max_index) {
+                       bool primitive_restart, std::uint64_t* min_index,
+                       std::uint64_t* max_index, bool* has_indices) {
     const std::size_t element = IndexSize(type);
     if (element == 0 || count <= 0) {
         return false;
@@ -1016,88 +2033,60 @@ bool ScanClientIndices(HleCall& call, std::uint32_t address, int count, unsigned
     if (indices == nullptr) {
         return false;
     }
-    std::uint64_t largest = 0;
-    for (int i = 0; i < count; ++i) {
-        std::uint32_t value = 0;
-        if (element == 1) {
-            value = static_cast<unsigned char>(indices[i]);
-        } else if (element == 2) {
-            std::uint16_t half = 0;
-            std::memcpy(&half, indices + static_cast<std::size_t>(i) * 2, sizeof(half));
-            value = half;
-        } else {
-            std::memcpy(&value, indices + static_cast<std::size_t>(i) * 4, sizeof(value));
+    return ScanIndexBytes(indices, count, element, primitive_restart, min_index, max_index,
+                          has_indices);
+}
+
+struct ElementDraw {
+    void* indices = nullptr;
+    bool ok = false;
+};
+
+// Shared validation for indexed draws, with or without a base vertex.
+ElementDraw PrepareElementDraw(HleCall& call, HleRegistry& registry,
+                               const std::shared_ptr<GlesState>& state, const char* name,
+                               int count, unsigned int type, std::uint32_t offset,
+                               int base_vertex = 0, int instance_count = 1,
+                               std::uint32_t base_instance = 0) {
+    ElementDraw out;
+    if (count < 0 || instance_count < 0) {
+        return out;
+    }
+    const std::uint32_t buffer = BoundBuffer(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */);
+    const std::size_t index_size = IndexSize(type);
+    const std::size_t length =
+        index_size != 0 ? static_cast<std::size_t>(count) * index_size : 1;
+    bool valid = true;
+    void* indices = OffsetOrPointer(call, offset, buffer, length, name, &valid);
+    if (!valid) {
+        return out;
+    }
+    const std::vector<ClientArray> arrays =
+        count > 0 && instance_count > 0 ? ClientArrays() : std::vector<ClientArray>();
+    if (!arrays.empty()) {
+        bool has_indices = true;
+        std::uint64_t index_min = 0;
+        std::uint64_t index_max = 0;
+        const bool primitive_restart = PrimitiveRestartEnabled();
+        const bool bounded =
+            buffer != 0
+                ? ScanElementSlice(state, buffer, offset, count, index_size, primitive_restart,
+                                   &index_min, &index_max, &has_indices)
+                : ScanClientIndices(call, offset, count, type, primitive_restart, &index_min,
+                                    &index_max, &has_indices);
+        if (!bounded) {
+            RejectBuffer(name, offset, 1);
+            return out;
         }
-        if (value > largest) {
-            largest = value;
+        if (has_indices &&
+            !ValidateDrawArrays(call, registry.Arena(), arrays, name, index_min, index_max,
+                                base_vertex, instance_count, base_instance)) {
+            return out;
         }
     }
-    *max_index = largest;
-    return true;
-}
-
-// The buffer the container believes is bound to target, in the terms the guest
-// uses. Never called while the state mutex is already held elsewhere in a way
-// that matters: every caller takes the lock around it.
-std::uint32_t TrackedBinding(const GlesState& state, unsigned int target) {
-    const auto found = state.bindings.find(target);
-    if (found != state.bindings.end()) {
-        return found->second;
-    }
-    switch (target) {
-        case 0x8892:  // GL_ARRAY_BUFFER
-            return state.array_buffer;
-        case 0x8893:  // GL_ELEMENT_ARRAY_BUFFER
-            return state.element_buffer;
-        case 0x88ec:  // GL_PIXEL_UNPACK_BUFFER
-            return state.unpack_buffer;
-        case 0x88eb:  // GL_PIXEL_PACK_BUFFER
-            return state.pack_buffer;
-        default:
-            return 0;
-    }
-}
-
-// Records what the driver has bound to target. The caller holds the state mutex.
-void SetTrackedBinding(GlesState& state, unsigned int target, std::uint32_t buffer) {
-    state.bindings[target] = buffer;
-    switch (target) {
-        case 0x8892:  // GL_ARRAY_BUFFER
-            state.array_buffer = buffer;
-            break;
-        case 0x8893:  // GL_ELEMENT_ARRAY_BUFFER
-            state.element_buffer = buffer;
-            break;
-        case 0x88ec:  // GL_PIXEL_UNPACK_BUFFER
-            state.unpack_buffer = buffer;
-            break;
-        case 0x88eb:  // GL_PIXEL_PACK_BUFFER
-            state.pack_buffer = buffer;
-            break;
-        default:
-            break;
-    }
-}
-
-// The query that reads back a glBindBuffer target, for every buffer target of
-// ES 3.2 (table 6.1). 0 for anything else, which the driver refuses.
-unsigned int BufferBindingQuery(unsigned int target) {
-    switch (target) {
-        case 0x8892: return 0x8894;  // GL_ARRAY_BUFFER
-        case 0x8893: return 0x8895;  // GL_ELEMENT_ARRAY_BUFFER
-        case 0x88eb: return 0x88ed;  // GL_PIXEL_PACK_BUFFER
-        case 0x88ec: return 0x88ef;  // GL_PIXEL_UNPACK_BUFFER
-        case 0x8f36: return 0x8f36;  // GL_COPY_READ_BUFFER, same value as its binding
-        case 0x8f37: return 0x8f37;  // GL_COPY_WRITE_BUFFER, same value as its binding
-        case 0x8c8e: return 0x8c8f;  // GL_TRANSFORM_FEEDBACK_BUFFER
-        case 0x8a11: return 0x8a28;  // GL_UNIFORM_BUFFER
-        case 0x92c0: return 0x92c1;  // GL_ATOMIC_COUNTER_BUFFER
-        case 0x90ee: return 0x90ef;  // GL_DISPATCH_INDIRECT_BUFFER
-        case 0x8f3f: return 0x8f43;  // GL_DRAW_INDIRECT_BUFFER
-        case 0x90d2: return 0x90d3;  // GL_SHADER_STORAGE_BUFFER
-        case 0x8c2a: return 0x8c2a;  // GL_TEXTURE_BUFFER, same value as its binding
-        default: return 0;
-    }
+    out.indices = indices;
+    out.ok = true;
+    return out;
 }
 
 // The mapping the guest means by glUnmapBuffer(target) or
@@ -1105,16 +2094,16 @@ unsigned int BufferBindingQuery(unsigned int target) {
 // and, when the engine unmapped without rebinding, the only range still open on
 // the target. The caller holds the state mutex.
 bool FindMapping(GlesState& state, unsigned int target, GlesState::Mapping* mapping,
-                 unsigned int* owner) {
-    const std::uint32_t buffer = TrackedBinding(state, target);
-    const auto found = state.mappings.find(buffer);
+                 std::uint64_t* owner) {
+    const std::uint32_t group = ShareGroup(state);
+    const auto found = state.mappings.find(BufferKey(group, BoundBuffer(target)));
     if (found != state.mappings.end()) {
         *mapping = found->second;
         *owner = found->first;
         return true;
     }
     for (const auto& entry : state.mappings) {
-        if (entry.second.target == target) {
+        if (entry.second.target == target && entry.first >> 32 == group) {
             *mapping = entry.second;
             *owner = entry.first;
             return true;
@@ -1123,46 +2112,173 @@ bool FindMapping(GlesState& state, unsigned int target, GlesState::Mapping* mapp
     return false;
 }
 
-// Reads a range of the buffer bound to target. glGetBufferSubData is not on
-// every driver (this one does not export it), and mapping the same range is the
-// portable way to get the bytes out; without it a guest that maps a range for
-// reading gets zeros back and works on data it never wrote.
-bool ReadBackRange(unsigned int target, std::intptr_t offset, std::intptr_t length, void* out) {
-    const auto read_back =
-        Gl<void (*)(unsigned int, std::intptr_t, std::intptr_t, void*)>("glGetBufferSubData");
-    if (read_back != nullptr) {
-        read_back(target, offset, length, out);
-    } else {
-        const auto map = Gl<void* (*)(unsigned int, std::intptr_t, std::intptr_t, unsigned int)>(
-            "glMapBufferRange");
-        const auto unmap = Gl<unsigned char (*)(unsigned int)>("glUnmapBuffer");
+// Reads a range from the buffer bound to target. The read is the container's own
+// call, so driver errors are stashed for the guest instead of being dropped.
+bool ReadBackRange(PendingGlError& pending, unsigned int target, std::intptr_t offset,
+                   std::intptr_t length, void* out) {
+    if (offset < 0 || length <= 0) {
+        PushGlError(pending, 0x0501u /* GL_INVALID_VALUE */);
+        return false;
+    }
+    using Map = void* (*)(unsigned int, std::intptr_t, std::intptr_t, unsigned int);
+    using Unmap = unsigned char (*)(unsigned int);
+    const bool core = CurrentContextVersion() >= 3;
+    if (core || ContextHasExtension("GL_EXT_map_buffer_range")) {
+        Map map = nullptr;
+        Unmap unmap = nullptr;
+        if (core) {
+            static const auto core_map = Gl<Map>("glMapBufferRange");
+            static const auto core_unmap = Gl<Unmap>("glUnmapBuffer");
+            map = core_map;
+            unmap = core_unmap;
+        } else {
+            static const auto ext_map = GlExtension<Map>("glMapBufferRangeEXT");
+            static const auto ext_unmap = GlExtension<Unmap>("glUnmapBufferOES");
+            map = ext_map;
+            unmap = ext_unmap;
+        }
         if (map == nullptr || unmap == nullptr) {
+            PushGlError(pending, 0x0502u /* GL_INVALID_OPERATION */);
             return false;
         }
+        StashHostError(pending);
         const auto* source =
             static_cast<const unsigned char*>(map(target, offset, length, 0x0001u /* READ */));
         if (source == nullptr) {
+            if (!StashHostError(pending)) {
+                PushGlError(pending, 0x0505u /* GL_OUT_OF_MEMORY */);
+            }
             return false;
         }
         std::memcpy(out, source, static_cast<std::size_t>(length));
-        unmap(target);
+        StashHostError(pending);
+        if (unmap(target) == 0) {
+            if (!StashHostError(pending)) {
+                PushGlError(pending, 0x0505u /* GL_OUT_OF_MEMORY */);
+            }
+            return false;
+        }
+        return true;
     }
-    // The read is the container's own call: an error it raises must not be left
-    // for the guest to read as the answer to its next query.
-    const auto take_error = Gl<unsigned int (*)(void)>("glGetError");
-    if (take_error != nullptr) {
-        take_error();
+    if (!ContextHasExtension("GL_OES_mapbuffer")) {
+        PushGlError(pending, 0x0502u /* GL_INVALID_OPERATION */);
+        return false;
+    }
+    using MapOes = void* (*)(unsigned int, unsigned int);
+    using UnmapOes = unsigned char (*)(unsigned int);
+    static const auto map = GlExtension<MapOes>("glMapBufferOES");
+    static const auto unmap = GlExtension<UnmapOes>("glUnmapBufferOES");
+    static const auto get_buffer_parameter =
+        Gl<void (*)(unsigned int, unsigned int, int*)>("glGetBufferParameteriv");
+    if (map == nullptr || unmap == nullptr || get_buffer_parameter == nullptr) {
+        PushGlError(pending, 0x0502u /* GL_INVALID_OPERATION */);
+        return false;
+    }
+    int size = 0;
+    StashHostError(pending);
+    get_buffer_parameter(target, 0x8764u /* GL_BUFFER_SIZE */, &size);
+    if (StashHostError(pending)) {
+        return false;
+    }
+    if (size < 0 || offset > size || length > size - offset) {
+        PushGlError(pending, 0x0501u /* GL_INVALID_VALUE */);
+        return false;
+    }
+    StashHostError(pending);
+    // GL_OES_mapbuffer only defines GL_WRITE_ONLY_OES; the old read-only access
+    // was rejected, so the guest mapping returned null and dynamic updates stopped.
+    const auto* source =
+        static_cast<const unsigned char*>(map(target, 0x88b9u /* GL_WRITE_ONLY_OES */));
+    if (source == nullptr) {
+        if (!StashHostError(pending)) {
+            PushGlError(pending, 0x0505u /* GL_OUT_OF_MEMORY */);
+        }
+        return false;
+    }
+    std::memcpy(out, source + offset, static_cast<std::size_t>(length));
+    StashHostError(pending);
+    if (unmap(target) == 0) {
+        if (!StashHostError(pending)) {
+            PushGlError(pending, 0x0505u /* GL_OUT_OF_MEMORY */);
+        }
+        return false;
     }
     return true;
+}
+
+// Copies the destination of a buffer copy back into its tracked shadow, or
+// marks the shadow invalid so the next draw reads the driver contents.
+void SyncCopiedIndexData(const std::shared_ptr<GlesState>& state, unsigned int write_target,
+                         std::int32_t write_offset, std::int32_t length) {
+    if (length <= 0 || write_offset < 0) {
+        return;
+    }
+    const std::uint32_t destination = BoundBuffer(write_target);
+    if (destination == 0) {
+        return;
+    }
+    std::uint64_t key = 0;
+    bool tracked = false;
+    {
+        const std::lock_guard lock(state->mutex);
+        key = BufferKey(ShareGroup(*state), destination);
+        const auto found = state->element_data.find(key);
+        tracked = found != state->element_data.end() && found->second.valid;
+    }
+    if (!tracked) {
+        return;
+    }
+    std::vector<std::byte> bytes(static_cast<std::size_t>(length));
+    if (!ReadBackRange(state->pending_error, write_target, write_offset, length, bytes.data())) {
+        const std::lock_guard lock(state->mutex);
+        const auto found = state->element_data.find(key);
+        if (found != state->element_data.end()) {
+            found->second.valid = false;
+        }
+        return;
+    }
+    const std::lock_guard lock(state->mutex);
+    const auto found = state->element_data.find(key);
+    if (found == state->element_data.end() || !found->second.valid) {
+        return;
+    }
+    auto& shadow = found->second;
+    const std::size_t offset = static_cast<std::size_t>(write_offset);
+    if (offset > shadow.bytes.size() || bytes.size() > shadow.bytes.size() - offset) {
+        shadow.valid = false;
+        return;
+    }
+    std::memcpy(shadow.bytes.data() + offset, bytes.data(), bytes.size());
 }
 
 // The staging cell of a mapped range reaches the driver through glBufferSubData,
 // which writes into the buffer bound to the target at that moment. The engine may
 // have rebound the target since it mapped, so the binding is set to the mapped
 // buffer for the duration of the upload and put back afterwards.
-void UploadMappedRange(HleRegistry& registry, GlesState& state, unsigned int target,
-                       const GlesState::Mapping& mapping, std::intptr_t offset,
-                       std::intptr_t length) {
+void UpdateShadowFromMapping(const std::shared_ptr<GlesState>& state,
+                             const GlesState::Mapping& mapping, std::intptr_t offset,
+                             std::intptr_t length, const std::byte* bytes) {
+    if (mapping.key == 0 || bytes == nullptr || length <= 0 || offset < 0) {
+        return;
+    }
+    const std::lock_guard lock(state->mutex);
+    const auto found = state->element_data.find(mapping.key);
+    if (found == state->element_data.end() || !found->second.valid) {
+        return;
+    }
+    GlesState::BufferShadow& shadow = found->second;
+    const std::size_t absolute = static_cast<std::size_t>(mapping.offset + offset);
+    const std::size_t size = static_cast<std::size_t>(length);
+    if (absolute > shadow.bytes.size() || size > shadow.bytes.size() - absolute) {
+        shadow.valid = false;
+        return;
+    }
+    std::memcpy(shadow.bytes.data() + absolute, bytes + offset, size);
+}
+
+void UploadMappedRange(HleRegistry& registry, const std::shared_ptr<GlesState>& state,
+                       unsigned int target, const GlesState::Mapping& mapping,
+                       std::intptr_t offset, std::intptr_t length) {
     if (!mapping.writable || mapping.cell == 0 || length <= 0 || offset < 0) {
         return;
     }
@@ -1172,26 +2288,25 @@ void UploadMappedRange(HleRegistry& registry, GlesState& state, unsigned int tar
     if (offset + length > mapping.length) {
         length = mapping.length - offset;
     }
-    const auto upload =
+    static const auto upload =
         Gl<void (*)(unsigned int, std::intptr_t, std::intptr_t, const void*)>("glBufferSubData");
     if (upload == nullptr) {
+        InvalidateTrackedBuffer(state, mapping.buffer);
         return;
     }
     const auto* bytes = static_cast<const std::byte*>(registry.Arena().Ptr(mapping.cell));
     if (bytes == nullptr) {
+        InvalidateTrackedBuffer(state, mapping.buffer);
         return;
     }
-    std::uint32_t current = 0;
-    {
-        const std::lock_guard lock(state.mutex);
-        current = TrackedBinding(state, target);
-    }
-    const auto bind = Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
+    const std::uint32_t current = BoundBuffer(target);
+    static const auto bind = Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
     const bool rebind = bind != nullptr && mapping.buffer != 0 && current != mapping.buffer;
     if (rebind) {
         bind(target, mapping.buffer);
     }
     upload(target, mapping.offset + offset, length, bytes + offset);
+    UpdateShadowFromMapping(state, mapping, offset, length, bytes);
     if (rebind) {
         bind(target, current);
     }
@@ -1206,12 +2321,7 @@ public:
     UploadPixels(HleRegistry& registry, HleCall& call,
                  const std::shared_ptr<GlesState>& state, std::uint32_t address,
                  std::size_t length, const char* name) {
-        std::uint32_t unpack_buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            unpack_buffer = state->unpack_buffer;
-        }
-        if (unpack_buffer != 0) {
+        if (BoundPixelBuffer(0x88ec /* GL_PIXEL_UNPACK_BUFFER */) != 0) {
             bytes_ = reinterpret_cast<void*>(static_cast<std::uintptr_t>(address));
             ok_ = true;
             return;
@@ -1249,15 +2359,15 @@ private:
 class TightUnpack {
 public:
     explicit TightUnpack(const std::shared_ptr<GlesState>& state) {
-        // The store is owned by GlesState and is written by glPixelStorei and
-        // glBindBuffer from whichever thread the guest runs them on: read it
-        // under the same lock those handlers take, once, and work from the
-        // snapshot. UnpackStoreLocked() expects that lock to be held.
+        // The store is owned by GlesState and is written by glPixelStorei from
+        // whichever thread the guest runs it on: read it under the same lock
+        // that handler takes, once, and work from the snapshot.
+        // UnpackStoreLocked() expects that lock to be held.
         {
             const std::lock_guard lock(state->mutex);
             saved_ = UnpackStoreLocked(*state);
-            buffer_ = state->unpack_buffer;
         }
+        buffer_ = BoundPixelBuffer(0x88ec /* GL_PIXEL_UNPACK_BUFFER */);
         // The same library question as the upload below: on a GLES 1.x context
         // the entry points live in libGLESv1_CM, and a driver that does not
         // export them elsewhere would leave the unpack state set -- with
@@ -1390,8 +2500,8 @@ constexpr SafeExtension kCoreExtensions[] = {
     {"GL_OES_vertex_half_float", 3},
 };
 
-// A name the guest must not hear, and the highest context version it is hidden
-// on (`max_version` 0 = everywhere it would otherwise appear).
+// A name the guest must not hear, and the highest context version that may see
+// it (`max_version` 0 = hidden on every version).
 struct WithheldExtension {
     const char* name;
     int max_version;
@@ -1413,12 +2523,177 @@ constexpr WithheldExtension kWithheldExtensions[] = {
     // on ES 2 or 3 that believes the name calls a function that is not there.
     // The functionality is core from ES 2 on, so nothing is lost.
     {"GL_OES_framebuffer_object", 1},
+    // DXT assets are decoded only for an archive that is built for them (see
+    // g_s3tc_textures); for the others, hiding the capability lets engines
+    // select the PVRTC/ETC1 assets this container serves instead of
+    // requesting a cooked directory the archive may not carry.
+    {"GL_EXT_texture_compression_s3tc", 0},
+    {"GL_EXT_texture_compression_s3tc_srgb", 0},
+    {"GL_EXT_texture_compression_dxt1", 0},
+    {"GL_ANGLE_texture_compression_dxt3", 0},
+    {"GL_ANGLE_texture_compression_dxt5", 0},
 };
 
 // ETC1 (GL_ETC1_RGB8_OES). The container decodes it instead of forwarding it,
 // which is what makes the advertised name true on a driver that has no ETC1 of
 // its own: old games ship ETC1 pages and a newer GPU need not accept them.
 constexpr unsigned kEtc1Rgb8Oes = 0x8d64;
+
+// The decoded pages are uploaded as RGBA, and a driver refuses those in storage
+// of a compressed format: the storage has to be RGBA too.
+unsigned StorageFormat(unsigned format) {
+    const bool decoded =
+        format == kEtc1Rgb8Oes || IsPvrtcFormat(format) || IsDecodedS3tcFormat(format);
+    return decoded ? 0x8058 /* GL_RGBA8 */ : format;
+}
+
+bool IsCoreStorageTarget2D(unsigned target) {
+    return target == 0x0de1 /* GL_TEXTURE_2D */ || target == 0x8513 /* GL_TEXTURE_CUBE_MAP */;
+}
+
+bool IsCoreStorageTarget3D(unsigned target) {
+    return target == 0x806f /* GL_TEXTURE_3D */ || target == 0x8c1a /* GL_TEXTURE_2D_ARRAY */;
+}
+
+// Sized formats ES 3 accepts from glTexStorage; EXT-only alpha/luminance stay out.
+bool IsCoreStorageFormat(unsigned format) {
+    switch (format) {
+        case 0x8051: case 0x8c41: case 0x8d62: case 0x8f96:  // RGB8, SRGB8, RGB565
+        case 0x8c3a: case 0x8c3d: case 0x881b: case 0x8815:  // RGB floats
+        case 0x8d7d: case 0x8d8f: case 0x8d77: case 0x8d89:
+        case 0x8d71: case 0x8d83: case 0x8058: case 0x8c43:  // RGBA8, SRGB8_ALPHA8
+        case 0x8f97: case 0x8057: case 0x8056: case 0x8059:  // RGBA snorm/packed/10_2
+        case 0x881a: case 0x8814: case 0x8d7c: case 0x8d8e:  // RGBA floats/integers
+        case 0x906f: case 0x8d76: case 0x8d88: case 0x8d70:
+        case 0x8d82: case 0x8229: case 0x8f94: case 0x822d:  // R8, R floats
+        case 0x822e: case 0x8232: case 0x8231: case 0x8234:
+        case 0x8233: case 0x8236: case 0x8235: case 0x822b:  // RG8, RG floats
+        case 0x8f95: case 0x822f: case 0x8230: case 0x8238:
+        case 0x8237: case 0x823a: case 0x8239: case 0x823c:
+        case 0x823b: case 0x81a5: case 0x81a6: case 0x8cac:  // depth formats
+        case 0x88f0: case 0x8cad:                            // packed depth/stencil
+            return true;
+        default:
+            return format >= 0x9270 && format <= 0x9279;  // ETC2/EAC core formats
+    }
+}
+
+// Adreno rejects legacy sized alpha/luminance formats in EXT_texture_storage;
+// allocate them with the unsized base format through glTexImage instead.
+struct LegacyStorageFormat {
+    unsigned int base;
+    unsigned int type;
+};
+
+bool LegacyStorage(unsigned int format, LegacyStorageFormat* legacy) {
+    switch (format) {
+        case 0x803c:  // GL_ALPHA8
+            *legacy = {0x1906 /* GL_ALPHA */, 0x1401 /* GL_UNSIGNED_BYTE */};
+            return true;
+        case 0x8040:  // GL_LUMINANCE8
+            *legacy = {0x1909 /* GL_LUMINANCE */, 0x1401};
+            return true;
+        case 0x8045:  // GL_LUMINANCE8_ALPHA8
+            *legacy = {0x190a /* GL_LUMINANCE_ALPHA */, 0x1401};
+            return true;
+        default:
+            return false;
+    }
+}
+
+int TextureLevels(unsigned int width, unsigned int height, unsigned int depth) {
+    unsigned int size = std::max(std::max(width, height), depth);
+    int levels = 1;
+    while (size > 1) {
+        size >>= 1;
+        ++levels;
+    }
+    return levels;
+}
+
+bool AllocateLegacyStorage2D(unsigned int target, int levels, unsigned int width,
+                             unsigned int height, const LegacyStorageFormat& legacy,
+                             unsigned int* error) {
+    *error = 0;
+    if (target != 0x0de1 /* GL_TEXTURE_2D */ && target != 0x8513 /* GL_TEXTURE_CUBE_MAP */) {
+        return false;
+    }
+    if (width == 0 || height == 0) {
+        *error = 0x0501u /* GL_INVALID_VALUE */;
+        return false;
+    }
+    if (levels < 1 || levels > TextureLevels(width, height, 1)) {
+        *error = 0x0502u /* GL_INVALID_OPERATION */;
+        return false;
+    }
+    using Function = void (*)(unsigned int, int, int, int, int, int, unsigned int,
+                              unsigned int, const void*);
+    static const Function image = Gl<Function>("glTexImage2D");
+    if (image == nullptr) {
+        return false;
+    }
+    const auto upload = [&](unsigned int face, int level) {
+        const unsigned int w = std::max(1u, width >> level);
+        const unsigned int h = std::max(1u, height >> level);
+        image(face, level, static_cast<int>(legacy.base), static_cast<int>(w),
+              static_cast<int>(h), 0, legacy.base, legacy.type, nullptr);
+    };
+    if (target == 0x0de1 /* GL_TEXTURE_2D */) {
+        for (int level = 0; level < levels; ++level) {
+            upload(target, level);
+        }
+        return true;
+    }
+    for (unsigned int face = 0x8515; face <= 0x851a; ++face) {
+        for (int level = 0; level < levels; ++level) {
+            upload(face, level);
+        }
+    }
+    return true;
+}
+
+bool AllocateLegacyStorage3D(unsigned int target, int levels, unsigned int width,
+                             unsigned int height, unsigned int depth,
+                             const LegacyStorageFormat& legacy, unsigned int* error) {
+    *error = 0;
+    const bool array = target == 0x8c1a /* GL_TEXTURE_2D_ARRAY */;
+    if (target != 0x806f /* GL_TEXTURE_3D */ && !array) {
+        return false;
+    }
+    if (width == 0 || height == 0 || depth == 0) {
+        *error = 0x0501u /* GL_INVALID_VALUE */;
+        return false;
+    }
+    if (levels < 1 || levels > TextureLevels(width, height, array ? 1 : depth)) {
+        *error = 0x0502u /* GL_INVALID_OPERATION */;
+        return false;
+    }
+    using Function = void (*)(unsigned int, int, int, int, int, int, int, unsigned int,
+                              unsigned int, const void*);
+    Function image = nullptr;
+    if (CurrentContextVersion() >= 3) {
+        static const auto core = Gl<Function>("glTexImage3D");
+        image = core;
+    } else if (target == 0x806f && DriverHasExtension("GL_OES_texture_3D")) {
+        static const auto oes = GlExtension<Function>("glTexImage3DOES");
+        image = oes;
+    } else if (array && DriverHasExtension("GL_EXT_texture_array")) {
+        static const auto array_image = GlExtension<Function>("glTexImage3DEXT");
+        image = array_image;
+    }
+    if (image == nullptr) {
+        return false;
+    }
+    for (int level = 0; level < levels; ++level) {
+        const unsigned int w = std::max(1u, width >> level);
+        const unsigned int h = std::max(1u, height >> level);
+        const unsigned int d = target == 0x8c1a ? depth : std::max(1u, depth >> level);
+        image(target, level, static_cast<int>(legacy.base), static_cast<int>(w),
+              static_cast<int>(h), static_cast<int>(d), 0, legacy.base, legacy.type,
+              nullptr);
+    }
+    return true;
+}
 
 // Four modifiers per table: the two index bits are magnitude and sign, so each
 // table holds +small, +large, -small, -large. A two-value table was both short
@@ -1590,6 +2865,54 @@ std::vector<unsigned char> DecodeEtc1(const void* data, std::size_t size, int wi
     return out;
 }
 
+// PVRTC pages are decoded in software for the same reason as ETC1: drivers on
+// this class of device advertise S3TC/ETC1 but rarely PVRTC, while old engines
+// ship PVRTC-only asset sets. RGB variants force the decoded alpha opaque.
+std::vector<unsigned char> DecodePvrtcTexture(const void* data, std::size_t size, int width,
+                                              int height, unsigned format) {
+    std::vector<unsigned char> out;
+    if (!IsPvrtcFormat(format) || data == nullptr || width <= 0 || height <= 0) {
+        return out;
+    }
+    const bool two_bit = format == kPvrtcRgb2Format || format == kPvrtcRgba2Format;
+    const bool has_alpha = format == kPvrtcRgba4Format || format == kPvrtcRgba2Format;
+    const int limit = Etc1MaxDimension();
+    if (width > limit || height > limit) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            ARMBAT_LOG_WARN("Armbat",
+                            "gles: PVRTC %dx%d refused, this container decodes up to %d", width,
+                            height, limit);
+        }
+        return out;
+    }
+    if (!DecodePvrtc(data, size, width, height, two_bit, has_alpha, out)) {
+        static std::atomic<bool> invalid_reported{false};
+        if (!invalid_reported.exchange(true)) {
+            ARMBAT_LOG_WARN("Armbat",
+                            "gles: PVRTC %dx%d upload rejected (size=%zu, format=0x%x)", width,
+                            height, size, format);
+        }
+        out.clear();
+    }
+    return out;
+}
+
+std::vector<unsigned char> DecodeS3tcTexture(const void* data, std::size_t size, int width,
+                                             int height, unsigned format) {
+    std::vector<unsigned char> out;
+    const int limit = Etc1MaxDimension();
+    if (width > limit || height > limit ||
+        !DecodeS3tc(data, size, width, height, static_cast<S3tcFormat>(format - 0x83f0), out)) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true)) {
+            ARMBAT_LOG_WARN("Armbat", "gles: S3TC %dx%d upload rejected (size=%zu, format=0x%x)",
+                            width, height, size, format);
+        }
+    }
+    return out;
+}
+
 // The driver's extension list, read the way the current context allows. An ES 3
 // context keeps glGetString(GL_EXTENSIONS) valid; glGetStringi is an additional
 // indexed way to enumerate the same list, so on ES 3 the indexed path is tried
@@ -1645,6 +2968,42 @@ std::vector<std::string> DriverExtensions() {
     return out;
 }
 
+// Whether the current host context really supports an extension.
+bool DriverHasExtension(const char* name) {
+    const int version = CurrentContextVersion();
+    void* const context = CurrentEglContext();
+    const std::uint64_t generation = image::ContextGeneration();
+    static std::mutex cache_mutex;
+    static void* cached_context = nullptr;
+    static int cached_version = -1;
+    static std::uint64_t cached_generation = 0;
+    static std::vector<std::string> cached;
+    {
+        const std::lock_guard lock(cache_mutex);
+        if (context != nullptr && context == cached_context && version == cached_version &&
+            generation == cached_generation) {
+            return std::find(cached.begin(), cached.end(), name) != cached.end();
+        }
+    }
+    std::vector<std::string> driver = DriverExtensions();
+    const bool found = std::find(driver.begin(), driver.end(), name) != driver.end();
+    if (context != nullptr) {
+        const std::lock_guard lock(cache_mutex);
+        cached_context = context;
+        cached_version = version;
+        cached_generation = generation;
+        cached = std::move(driver);
+    }
+    return found;
+}
+
+bool HasTextureStorage3DExtension() {
+    if (!DriverHasExtension("GL_EXT_texture_storage")) {
+        return false;
+    }
+    return DriverContextVersion() >= 3 || DriverHasExtension("GL_OES_texture_3D");
+}
+
 // What the container tells the guest it supports: the core capabilities of the
 // context version plus the extensions the driver really lists. On an ES 2.0
 // context the driver lists extensions in one string; on an ES 3.0 context the
@@ -1687,7 +3046,7 @@ std::vector<std::string> AdvertisedExtensions() {
             if (std::strcmp(entry.name, name) != 0) {
                 continue;
             }
-            return entry.max_version == 0 || version <= entry.max_version;
+            return entry.max_version == 0 || version > entry.max_version;
         }
         return false;
     };
@@ -1725,6 +3084,21 @@ std::vector<std::string> AdvertisedExtensions() {
         // a guest that cross-checks the two answers must not find the extension
         // without a matching entry, which is the same silent skip again.
         out.emplace_back("GL_OES_compressed_ETC1_RGB8_texture");
+    }
+    // PVRTC has the same software-decoded guarantee, and the format list above
+    // always carries the four matching formats.
+    bool has_pvrtc = false;
+    for (const std::string& name : out) {
+        if (name == "GL_IMG_texture_compression_pvrtc") {
+            has_pvrtc = true;
+            break;
+        }
+    }
+    if (!has_pvrtc) {
+        out.emplace_back("GL_IMG_texture_compression_pvrtc");
+    }
+    if (g_s3tc_textures.load(std::memory_order_relaxed)) {
+        out.emplace_back("GL_EXT_texture_compression_s3tc");
     }
     {
         const std::lock_guard lock(cache_mutex);
@@ -1776,11 +3150,6 @@ std::vector<std::string> AdvertisedExtensions() {
     }
     return out;
 }
-
-// Mechanical handlers, generated by tools/gen_gles.py from the NDK's own GLES
-// headers. Included inside the anonymous namespace so Gl<>/FloatArg stay
-// private to this file, and so the generated function gets internal linkage.
-#include "generated/guest_gles_auto.inc"
 
 // ---- uniform precision across the two stages -------------------------------
 //
@@ -1925,6 +3294,25 @@ std::string MatchPrecision(std::string source, const std::vector<UniformDecl>& d
 }
 
 }  // namespace
+
+void QueueHostGlError(unsigned error) {
+    if (g_gles_state == nullptr) {
+        return;
+    }
+    PushGlError(g_gles_state->pending_error, error);
+}
+
+void SetGuestS3tcTextures(bool declared) {
+    g_s3tc_textures.store(declared, std::memory_order_relaxed);
+}
+
+bool CurrentContextIsEs3() {
+    static const auto function = Gl<const unsigned char* (*)(unsigned int)>("glGetString");
+    const auto* version = function != nullptr
+                              ? reinterpret_cast<const char*>(function(0x1f02 /* GL_VERSION */))
+                              : nullptr;
+    return version != nullptr && std::strncmp(version, "OpenGL ES 3", 11) == 0;
+}
 
 // Runs after every link and costs one status query when it succeeded. When the
 // driver refused it and the attached shaders declare one uniform at different
@@ -2076,8 +3464,28 @@ void MatchUniformPrecision(unsigned int program, void (*link)(unsigned int)) {
     }
 }
 
+std::string MissingHostExtensionCalls() {
+    std::string missing;
+    for (const ExtensionCall& call : {
+             kGenerateMipmap, kBlendFuncSeparate, kBlendEquation, kBlendEquationSeparate,
+             kGenFramebuffers, kDeleteFramebuffers, kBindFramebuffer, kIsFramebuffer,
+             kCheckFramebufferStatus, kFramebufferTexture2D, kFramebufferRenderbuffer,
+             kGenRenderbuffers, kDeleteRenderbuffers, kBindRenderbuffer, kIsRenderbuffer,
+             kRenderbufferStorage, kGetFramebufferAttachmentParameteriv,
+             kGetRenderbufferParameteriv}) {
+        if (Gl1ExtensionSymbol(call.oes) == nullptr) {
+            missing += std::string(missing.empty() ? "" : ", ") + call.oes;
+        }
+        if (GlSymbol(call.core) == nullptr) {
+            missing += std::string(missing.empty() ? "" : ", ") + call.core;
+        }
+    }
+    return missing;
+}
+
 void RegisterGlesFunctions(HleRegistry& registry) {
     auto state = std::make_shared<GlesState>();
+    g_gles_state = state;
 
     // The mechanical entry points first. HleRegistry::Add replaces an existing
     // name, so the hand-written handlers below -- the ones whose pointers, 64-bit
@@ -2198,12 +3606,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // GL keeps the first error, so the older of the two is the answer.
         const unsigned int fresh = function();
         if (fresh != 0) {
-            unsigned int expected = 0;
-            state->pending_error.value.compare_exchange_strong(expected, fresh);
+            PushGlError(state->pending_error, fresh);
         }
-        call.Return(state->pending_error.value.exchange(0));
+        call.Return(TakeGlError(state->pending_error));
     });
     registry.Add("glGetIntegerv", [state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
         if (function == nullptr) {
             return;
@@ -2285,6 +3693,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetFloatv", [state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl<void (*)(unsigned int, float*)>("glGetFloatv");
         if (function == nullptr) {
             return;
@@ -2300,6 +3709,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), out);
     });
     registry.Add("glGetBooleanv", [state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned char*)>("glGetBooleanv");
         if (function == nullptr) {
@@ -2316,161 +3726,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), out);
     });
-    registry.Add("glGetShaderPrecisionFormat", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, int*, int*)>("glGetShaderPrecisionFormat");
-        if (function == nullptr) {
-            return;
-        }
-        int* range = call.Arg(2) != 0 ? reinterpret_cast<int*>(call.Mapped(call.Arg(2), 8)) : nullptr;
-        int* precision =
-            call.Arg(3) != 0 ? reinterpret_cast<int*>(call.Mapped(call.Arg(3), 4)) : nullptr;
-        if ((call.Arg(2) != 0 && range == nullptr) ||
-            (call.Arg(3) != 0 && precision == nullptr)) {
-            RejectBuffer("glGetShaderPrecisionFormat", call.Arg(2), 8);
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), range, precision);
-    });
 
     // ---- state -------------------------------------------------------------
 
-    registry.Add("glEnable", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glEnable");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glDisable", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glDisable");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glIsEnabled", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsEnabled");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glClear", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glClear");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glClearColor", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float, float, float, float)>("glClearColor");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3));
-        }
-    });
     // ES1 fixed-point twin of glClearColor. Untranslated it leaves the clear
     // colour at the context default, which is black.
-    registry.Add("glClearColorx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int, int, int)>("glClearColorx");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glClearDepthf", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float)>("glClearDepthf");
-        if (function != nullptr) function(FloatArg(call, 0));
-    });
-    registry.Add("glClearStencil", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int)>("glClearStencil");
-        if (function != nullptr) function(static_cast<int>(call.Arg(0)));
-    });
-    registry.Add("glDepthFunc", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glDepthFunc");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glDepthMask", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned char)>("glDepthMask");
-        if (function != nullptr) function(static_cast<unsigned char>(call.Arg(0)));
-    });
-    registry.Add("glDepthRangef", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float, float)>("glDepthRangef");
-        if (function != nullptr) function(FloatArg(call, 0), FloatArg(call, 1));
-    });
-    registry.Add("glColorMask", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned char, unsigned char, unsigned char, unsigned char)>("glColorMask");
-        if (function != nullptr) {
-            function(static_cast<unsigned char>(call.Arg(0)),
-                     static_cast<unsigned char>(call.Arg(1)),
-                     static_cast<unsigned char>(call.Arg(2)),
-                     static_cast<unsigned char>(call.Arg(3)));
-        }
-    });
-    registry.Add("glViewport", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, int, int, int)>("glViewport");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glScissor", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, int, int, int)>("glScissor");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glBlendFunc", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int, unsigned int)>("glBlendFunc");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
-    registry.Add("glBlendFuncSeparate", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>(
-                "glBlendFuncSeparate");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), call.Arg(2), call.Arg(3));
-        }
-    });
-    registry.Add("glBlendEquation", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glBlendEquation");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glBlendEquationSeparate", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glBlendEquationSeparate");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
-    registry.Add("glBlendColor", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float, float, float, float)>("glBlendColor");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3));
-        }
-    });
-    registry.Add("glCullFace", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glCullFace");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glFrontFace", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glFrontFace");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glLogicOp", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int)>("glLogicOp");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glLineWidth", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float)>("glLineWidth");
-        if (function != nullptr) function(FloatArg(call, 0));
-    });
-    registry.Add("glLineWidthx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int)>("glLineWidthx");
-        if (function != nullptr) function(static_cast<int>(call.Arg(0)));
-    });
-    registry.Add("glPolygonOffset", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float, float)>("glPolygonOffset");
-        if (function != nullptr) function(FloatArg(call, 0), FloatArg(call, 1));
-    });
-    registry.Add("glPolygonOffsetx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int)>("glPolygonOffsetx");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)));
-        }
-    });
-    registry.Add("glHint", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int, unsigned int)>("glHint");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
     registry.Add("glPixelStorei", [state](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int, int)>("glPixelStorei");
         if (function != nullptr) {
@@ -2528,56 +3788,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
 
-    registry.Add("glSampleCoverage", [](HleCall& call) {
-        static const auto function = Gl<void (*)(float, unsigned char)>("glSampleCoverage");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), static_cast<unsigned char>(call.Arg(1)));
-        }
-    });
-    registry.Add("glSampleCoveragex", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, unsigned char)>("glSampleCoveragex");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<unsigned char>(call.Arg(1)));
-        }
-    });
-    registry.Add("glStencilFunc", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, unsigned int)>("glStencilFunc");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2));
-        }
-    });
-    registry.Add("glStencilFuncSeparate", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, int, unsigned int)>("glStencilFuncSeparate");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)), call.Arg(3));
-        }
-    });
-    registry.Add("glStencilMask", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glStencilMask");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glStencilMaskSeparate", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glStencilMaskSeparate");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
-    registry.Add("glStencilOp", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int)>("glStencilOp");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1), call.Arg(2));
-    });
-    registry.Add("glStencilOpSeparate", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>(
-                "glStencilOpSeparate");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), call.Arg(2), call.Arg(3));
-        }
-    });
 
     registry.Add("glGenBuffers", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl<void (*)(int, unsigned int*)>("glGenBuffers");
         if (function == nullptr) {
             return;
@@ -2594,6 +3807,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(count, static_cast<unsigned int*>(out.bytes));
     });
     registry.Add("glDeleteBuffers", [&registry, state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl<void (*)(int, const unsigned int*)>("glDeleteBuffers");
         if (function == nullptr) {
             return;
@@ -2609,29 +3823,21 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         std::vector<std::uint32_t> released;
         if (names.bytes != nullptr) {
-            // Deleting a buffer resets every binding to it in this context (ES 2.0
-            // section 2.9), and a range still mapped from it has nowhere to go.
-            // Stale tracking would turn a guest address into a buffer offset or an
-            // offset into a host pointer, and a buffer that reuses the name would
-            // inherit the old mapping and index bounds.
+            // A range still mapped from a deleted buffer has nowhere to go, and a
+            // buffer that reuses the name would inherit it and the index bounds.
             const auto* values = reinterpret_cast<const unsigned int*>(names.bytes);
             const std::lock_guard lock(state->mutex);
+            const std::uint32_t group = ShareGroup(*state);
             for (int i = 0; i < count; ++i) {
-                const unsigned int name = values[i];
-                if (name == 0) {
+                if (values[i] == 0) {
                     continue;  // the driver ignores it, and it is what unbound means
                 }
-                // Only existing keys are assigned, so the iteration stays valid.
-                for (const auto& [target, bound] : state->bindings) {
-                    if (bound == name) {
-                        SetTrackedBinding(*state, target, 0);
-                    }
-                }
+                const std::uint64_t name = BufferKey(group, values[i]);
                 if (const auto found = state->mappings.find(name); found != state->mappings.end()) {
                     released.push_back(found->second.cell);
                     state->mappings.erase(found);
                 }
-                state->index_max.erase(name);
+                state->element_data.erase(name);
             }
         }
         function(count, static_cast<const unsigned int*>(names.bytes));
@@ -2644,32 +3850,18 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     registry.Add("glBindBuffer", [state](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int)>("glBindBuffer");
-        static const auto get_integer = Gl<void (*)(unsigned int, int*)>("glGetIntegerv");
         if (function == nullptr) {
             return;
         }
-        const unsigned int target = call.Arg(0);
-        function(target, call.Arg(1));
-        // The tracking holds what the driver bound, not what was asked: a refused
-        // bind keeps the old binding, and a stale one would turn a guest address
-        // into a buffer offset or an offset into a host pointer. The read-back
-        // stays -1 when the context lacks the target or there is no context; a
-        // name of 2^31 or more reads back negative, so only -1 means unwritten.
-        const unsigned int query = BufferBindingQuery(target);
-        int bound = -1;
-        if (query != 0 && get_integer != nullptr) {
-            get_integer(query, &bound);
+        function(call.Arg(0), call.Arg(1));
+        if (BufferTargetMayWrite(call.Arg(0))) {
+            InvalidateTrackedBuffer(state, call.Arg(1));
         }
-        if (bound == -1) {
-            return;
-        }
-        const std::lock_guard lock(state->mutex);
-        SetTrackedBinding(*state, target, static_cast<std::uint32_t>(bound));
     });
     // The offset and size are GLintptr and GLsizeiptr: 32-bit and signed on the
     // guest, widened with their sign so the driver checks exactly what was passed.
     // No guest memory is involved.
-    registry.Add("glBindBufferRange", [](HleCall& call) {
+    registry.Add("glBindBufferRange", [state](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, unsigned int, std::intptr_t, std::ptrdiff_t)>(
                 "glBindBufferRange");
@@ -2678,6 +3870,43 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), call.Arg(1), call.Arg(2), static_cast<std::int32_t>(call.Arg(3)),
                  static_cast<std::int32_t>(call.Arg(4)));
+        if (BufferTargetMayWrite(call.Arg(0))) {
+            InvalidateTrackedBuffer(state, call.Arg(2));
+        }
+    });
+    registry.Add("glBindBufferBase", [state](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, unsigned int)>("glBindBufferBase");
+        if (function == nullptr) {
+            return;
+        }
+        function(call.Arg(0), call.Arg(1), call.Arg(2));
+        if (BufferTargetMayWrite(call.Arg(0))) {
+            InvalidateTrackedBuffer(state, call.Arg(2));
+        }
+    });
+    registry.Add("glBufferStorageEXT", [&registry, state](HleCall& call) {
+        static const auto function = GlExtension<void (*)(
+            unsigned int, std::ptrdiff_t, const void*, unsigned int)>("glBufferStorageEXT");
+        if (function == nullptr) {
+            return;
+        }
+        const std::ptrdiff_t size = static_cast<std::int32_t>(call.Arg(1));
+        if (size < 0) {
+            return;
+        }
+        if (call.Arg(2) != 0) {
+            StagedRead staged(registry, call, call.Arg(2), static_cast<std::size_t>(size));
+            if (!staged.ok()) {
+                RejectBuffer("glBufferStorageEXT", call.Arg(2),
+                             static_cast<std::size_t>(size));
+                return;
+            }
+            function(call.Arg(0), size, staged.bytes(), call.Arg(3));
+        } else {
+            function(call.Arg(0), size, nullptr, call.Arg(3));
+        }
+        InvalidateBoundBuffer(state, call.Arg(0));
     });
     registry.Add("glBufferData", [&registry, state](HleCall& call) {
         static const auto function =
@@ -2692,21 +3921,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         // `data` is a pointer to the new contents (or null), never an offset.
         // Null is a legal size-only allocation and must stay null instead of
         // being turned into a zero-filled staging block.
-        void* data = nullptr;
-        if (call.Arg(2) != 0) {
-            StagedRead staged(registry, call, call.Arg(2), static_cast<std::size_t>(size));
-            if (!staged.ok()) {
-                RejectBuffer("glBufferData", call.Arg(2), static_cast<std::size_t>(size));
-                return;
-            }
-            data = staged.bytes();
-            function(call.Arg(0), size, data, call.Arg(3));
-            UpdateIndexMax(state, call.Arg(0), static_cast<std::size_t>(size), true,
-                           static_cast<const std::byte*>(data));
+        StagedRead staged(registry, call, call.Arg(2), static_cast<std::size_t>(size));
+        if (!staged.ok()) {
+            RejectBuffer("glBufferData", call.Arg(2), static_cast<std::size_t>(size));
             return;
         }
-        function(call.Arg(0), size, nullptr, call.Arg(3));
-        UpdateIndexMax(state, call.Arg(0), static_cast<std::size_t>(size), true, nullptr);
+        function(call.Arg(0), size, staged.bytes(), call.Arg(3));
+        UpdateBufferShadow(state, call.Arg(0), 0, static_cast<std::size_t>(size), true,
+                           static_cast<const std::byte*>(staged.bytes()),
+                           call.Arg(2) != 0);
     });
     registry.Add("glBufferSubData", [&registry, state](HleCall& call) {
         static const auto function =
@@ -2726,10 +3949,13 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         function(call.Arg(0), offset, size, staged.bytes());
-        UpdateIndexMax(state, call.Arg(0), static_cast<std::size_t>(size), false,
-                       static_cast<const std::byte*>(staged.bytes()));
+        UpdateBufferShadow(state, call.Arg(0), static_cast<std::size_t>(offset),
+                           static_cast<std::size_t>(size), false,
+                           static_cast<const std::byte*>(staged.bytes()),
+                           call.Arg(3) != 0);
     });
     registry.Add("glGetBufferParameteriv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int*)>("glGetBufferParameteriv");
         if (function == nullptr) {
@@ -2742,62 +3968,102 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), call.Arg(1), out);
     });
-    // glMapBufferRange hands the guest a pointer into the driver's buffer. That
-    // memory is host memory the guest cannot address, so the range is mapped
-    // through a staging cell instead: filled from the driver when the guest asked
-    // for the old contents, uploaded back on unmap. Answering null here lost
-    // everything an engine wrote through the pointer -- dynamic geometry never
-    // reached the GPU while every call counter looked healthy.
-    registry.Add("glMapBufferRange", [&registry, state](HleCall& call) {
-        const unsigned int target = call.Arg(0);
-        const std::int64_t offset = static_cast<std::int32_t>(call.Arg(1));
-        const std::int64_t length = static_cast<std::int32_t>(call.Arg(2));
-        const unsigned int access = call.Arg(3);
-        if (offset < 0 || length <= 0 ||
-            static_cast<std::uint64_t>(offset) + static_cast<std::uint64_t>(length) >
-                0x7fffffffull ||
-            length > static_cast<std::int64_t>(kMaxStagedBytes)) {
-            call.Return(0);
-            return;
+    const auto map_buffer = [&registry, state](unsigned int target, std::intptr_t offset,
+                                               std::intptr_t length, bool keep, bool writable,
+                                               bool explicit_flush) {
+        if (offset < 0 || length <= 0) {
+            PushGlError(state->pending_error, 0x0501u /* GL_INVALID_VALUE */);
+            return 0u;
+        }
+        if (BufferBindingQuery(target) == 0) {
+            PushGlError(state->pending_error, 0x0500u /* GL_INVALID_ENUM */);
+            return 0u;
+        }
+        const std::uint32_t owner = BoundBuffer(target);
+        if (owner == 0) {
+            PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+            return 0u;
+        }
+        static const auto get_buffer_parameter =
+            Gl<void (*)(unsigned int, unsigned int, int*)>("glGetBufferParameteriv");
+        if (get_buffer_parameter == nullptr) {
+            PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+            return 0u;
+        }
+        int buffer_size = 0;
+        StashHostError(state->pending_error);
+        get_buffer_parameter(target, 0x8764 /* GL_BUFFER_SIZE */, &buffer_size);
+        if (StashHostError(state->pending_error)) {
+            return 0u;
+        }
+        if (buffer_size <= 0 || offset > buffer_size || length > buffer_size - offset) {
+            PushGlError(state->pending_error, 0x0501u /* GL_INVALID_VALUE */);
+            return 0u;
+        }
+        if (length > static_cast<std::int64_t>(kMaxStagedBytes)) {
+            PushGlError(state->pending_error, 0x0505u /* GL_OUT_OF_MEMORY */);
+            return 0u;
+        }
+        std::uint64_t key = 0;
+        {
+            const std::lock_guard lock(state->mutex);
+            key = BufferKey(ShareGroup(*state), owner);
+            const auto found = state->mappings.find(key);
+            if (found != state->mappings.end() && found->second.cell != 0) {
+                PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+                return 0u;
+            }
         }
         const std::uint32_t cell = registry.AllocateData(static_cast<std::uint32_t>(length));
         if (cell == 0) {
-            call.Return(0);
-            return;
+            PushGlError(state->pending_error, 0x0505u /* GL_OUT_OF_MEMORY */);
+            return 0u;
         }
         auto* staging = static_cast<std::byte*>(registry.Arena().Ptr(cell));
         if (staging == nullptr) {
             registry.ReleaseData(cell);
-            call.Return(0);
-            return;
+            PushGlError(state->pending_error, 0x0505u /* GL_OUT_OF_MEMORY */);
+            return 0u;
         }
-        std::memset(staging, 0, static_cast<std::size_t>(length));
-        if ((access & 0x0001u) != 0) {  // GL_MAP_READ_BIT
-            ReadBackRange(target, static_cast<std::intptr_t>(offset),
-                          static_cast<std::intptr_t>(length), staging);
+        if (keep) {
+            if (!ReadBackRange(state->pending_error, target, offset, length, staging)) {
+                registry.ReleaseData(cell);
+                return 0u;
+            }
+        } else {
+            std::memset(staging, 0, static_cast<std::size_t>(length));
         }
-        std::uint32_t replaced = 0;
+        bool duplicate = false;
         {
             const std::lock_guard lock(state->mutex);
-            const std::uint32_t owner = TrackedBinding(*state, target);
-            GlesState::Mapping& mapping = state->mappings[owner];
-            replaced = mapping.cell;
-            mapping.cell = cell;
-            mapping.offset = static_cast<std::intptr_t>(offset);
-            mapping.length = static_cast<std::intptr_t>(length);
-            mapping.buffer = owner;
-            mapping.target = target;
-            mapping.writable = (access & 0x0002u) != 0;  // GL_MAP_WRITE_BIT
+            GlesState::Mapping& mapping = state->mappings[key];
+            if (mapping.cell != 0) {
+                duplicate = true;
+            } else {
+                mapping.cell = cell;
+                mapping.offset = offset;
+                mapping.length = length;
+                mapping.buffer = owner;
+                mapping.target = target;
+                mapping.writable = writable;
+                mapping.explicit_flush = explicit_flush;
+                mapping.key = key;
+            }
         }
-        if (replaced != 0) {
-            registry.ReleaseData(replaced);
+        if (duplicate) {
+            registry.ReleaseData(cell);
+            PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+            return 0u;
         }
-        call.Return(cell);
-    });
-    registry.Add("glUnmapBuffer", [&registry, state](HleCall& call) {
-        const unsigned int target = call.Arg(0);
+        return cell;
+    };
+    const auto unmap_buffer = [&registry, state](unsigned int target) {
+        if (BufferBindingQuery(target) == 0) {
+            PushGlError(state->pending_error, 0x0500u /* GL_INVALID_ENUM */);
+            return 0;
+        }
         GlesState::Mapping mapping;
-        unsigned int owner = 0;
+        std::uint64_t owner = 0;
         bool mapped = false;
         {
             const std::lock_guard lock(state->mutex);
@@ -2807,201 +4073,316 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             }
         }
         if (!mapped || mapping.cell == 0) {
-            call.Return(0);  // the driver answers GL_FALSE for an unmapped target
-            return;
+            return 0;  // the driver answers GL_FALSE for an unmapped target
         }
-        if (mapping.writable) {
-            UploadMappedRange(registry, *state, target, mapping, 0, mapping.length);
+        if (mapping.writable && !mapping.explicit_flush) {
+            UploadMappedRange(registry, state, target, mapping, 0, mapping.length);
         }
         registry.ReleaseData(mapping.cell);
-        call.Return(1);  // GL_TRUE
+        return 1;  // GL_TRUE
+    };
+    // glMapBufferRange and glMapBufferOES hand the guest a pointer into a staging
+    // cell: filled with the old buffer contents unless invalidated, uploaded on unmap.
+    const auto map_buffer_range = [state, map_buffer](HleCall& call) {
+        const unsigned int target = call.Arg(0);
+        const std::intptr_t offset = static_cast<std::int32_t>(call.Arg(1));
+        const std::intptr_t length = static_cast<std::int32_t>(call.Arg(2));
+        const unsigned int access = call.Arg(3);
+        if (!ValidateMapBufferAccess(state->pending_error, access)) {
+            call.Return(0);
+            return;
+        }
+        const bool writable = (access & 0x0002u) != 0;
+        const bool keep = (access & 0x000cu) == 0;
+        const bool explicit_flush = (access & 0x0010u) != 0;
+        // UNSYNCHRONIZED is accepted but still uses staged readback; see docs/results.md.
+        call.Return(map_buffer(target, offset, length, keep, writable, explicit_flush));
+    };
+    registry.Add("glMapBufferRange", map_buffer_range);
+    registry.Add("glMapBufferRangeEXT", map_buffer_range);
+    registry.Add("glUnmapBuffer", [unmap_buffer](HleCall& call) {
+        call.Return(unmap_buffer(call.Arg(0)));
     });
-    registry.Add("glFlushMappedBufferRange", [&registry, state](HleCall& call) {
+    // GL_OES_mapbuffer is the ES 2.0 spelling Unity uses whenever the driver
+    // advertises it. The generated entry point skipped the pointer return and
+    // answered zero, so every mapped geometry or texture update silently became
+    // a no-op: characters stayed in bind pose and textures never changed.
+    registry.Add("glMapBufferOES", [state, map_buffer](HleCall& call) {
+        const unsigned int target = call.Arg(0);
+        const unsigned int access = call.Arg(1);
+        constexpr unsigned int kReadOnlyOes = 0x88b8;   // GL_READ_ONLY_OES
+        constexpr unsigned int kWriteOnlyOes = 0x88b9;  // GL_WRITE_ONLY_OES
+        constexpr unsigned int kReadWriteOes = 0x88ba;  // GL_READ_WRITE_OES
+        if (access != kReadOnlyOes && access != kWriteOnlyOes && access != kReadWriteOes) {
+            PushGlError(state->pending_error, 0x0500u /* GL_INVALID_ENUM */);
+            call.Return(0);
+            return;
+        }
+        static const auto get_buffer_parameter =
+            Gl<void (*)(unsigned int, unsigned int, int*)>("glGetBufferParameteriv");
+        if (get_buffer_parameter == nullptr) {
+            PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+            call.Return(0);
+            return;
+        }
+        int size = 0;
+        StashHostError(state->pending_error);
+        get_buffer_parameter(target, 0x8764 /* GL_BUFFER_SIZE */, &size);
+        if (StashHostError(state->pending_error)) {
+            call.Return(0);
+            return;
+        }
+        if (size <= 0) {
+            PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+            call.Return(0);
+            return;
+        }
+        const bool writable = access != kReadOnlyOes;
+        call.Return(map_buffer(target, 0, size, true, writable, false));
+    });
+    registry.Add("glUnmapBufferOES", [unmap_buffer](HleCall& call) {
+        call.Return(unmap_buffer(call.Arg(0)));
+    });
+    const auto flush_mapped_range = [&registry, state](HleCall& call) {
         const unsigned int target = call.Arg(0);
         const std::intptr_t offset = static_cast<std::int32_t>(call.Arg(1));
         const std::intptr_t length = static_cast<std::int32_t>(call.Arg(2));
         if (offset < 0 || length <= 0) {
+            PushGlError(state->pending_error, 0x0501u /* GL_INVALID_VALUE */);
+            return;
+        }
+        if (BufferBindingQuery(target) == 0) {
+            PushGlError(state->pending_error, 0x0500u /* GL_INVALID_ENUM */);
             return;
         }
         GlesState::Mapping mapping;
-        unsigned int owner = 0;
+        std::uint64_t owner = 0;
         bool mapped = false;
         {
             const std::lock_guard lock(state->mutex);
             mapped = FindMapping(*state, target, &mapping, &owner);
         }
-        if (!mapped) {
+        if (!mapped || mapping.cell == 0 || !mapping.writable || !mapping.explicit_flush) {
+            PushGlError(state->pending_error, 0x0502u /* GL_INVALID_OPERATION */);
+            return;
+        }
+        if (offset > mapping.length || length > mapping.length - offset) {
+            PushGlError(state->pending_error, 0x0501u /* GL_INVALID_VALUE */);
             return;
         }
         // A flushed range has to reach the driver now: an engine that streams
-        // geometry maps once, writes, flushes and draws every frame, and only
-        // unmaps when the buffer is recycled. Waiting for the unmap left the
-        // driver reading the buffer's previous contents, so every dynamic draw
-        // came out of zeroed vertices with nothing in the log to show it.
-        UploadMappedRange(registry, *state, target, mapping, offset, length);
-    });
+        // geometry maps once, writes, flushes and draws every frame.
+        UploadMappedRange(registry, state, target, mapping, offset, length);
+    };
+    registry.Add("glFlushMappedBufferRange", flush_mapped_range);
+    registry.Add("glFlushMappedBufferRangeEXT", flush_mapped_range);
 
-    // ---- GL_OES_framebuffer_object (GLES 1.x extension) -------------------
-    // These names must go through libGLESv1_CM.so: the guest can be running an
-    // ES 1.x context, where the OES extension is the API and the GLES 2.0 core
-    // entry points are not a valid substitute. Keep the same guest-buffer
-    // checks as the core handlers above before passing pointers to the driver.
-    registry.Add("glGenFramebuffersOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(int, unsigned int*)>("glGenFramebuffersOES");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer out = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glGenFramebuffersOES", call.Arg(1), out, length, count)) {
-            return;
-        }
-        function(count, static_cast<unsigned int*>(out.bytes));
-    });
-    registry.Add("glDeleteFramebuffersOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(int, const unsigned int*)>("glDeleteFramebuffersOES");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer names = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glDeleteFramebuffersOES", call.Arg(1), names, length, count)) {
-            return;
-        }
-        function(count, static_cast<const unsigned int*>(names.bytes));
-    });
-    registry.Add("glBindFramebufferOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int)>("glBindFramebufferOES");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-	});
-    registry.Add("glIsFramebufferOES", [](HleCall& call) {
-        static const auto function = Gl1<unsigned char (*)(unsigned int)>("glIsFramebufferOES");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glCheckFramebufferStatusOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<unsigned int (*)(unsigned int)>("glCheckFramebufferStatusOES");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glFramebufferTexture2DOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, unsigned int, unsigned int, int)>(
-                "glFramebufferTexture2DOES");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), call.Arg(2), call.Arg(3),
-                     static_cast<int>(call.Arg(4)));
-        }
-    });
-    registry.Add("glFramebufferRenderbufferOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>(
-                "glFramebufferRenderbufferOES");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), call.Arg(2), call.Arg(3));
-        }
-    });
-    registry.Add("glGenRenderbuffersOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(int, unsigned int*)>("glGenRenderbuffersOES");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer out = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glGenRenderbuffersOES", call.Arg(1), out, length, count)) {
-            return;
-        }
-        function(count, static_cast<unsigned int*>(out.bytes));
-    });
-    registry.Add("glDeleteRenderbuffersOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(int, const unsigned int*)>("glDeleteRenderbuffersOES");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer names = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glDeleteRenderbuffersOES", call.Arg(1), names, length, count)) {
-            return;
-        }
-        function(count, static_cast<const unsigned int*>(names.bytes));
-    });
-    registry.Add("glBindRenderbufferOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int)>("glBindRenderbufferOES");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
-    registry.Add("glIsRenderbufferOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<unsigned char (*)(unsigned int)>("glIsRenderbufferOES");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glRenderbufferStorageOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, int, int)>("glRenderbufferStorageOES");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)),
-                     static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glGetFramebufferAttachmentParameterivOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, unsigned int, int*)>(
-                "glGetFramebufferAttachmentParameterivOES");
-        if (function == nullptr) {
-            return;
-        }
-        int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(3), sizeof(int)));
-        if (out == nullptr) {
-            RejectBuffer("glGetFramebufferAttachmentParameterivOES", call.Arg(3), sizeof(int));
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), call.Arg(2), out);
-    });
-    registry.Add("glGetRenderbufferParameterivOES", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, int*)>("glGetRenderbufferParameterivOES");
-        if (function == nullptr) {
-            return;
-        }
-        int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(2), sizeof(int)));
-        if (out == nullptr) {
-            RejectBuffer("glGetRenderbufferParameterivOES", call.Arg(2), sizeof(int));
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), out);
-    });
+    // ---- GL_OES_framebuffer_object and its core GLES 2.0 names -------------
+    // The same operation has an OES name in a 1.x context and a core name in
+    // later ones; HostExtension picks the entry point that context actually has.
+    for (const char* name : {"glGenFramebuffersOES", "glGenFramebuffers"}) {
+        registry.Add(name, [state, name](HleCall& call) {
+            const GuestArena::ReadLease call_lock = call.LockForRead();
+            static const HostExtension<void (*)(int, unsigned int*)> function(
+                kGenFramebuffers);
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length =
+                static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer out = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), out, length, count)) {
+                return;
+            }
+            function(state->pending_error, count, static_cast<unsigned int*>(out.bytes));
+        });
+    }
+    for (const char* name : {"glDeleteFramebuffersOES", "glDeleteFramebuffers"}) {
+        registry.Add(name, [state, name](HleCall& call) {
+            const GuestArena::ReadLease call_lock = call.LockForRead();
+            static const HostExtension<void (*)(int, const unsigned int*)> function(
+                kDeleteFramebuffers);
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length =
+                static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer names = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), names, length, count)) {
+                return;
+            }
+            function(state->pending_error, count,
+                     static_cast<const unsigned int*>(names.bytes));
+        });
+    }
+    for (const char* name : {"glBindFramebufferOES", "glBindFramebuffer"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int)> function(
+                kBindFramebuffer);
+            // The window may be an offscreen frame the container interposes.
+            function(state->pending_error, call.Arg(0), image::FramebufferFor(call.Arg(1)));
+        });
+    }
+    for (const char* name : {"glIsFramebufferOES", "glIsFramebuffer"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<unsigned char (*)(unsigned int)> function(
+                kIsFramebuffer);
+            call.Return(function(state->pending_error, call.Arg(0)));
+        });
+    }
+    for (const char* name :
+         {"glCheckFramebufferStatusOES", "glCheckFramebufferStatus"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<unsigned int (*)(unsigned int)> function(
+                kCheckFramebufferStatus);
+            call.Return(function(state->pending_error, call.Arg(0)));
+        });
+    }
+    for (const char* name : {"glFramebufferTexture2DOES", "glFramebufferTexture2D"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int, unsigned int,
+                                                unsigned int, int)>
+                function(kFramebufferTexture2D);
+            function(state->pending_error, call.Arg(0), call.Arg(1), call.Arg(2),
+                     call.Arg(3), static_cast<int>(call.Arg(4)));
+        });
+    }
+    for (const char* name :
+         {"glFramebufferRenderbufferOES", "glFramebufferRenderbuffer"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int, unsigned int,
+                                                unsigned int)>
+                function(kFramebufferRenderbuffer);
+            function(state->pending_error, call.Arg(0), call.Arg(1), call.Arg(2),
+                     call.Arg(3));
+        });
+    }
+    for (const char* name : {"glGenRenderbuffersOES", "glGenRenderbuffers"}) {
+        registry.Add(name, [state, name](HleCall& call) {
+            const GuestArena::ReadLease call_lock = call.LockForRead();
+            static const HostExtension<void (*)(int, unsigned int*)> function(
+                kGenRenderbuffers);
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length =
+                static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer out = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), out, length, count)) {
+                return;
+            }
+            function(state->pending_error, count, static_cast<unsigned int*>(out.bytes));
+        });
+    }
+    for (const char* name : {"glDeleteRenderbuffersOES", "glDeleteRenderbuffers"}) {
+        registry.Add(name, [state, name](HleCall& call) {
+            const GuestArena::ReadLease call_lock = call.LockForRead();
+            static const HostExtension<void (*)(int, const unsigned int*)> function(
+                kDeleteRenderbuffers);
+            const int count = static_cast<int>(call.Arg(0));
+            if (count < 0 || count > 65536) {
+                return;
+            }
+            const std::size_t length =
+                static_cast<std::size_t>(count) * sizeof(unsigned int);
+            const Buffer names = GuestBuffer(call, call.Arg(1), length);
+            if (!RequireArray(name, call.Arg(1), names, length, count)) {
+                return;
+            }
+            function(state->pending_error, count,
+                     static_cast<const unsigned int*>(names.bytes));
+        });
+    }
+    for (const char* name : {"glBindRenderbufferOES", "glBindRenderbuffer"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int)> function(
+                kBindRenderbuffer);
+            function(state->pending_error, call.Arg(0), call.Arg(1));
+        });
+    }
+    for (const char* name : {"glIsRenderbufferOES", "glIsRenderbuffer"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<unsigned char (*)(unsigned int)> function(
+                kIsRenderbuffer);
+            call.Return(function(state->pending_error, call.Arg(0)));
+        });
+    }
+    for (const char* name : {"glRenderbufferStorageOES", "glRenderbufferStorage"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int, int, int)>
+                function(kRenderbufferStorage);
+            function(state->pending_error, call.Arg(0), call.Arg(1),
+                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
+        });
+    }
+    for (const char* name : {"glGetFramebufferAttachmentParameterivOES",
+                             "glGetFramebufferAttachmentParameteriv"}) {
+        registry.Add(name, [state, name](HleCall& call) {
+            const GuestArena::ReadLease call_lock = call.LockForRead();
+            static const HostExtension<void (*)(unsigned int, unsigned int, unsigned int,
+                                                int*)>
+                function(kGetFramebufferAttachmentParameteriv);
+            int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(3), sizeof(int)));
+            if (out == nullptr) {
+                RejectBuffer(name, call.Arg(3), sizeof(int));
+                return;
+            }
+            function(state->pending_error, call.Arg(0), call.Arg(1), call.Arg(2), out);
+        });
+    }
+    for (const char* name :
+         {"glGetRenderbufferParameterivOES", "glGetRenderbufferParameteriv"}) {
+        registry.Add(name, [state, name](HleCall& call) {
+            const GuestArena::ReadLease call_lock = call.LockForRead();
+            static const HostExtension<void (*)(unsigned int, unsigned int, int*)> function(
+                kGetRenderbufferParameteriv);
+            int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(2), sizeof(int)));
+            if (out == nullptr) {
+                RejectBuffer(name, call.Arg(2), sizeof(int));
+                return;
+            }
+            function(state->pending_error, call.Arg(0), call.Arg(1), out);
+        });
+    }
+    for (const char* name : {"glGenerateMipmapOES", "glGenerateMipmap"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int)> function(kGenerateMipmap);
+            function(state->pending_error, call.Arg(0));
+        });
+    }
 
-    registry.Add("glIsBuffer", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsBuffer");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
+    // Blend state beyond glBlendFunc is an extension on GLES 1.x, so its names
+    // differ from the ES 2 ones.
+    for (const char* name : {"glBlendFuncSeparateOES", "glBlendFuncSeparate"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int, unsigned int,
+                                                unsigned int)>
+                function(kBlendFuncSeparate);
+            function(state->pending_error, call.Arg(0), call.Arg(1), call.Arg(2),
+                     call.Arg(3));
+        });
+    }
+    for (const char* name : {"glBlendEquationOES", "glBlendEquation"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int)> function(kBlendEquation);
+            function(state->pending_error, call.Arg(0));
+        });
+    }
+    for (const char* name :
+         {"glBlendEquationSeparateOES", "glBlendEquationSeparate"}) {
+        registry.Add(name, [state](HleCall& call) {
+            static const HostExtension<void (*)(unsigned int, unsigned int)> function(
+                kBlendEquationSeparate);
+            function(state->pending_error, call.Arg(0), call.Arg(1));
+        });
+    }
+
 
     // ---- shaders and programs ---------------------------------------------
 
-    registry.Add("glCreateShader", [](HleCall& call) {
-        static const auto function = Gl<unsigned int (*)(unsigned int)>("glCreateShader");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
     registry.Add("glCreateProgram", [](HleCall& call) {
         static const auto function = Gl<unsigned int (*)(void)>("glCreateProgram");
         const unsigned int program = function != nullptr ? function() : 0;
@@ -3016,14 +4397,26 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         call.Return(program);
     });
+    // The driver is handed one contiguous copy of the source. A guest may split
+    // its shader into any number of strings, and a call dropped on an arbitrary
+    // count limit leaves the driver with no text at all: the compile then fails
+    // with an empty info log and a zero source length, which reads like a driver
+    // verdict instead of a call that never reached it.
     registry.Add("glShaderSource", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, const char* const*, const int*)>("glShaderSource");
         if (function == nullptr) {
             return;
         }
         const int count = static_cast<int>(call.Arg(1));
-        if (count <= 0 || count > 64) {
+        if (count <= 0 || count > 4096) {
+            static std::atomic<unsigned> dropped{0};
+            if (dropped.fetch_add(1, std::memory_order_relaxed) < 8) {
+                ARMBAT_LOG_WARN("Armbat",
+                                    "gles: glShaderSource shader=%u dropped, count=%d",
+                                    call.Arg(0), count);
+            }
             return;
         }
         std::vector<std::uint32_t> pointers(static_cast<std::size_t>(count), 0);
@@ -3040,37 +4433,51 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         // The sources are copied so the driver never scans guest memory looking
         // for a terminator it was not promised.
-        std::vector<std::string> copies(static_cast<std::size_t>(count));
-        std::vector<const char*> strings(static_cast<std::size_t>(count), nullptr);
-        std::vector<int> sizes(static_cast<std::size_t>(count), 0);
+        std::string source;
         for (int i = 0; i < count; ++i) {
-            if (pointers[static_cast<std::size_t>(i)] == 0) {
+            const std::uint32_t pointer = pointers[static_cast<std::size_t>(i)];
+            if (pointer == 0) {
                 continue;
             }
             if (lengths[static_cast<std::size_t>(i)] < 0) {
                 std::string text;
-                if (!call.ReadCString(pointers[static_cast<std::size_t>(i)], text, 1u << 20)) {
-                    RejectBuffer("glShaderSource", pointers[static_cast<std::size_t>(i)], 1);
+                if (!call.ReadCString(pointer, text, 1u << 20)) {
+                    RejectBuffer("glShaderSource", pointer, 1);
                     return;
                 }
-                copies[static_cast<std::size_t>(i)] = std::move(text);
+                source += text;
             } else {
                 const std::size_t length =
                     static_cast<std::size_t>(lengths[static_cast<std::size_t>(i)]);
-                const std::byte* source =
-                    call.Mapped(pointers[static_cast<std::size_t>(i)], length);
-                if (source == nullptr) {
-                    RejectBuffer("glShaderSource", pointers[static_cast<std::size_t>(i)], length);
+                const std::byte* text = call.Mapped(pointer, length);
+                if (text == nullptr) {
+                    RejectBuffer("glShaderSource", pointer, length);
                     return;
                 }
-                copies[static_cast<std::size_t>(i)].assign(
-                    reinterpret_cast<const char*>(source), length);
+                source.append(reinterpret_cast<const char*>(text), length);
             }
-            strings[static_cast<std::size_t>(i)] = copies[static_cast<std::size_t>(i)].data();
-            sizes[static_cast<std::size_t>(i)] =
-                static_cast<int>(copies[static_cast<std::size_t>(i)].size());
         }
-        function(call.Arg(0), count, strings.data(), sizes.data());
+        static std::atomic<unsigned> traced{0};
+        if (source.empty() && traced.fetch_add(1, std::memory_order_relaxed) < 8) {
+            ARMBAT_LOG_WARN("Armbat",
+                                "gles: glShaderSource shader=%u got an empty source, count=%d",
+                                call.Arg(0), count);
+        }
+        if (!DriverHasExtension("GL_EXT_frag_depth")) {
+            std::string rewritten = IgnoreFragmentDepth(source);
+            if (rewritten != source) {
+                static std::atomic<unsigned> reported{0};
+                if (reported.fetch_add(1, std::memory_order_relaxed) < 4) {
+                    ARMBAT_LOG_INFO(
+                        "Armbat",
+                        "gles: ignored GL_EXT_frag_depth depth writes for shader %u",
+                        call.Arg(0));
+                }
+                source = std::move(rewritten);
+            }
+        }
+        const char* text = source.c_str();
+        function(call.Arg(0), 1, &text, nullptr);
     });
     registry.Add("glCompileShader", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glCompileShader");
@@ -3107,11 +4514,29 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         ARMBAT_LOG_WARN("Armbat", "gles: compile failed shader=%u type=0x%x: %s", call.Arg(0), type,
                         text);
     });
-    registry.Add("glReleaseShaderCompiler", [](HleCall&) {
-        static const auto function = Gl<void (*)(void)>("glReleaseShaderCompiler");
-        if (function != nullptr) function();
-    });
+    // ---- debug annotations -------------------------------------------------
+    // GL_EXT_debug_label, GL_EXT_debug_marker and GL_KHR_debug carry nothing
+    // but names and markers for an external debugger. The container has none,
+    // so every entry point in the family answers and returns. They must answer
+    // though: the extension string forwarded from the driver names the family,
+    // an engine resolves the whole group while starting up and keeps the
+    // pointers, and the ones it calls are not null-checked -- a null here is a
+    // branch to address zero the moment a title labels its first texture.
+    // Only the spellings the NDK's GLES headers do not declare are named here.
+    // tools/gen_gles.py can emit nothing else, and an engine that resolves
+    // ARB_debug_output, AMD_debug_output or GREMEDY_string_marker asks for these
+    // next to the KHR ones. EXT_debug_label, EXT_debug_marker, KHR_debug and the
+    // ES 3.2 core names come from the generated half, which reads the headers.
+    for (const char* name : {"glDebugMessageControlARB",  "glDebugMessageInsertARB",
+                             "glDebugMessageCallbackARB", "glGetDebugMessageLogARB",
+                             "glDebugMessageEnableAMD",   "glDebugMessageInsertAMD",
+                             "glDebugMessageCallbackAMD", "glGetDebugMessageLogAMD",
+                             "glStringMarkerGREMEDY"}) {
+        // A message log answers zero records; everything else is void.
+        registry.Add(name, [](HleCall& call) { call.Return(0); });
+    }
     registry.Add("glShaderBinary", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(int, const unsigned int*, unsigned int, const void*, int)>("glShaderBinary");
         if (function == nullptr) {
@@ -3140,6 +4565,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // shader that failed to compile. The host driver validates the blob the
     // same way the device does and reports a rejected one through glGetError.
     registry.Add("glProgramBinary", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, const void*, int)>("glProgramBinary");
         if (function == nullptr) {
@@ -3151,12 +4577,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         const Buffer binary = GuestBuffer(call, call.Arg(2), static_cast<std::size_t>(length));
         if (!CheckBuffer("glProgramBinary", call.Arg(2), binary,
-                         static_cast<std::size_t>(length))) {
+                         static_cast<std::size_t>(length)) ||
+            (length > 0 && binary.bytes == nullptr)) {
             return;
         }
         function(call.Arg(0), call.Arg(1), binary.bytes, length);
     });
     registry.Add("glGetProgramBinary", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl<void (*)(unsigned int, int, int*, unsigned int*, void*)>(
             "glGetProgramBinary");
         if (function == nullptr) {
@@ -3174,22 +4602,65 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                 ? reinterpret_cast<unsigned int*>(call.Mapped(call.Arg(3), sizeof(unsigned int)))
                 : nullptr;
         const Buffer binary = GuestBuffer(call, call.Arg(4), static_cast<std::size_t>(size));
-        if ((call.Arg(2) != 0 && length == nullptr) || (call.Arg(3) != 0 && format == nullptr) ||
+        if (call.Arg(3) == 0 || format == nullptr ||
+            (call.Arg(2) != 0 && length == nullptr) ||
             !CheckBuffer("glGetProgramBinary", call.Arg(4), binary,
-                         static_cast<std::size_t>(size))) {
+                         static_cast<std::size_t>(size)) ||
+            (size > 0 && binary.bytes == nullptr)) {
             return;
         }
         function(call.Arg(0), size, length, format, binary.bytes);
     });
-    registry.Add("glAttachShader", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glAttachShader");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
+    // GLES2 engines store and reload programs through the OES aliases; leaving
+    // them as zero-return stubs makes every cached program read as a link failure.
+    registry.Add("glProgramBinaryOES", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        const auto function =
+            GlProgramBinaryEntry<void (*)(unsigned int, unsigned int, const void*, int)>(
+                "glProgramBinaryOES", "glProgramBinary");
+        if (function == nullptr) {
+            return;
+        }
+        const int length = static_cast<int>(call.Arg(3));
+        if (length < 0) {
+            return;
+        }
+        const Buffer binary = GuestBuffer(call, call.Arg(2), static_cast<std::size_t>(length));
+        if (!CheckBuffer("glProgramBinaryOES", call.Arg(2), binary,
+                         static_cast<std::size_t>(length)) ||
+            (length > 0 && binary.bytes == nullptr)) {
+            return;
+        }
+        function(call.Arg(0), call.Arg(1), binary.bytes, length);
     });
-    registry.Add("glDetachShader", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glDetachShader");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
+    registry.Add("glGetProgramBinaryOES", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        const auto function =
+            GlProgramBinaryEntry<void (*)(unsigned int, int, int*, unsigned int*, void*)>(
+                "glGetProgramBinaryOES", "glGetProgramBinary");
+        if (function == nullptr) {
+            return;
+        }
+        const int size = static_cast<int>(call.Arg(1));
+        if (size < 0) {
+            return;
+        }
+        int* length = call.Arg(2) != 0
+                          ? reinterpret_cast<int*>(call.Mapped(call.Arg(2), sizeof(int)))
+                          : nullptr;
+        unsigned int* format =
+            call.Arg(3) != 0
+                ? reinterpret_cast<unsigned int*>(call.Mapped(call.Arg(3), sizeof(unsigned int)))
+                : nullptr;
+        const Buffer binary = GuestBuffer(call, call.Arg(4), static_cast<std::size_t>(size));
+        if (call.Arg(3) == 0 || format == nullptr ||
+            (call.Arg(2) != 0 && length == nullptr) ||
+            !CheckBuffer("glGetProgramBinaryOES", call.Arg(4), binary,
+                         static_cast<std::size_t>(size)) ||
+            (size > 0 && binary.bytes == nullptr)) {
+            return;
+        }
+        function(call.Arg(0), size, length, format, binary.bytes);
     });
     registry.Add("glLinkProgram", [](HleCall& call) {
         static const auto function = Gl<void (*)(unsigned int)>("glLinkProgram");
@@ -3203,22 +4674,11 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         static const auto function = Gl<void (*)(unsigned int)>("glValidateProgram");
         if (function != nullptr) function(call.Arg(0));
     });
-    registry.Add("glUseProgram", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glUseProgram");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glDeleteShader", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glDeleteShader");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glDeleteProgram", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glDeleteProgram");
-        if (function != nullptr) function(call.Arg(0));
-    });
     // A shader that fails to compile or link is deleted and the engine silently
     // drops the feature, so the reason has to be read out of the driver while
     // the object still exists.
     registry.Add("glGetShaderiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int*)>("glGetShaderiv");
         if (function == nullptr) {
@@ -3286,6 +4746,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetProgramiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int*)>("glGetProgramiv");
         if (function == nullptr) {
@@ -3347,6 +4808,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetShaderInfoLog", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, int*, char*)>("glGetShaderInfoLog");
         if (function == nullptr) {
@@ -3366,6 +4828,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), size, length, static_cast<char*>(log.bytes));
     });
     registry.Add("glGetProgramInfoLog", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, int*, char*)>("glGetProgramInfoLog");
         if (function == nullptr) {
@@ -3385,6 +4848,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), size, length, static_cast<char*>(log.bytes));
     });
     registry.Add("glGetShaderSource", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, int*, char*)>("glGetShaderSource");
         if (function == nullptr) {
@@ -3404,6 +4868,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), size, length, static_cast<char*>(source.bytes));
     });
     registry.Add("glGetAttachedShaders", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, int*, unsigned int*)>("glGetAttachedShaders");
         if (function == nullptr) {
@@ -3426,6 +4891,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<unsigned int*>(shaders.bytes));
     });
     registry.Add("glGetAttribLocation", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<int (*)(unsigned int, const char*)>("glGetAttribLocation");
         if (function == nullptr) {
@@ -3444,6 +4910,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // validation, errors and out-parameter semantics are left to the driver;
     // only the guest ranges it will touch are checked here.
     registry.Add("glGetUniformBlockIndex", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<unsigned int (*)(unsigned int, const char*)>("glGetUniformBlockIndex");
         std::string name;
@@ -3454,6 +4921,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         call.Return(function(call.Arg(0), name.c_str()));
     });
     registry.Add("glGetActiveUniformBlockiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, unsigned int, int*)>("glGetActiveUniformBlockiv");
         const unsigned int program = call.Arg(0);
@@ -3482,6 +4950,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(program, index, pname, static_cast<int*>(params.bytes));
     });
     registry.Add("glGetActiveUniformBlockName", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int, int*, char*)>("glGetActiveUniformBlockName");
         const int size = static_cast<int>(call.Arg(2));
@@ -3501,6 +4970,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), call.Arg(1), size, length, static_cast<char*>(name.bytes));
     });
     registry.Add("glGetActiveUniformsiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, const unsigned int*, unsigned int, int*)>("glGetActiveUniformsiv");
         const int count = static_cast<int>(call.Arg(1));
@@ -3521,6 +4991,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<int*>(params.bytes));
     });
     registry.Add("glGetUniformLocation", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<int (*)(unsigned int, const char*)>("glGetUniformLocation");
         if (function == nullptr) {
@@ -3539,6 +5010,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         call.Return(static_cast<std::uint32_t>(function(call.Arg(0), name.c_str())));
     });
     registry.Add("glBindAttribLocation", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, const char*)>("glBindAttribLocation");
         if (function == nullptr) {
@@ -3551,6 +5023,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), call.Arg(1), name.c_str());
     });
     registry.Add("glGetActiveAttrib", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*)>(
                 "glGetActiveAttrib");
@@ -3587,6 +5060,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<char*>(name.bytes));
     });
     registry.Add("glGetActiveUniform", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*)>(
                 "glGetActiveUniform");
@@ -3635,18 +5109,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                                 length != nullptr ? *length : -1);
         }
     });
-    registry.Add("glIsProgram", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsProgram");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glIsShader", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsShader");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
 
     // ---- vertex attributes and drawing -------------------------------------
 
-    registry.Add("glVertexAttribPointer", [state](HleCall& call) {
+    registry.Add("glVertexAttribPointer", [](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, unsigned char, int, const void*)>(
                 "glVertexAttribPointer");
@@ -3656,12 +5122,21 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const unsigned int index = call.Arg(0);
         const int size = static_cast<int>(call.Arg(1));
         const unsigned int type = call.Arg(2);
-        const int stride = static_cast<int>(call.Arg(4));
-        std::uint32_t buffer = 0;
+        const unsigned char normalized = static_cast<unsigned char>(call.Arg(3));
+        int stride = 0;
+        std::uint32_t pointer_arg = 0;
         {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
+            const GuestArena::ReadLease stack_lock = call.LockForRead();
+            stride = static_cast<int>(call.Arg(4));
+            pointer_arg = call.Arg(5);
         }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
+        if (buffer != 0) {
+            function(index, size, type, normalized, stride,
+                     reinterpret_cast<void*>(static_cast<std::uintptr_t>(pointer_arg)));
+            return;
+        }
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         // The driver dereferences the array only at the draw, so the first
         // element is checked here and the range the draw reaches is checked by
         // ValidateDrawArrays.
@@ -3669,23 +5144,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const std::size_t first =
             element != 0 && size > 0 ? element * static_cast<std::size_t>(size) : 1;
         bool ok = true;
-        void* pointer = OffsetOrPointer(call, call.Arg(5), buffer, first,
+        void* pointer = OffsetOrPointer(call, pointer_arg, buffer, first,
                                         "glVertexAttribPointer", &ok);
         if (!ok) {
             return;
         }
-        if (index < state->attribs.size()) {
-            const std::lock_guard lock(state->mutex);
-            GlesState::ClientArray& array = state->attribs[index];
-            array.pointer = call.Arg(5);
-            array.buffer = buffer;
-            array.size = size;
-            array.type = type;
-            array.stride = stride;
-        }
-        function(index, size, type, static_cast<unsigned char>(call.Arg(3)), stride, pointer);
+        function(index, size, type, normalized, stride, pointer);
     });
-    registry.Add("glVertexAttribIPointer", [state](HleCall& call) {
+    registry.Add("glVertexAttribIPointer", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, int, const void*)>(
                 "glVertexAttribIPointer");
@@ -3696,11 +5163,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const int size = static_cast<int>(call.Arg(1));
         const unsigned int type = call.Arg(2);
         const int stride = static_cast<int>(call.Arg(3));
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         const std::size_t element = AttributeElementSize(type);
         const std::size_t first =
             element != 0 && size > 0 ? element * static_cast<std::size_t>(size) : 1;
@@ -3710,110 +5173,10 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (!ok) {
             return;
         }
-        if (index < state->attribs.size()) {
-            const std::lock_guard lock(state->mutex);
-            GlesState::ClientArray& array = state->attribs[index];
-            array.pointer = call.Arg(4);
-            array.buffer = buffer;
-            array.size = size;
-            array.type = type;
-            array.stride = stride;
-        }
         function(index, size, type, stride, pointer);
     });
-    registry.Add("glEnableVertexAttribArray", [state](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int)>("glEnableVertexAttribArray");
-        if (function != nullptr) function(call.Arg(0));
-        const unsigned int index = call.Arg(0);
-        if (index < state->attribs.size()) {
-            const std::lock_guard lock(state->mutex);
-            state->attribs[index].enabled = true;
-        }
-    });
-    registry.Add("glDisableVertexAttribArray", [state](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int)>("glDisableVertexAttribArray");
-        if (function != nullptr) function(call.Arg(0));
-        const unsigned int index = call.Arg(0);
-        if (index < state->attribs.size()) {
-            const std::lock_guard lock(state->mutex);
-            state->attribs[index].enabled = false;
-        }
-    });
-    registry.Add("glVertexAttrib1f", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int, float)>("glVertexAttrib1f");
-        if (function != nullptr) function(call.Arg(0), FloatArg(call, 1));
-    });
-    registry.Add("glVertexAttrib2f", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, float, float)>("glVertexAttrib2f");
-        if (function != nullptr) function(call.Arg(0), FloatArg(call, 1), FloatArg(call, 2));
-    });
-    registry.Add("glVertexAttrib3f", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, float, float, float)>("glVertexAttrib3f");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3));
-        }
-    });
-    registry.Add("glVertexAttrib4f", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, float, float, float, float)>("glVertexAttrib4f");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3),
-                     FloatArg(call, 4));
-        }
-    });
-    registry.Add("glVertexAttrib1fv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, const float*)>("glVertexAttrib1fv");
-        if (function == nullptr) {
-            return;
-        }
-        const Buffer values = GuestBuffer(call, call.Arg(1), 4);
-        if (!CheckBuffer("glVertexAttrib1fv", call.Arg(1), values, 4)) {
-            return;
-        }
-        function(call.Arg(0), static_cast<const float*>(values.bytes));
-    });
-    registry.Add("glVertexAttrib2fv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, const float*)>("glVertexAttrib2fv");
-        if (function == nullptr) {
-            return;
-        }
-        const Buffer values = GuestBuffer(call, call.Arg(1), 8);
-        if (!CheckBuffer("glVertexAttrib2fv", call.Arg(1), values, 8)) {
-            return;
-        }
-        function(call.Arg(0), static_cast<const float*>(values.bytes));
-    });
-    registry.Add("glVertexAttrib3fv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, const float*)>("glVertexAttrib3fv");
-        if (function == nullptr) {
-            return;
-        }
-        const Buffer values = GuestBuffer(call, call.Arg(1), 12);
-        if (!CheckBuffer("glVertexAttrib3fv", call.Arg(1), values, 12)) {
-            return;
-        }
-        function(call.Arg(0), static_cast<const float*>(values.bytes));
-    });
-    registry.Add("glVertexAttrib4fv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, const float*)>("glVertexAttrib4fv");
-        if (function == nullptr) {
-            return;
-        }
-        const Buffer values = GuestBuffer(call, call.Arg(1), 16);
-        if (!CheckBuffer("glVertexAttrib4fv", call.Arg(1), values, 16)) {
-            return;
-        }
-        function(call.Arg(0), static_cast<const float*>(values.bytes));
-    });
     registry.Add("glGetVertexAttribfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, float*)>("glGetVertexAttribfv");
         if (function == nullptr) {
@@ -3827,6 +5190,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), call.Arg(1), out);
     });
     registry.Add("glGetVertexAttribiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int*)>("glGetVertexAttribiv");
         if (function == nullptr) {
@@ -3839,9 +5203,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), call.Arg(1), out);
     });
-    registry.Add("glGetVertexAttribPointerv", [&registry, state](HleCall& call) {
+    registry.Add("glGetVertexAttribPointerv", [&registry](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, void**)>("glGetVertexAttribPointerv");
+        static const auto get_attrib =
+            Gl<void (*)(unsigned int, unsigned int, int*)>("glGetVertexAttribiv");
         if (function == nullptr) {
             return;
         }
@@ -3850,17 +5217,17 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             RejectBuffer("glGetVertexAttribPointerv", call.Arg(2), 4);
             return;
         }
-        // The host stores a 64-bit pointer here; the guest cell is 32 bits. With
-        // a buffer bound the value is an offset and passes through unchanged,
+        // The host stores a 64-bit pointer here; the guest cell is 32 bits. For an
+        // array in a buffer the value is an offset and passes through unchanged,
         // otherwise it is an arena address and has to be rebased.
         void* host = nullptr;
         function(call.Arg(0), call.Arg(1), &host);
         std::uint32_t value = 0;
         if (host != nullptr) {
-            std::uint32_t buffer = 0;
-            {
-                const std::lock_guard lock(state->mutex);
-                buffer = state->array_buffer;
+            int buffer = 0;
+            if (get_attrib != nullptr) {
+                get_attrib(call.Arg(0), 0x889f /* GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING */,
+                           &buffer);
             }
             if (buffer != 0) {
                 value = static_cast<std::uint32_t>(reinterpret_cast<std::uintptr_t>(host));
@@ -3871,82 +5238,136 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         const std::uint32_t cell = call.Arg(2);
         call.CopyOut(cell, &value, sizeof(value));
     });
-    registry.Add("glDrawArrays", [state](HleCall& call) {
+    registry.Add("glDrawArrays", [&registry](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, int, int)>("glDrawArrays");
         if (function == nullptr) {
             return;
         }
+        const GuestArena::ReadLease draw_lock = call.LockForRead();
         const int first = static_cast<int>(call.Arg(1));
         const int count = static_cast<int>(call.Arg(2));
         if (first < 0 || count < 0) {
             return;
         }
-        if (count > 0 && HasClientArrays(state)) {
-            const std::uint64_t max_index = static_cast<std::uint64_t>(first) +
+        if (count > 0) {
+            const std::uint64_t min_index = static_cast<std::uint64_t>(first);
+            const std::uint64_t max_index = min_index +
                                             static_cast<std::uint64_t>(count - 1);
-            if (!ValidateDrawArrays(call, state, "glDrawArrays", max_index, true)) {
+            const std::vector<ClientArray> arrays = ClientArrays();
+            if (!ValidateDrawArrays(call, registry.Arena(), arrays, "glDrawArrays", min_index,
+                                    max_index, 0, 1)) {
                 return;
             }
         }
         function(call.Arg(0), first, count);
     });
-    registry.Add("glDrawElements", [state](HleCall& call) {
+    const auto add_draw_arrays_instanced = [&registry](const char* name,
+                                                       const char* extension) {
+        using Function = void (*)(unsigned int, int, int, int);
+        registry.Add(name, [&registry, name, extension, function = Function(nullptr),
+                            tried = false](HleCall& call) mutable {
+            if (!tried) {
+                tried = true;
+                function = extension != nullptr
+                    ? GlExtensionOrCore<Function>(extension, "glDrawArraysInstanced")
+                    : Gl<Function>("glDrawArraysInstanced");
+            }
+            if (function == nullptr) {
+                return;
+            }
+            const GuestArena::ReadLease draw_lock = call.LockForRead();
+            const int first = static_cast<int>(call.Arg(1));
+            const int count = static_cast<int>(call.Arg(2));
+            const int instances = static_cast<int>(call.Arg(3));
+            if (first < 0 || count < 0 || instances < 0) {
+                return;
+            }
+            if (count > 0 && instances > 0) {
+                const std::uint64_t min_index = static_cast<std::uint64_t>(first);
+                const std::uint64_t max_index =
+                    min_index + static_cast<std::uint64_t>(count - 1);
+                const std::vector<ClientArray> arrays = ClientArrays();
+                if (!ValidateDrawArrays(call, registry.Arena(), arrays, name, min_index,
+                                        max_index, 0, instances)) {
+                    return;
+                }
+            }
+            function(call.Arg(0), first, count, instances);
+        });
+    };
+    add_draw_arrays_instanced("glDrawArraysInstanced", nullptr);
+    add_draw_arrays_instanced("glDrawArraysInstancedEXT", "glDrawArraysInstancedEXT");
+    add_draw_arrays_instanced("glDrawArraysInstancedANGLE", "glDrawArraysInstancedANGLE");
+    add_draw_arrays_instanced("glDrawArraysInstancedNV", "glDrawArraysInstancedNV");
+    registry.Add("glDrawArraysInstancedBaseInstanceEXT", [&registry](HleCall& call) {
+        using Function = void (*)(unsigned int, int, int, int, unsigned int);
+        static const Function function = GlExtensionOrCore<Function>(
+            "glDrawArraysInstancedBaseInstanceEXT", "glDrawArraysInstancedBaseInstance");
+        if (function == nullptr) {
+            return;
+        }
+        const GuestArena::ReadLease draw_lock = call.LockForRead();
+        const int first = static_cast<int>(call.Arg(1));
+        const int count = static_cast<int>(call.Arg(2));
+        const int instances = static_cast<int>(call.Arg(3));
+        const std::uint32_t base_instance = call.Arg(4);
+        if (first < 0 || count < 0 || instances < 0) {
+            return;
+        }
+        if (count > 0 && instances > 0) {
+            const std::uint64_t min_index = static_cast<std::uint64_t>(first);
+            const std::uint64_t max_index =
+                min_index + static_cast<std::uint64_t>(count - 1);
+            const std::vector<ClientArray> arrays = ClientArrays();
+            if (!ValidateDrawArrays(call, registry.Arena(), arrays,
+                                    "glDrawArraysInstancedBaseInstanceEXT", min_index,
+                                    max_index, 0, instances, base_instance)) {
+                return;
+            }
+        }
+        function(call.Arg(0), first, count, instances, base_instance);
+    });
+    registry.Add("glDrawElements", [&registry, state](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, const void*)>("glDrawElements");
         if (function == nullptr) {
             return;
         }
-        const int count = static_cast<int>(call.Arg(1));
-        if (count < 0) {
+        const GuestArena::ReadLease draw_lock = call.LockForRead();
+        const ElementDraw draw =
+            PrepareElementDraw(call, registry, state, "glDrawElements",
+                               static_cast<int>(call.Arg(1)), call.Arg(2), call.Arg(3));
+        if (!draw.ok) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->element_buffer;
-        }
-        const std::size_t index_size = IndexSize(call.Arg(2));
-        const std::size_t length =
-            index_size != 0 ? static_cast<std::size_t>(count) * index_size : 1;
-        bool ok = true;
-        void* indices = OffsetOrPointer(call, call.Arg(3), buffer, length, "glDrawElements", &ok);
-        if (!ok) {
+        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), draw.indices);
+    });
+    // Unity batches UI and small meshes with a base vertex on ES 2 drivers.
+    const auto add_draw_base_vertex = [&registry, state](const char* name, const char* extension) {
+        using Function = void (*)(unsigned int, int, unsigned int, const void*, int);
+        const Function function = extension != nullptr
+            ? GlExtensionOrCore<Function>(extension, "glDrawElementsBaseVertex")
+            : Gl<Function>("glDrawElementsBaseVertex");
+        if (function == nullptr) {
             return;
         }
-        // Client-side attributes are read through the indices, so the largest
-        // index the draw can reach bounds the range they have to cover. With an
-        // element buffer that value comes from the upload-time scan; without
-        // one the guest's own index array is read here.
-        if (count > 0 && HasClientArrays(state)) {
-            bool bounded = false;
-            std::uint64_t max_index = 0;
-            if (buffer != 0) {
-                GlesState::IndexMax bounds;
-                bool known = false;
-                {
-                    const std::lock_guard lock(state->mutex);
-                    const auto found = state->index_max.find(buffer);
-                    if (found != state->index_max.end()) {
-                        bounds = found->second;
-                        known = true;
-                    }
-                }
-                if (known) {
-                    max_index = index_size == 1 ? bounds.bytes
-                                : index_size == 2 ? bounds.shorts
-                                                  : bounds.words;
-                    bounded = true;
-                }
-            } else {
-                bounded = ScanClientIndices(call, call.Arg(3), count, call.Arg(2), &max_index);
-            }
-            if (!ValidateDrawArrays(call, state, "glDrawElements", max_index, bounded)) {
+        registry.Add(name, [&registry, state, name, function](HleCall& call) {
+            const GuestArena::ReadLease draw_lock = call.LockForRead();
+            const int base_vertex = static_cast<int>(call.Arg(4));
+            const ElementDraw draw =
+                PrepareElementDraw(call, registry, state, name, static_cast<int>(call.Arg(1)),
+                                   call.Arg(2), call.Arg(3), base_vertex);
+            if (!draw.ok) {
                 return;
             }
-        }
-        function(call.Arg(0), count, call.Arg(2), indices);
-    });
+            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), draw.indices,
+                     base_vertex);
+        });
+    };
+    add_draw_base_vertex("glDrawElementsBaseVertex", nullptr);
+    add_draw_base_vertex("glDrawElementsBaseVertexEXT", "glDrawElementsBaseVertexEXT");
+    add_draw_base_vertex("glDrawElementsBaseVertexOES", "glDrawElementsBaseVertexOES");
 
     // ---- fixed-function pipeline (GLES 1.x) --------------------------------
     //
@@ -3957,177 +5378,89 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // stays unset in the driver, and the first glDrawElements reads the vertex
     // array through a null pointer and takes the host process down inside the
     // driver.
-    registry.Add("glEnableClientState", [state](HleCall& call) {
+    registry.Add("glEnableClientState", [](HleCall& call) {
         static const auto function = Gl1<void (*)(unsigned int)>("glEnableClientState");
         if (function != nullptr) {
             function(call.Arg(0));
         }
-        const std::lock_guard lock(state->mutex);
-        switch (call.Arg(0)) {
-            case 0x8074:  // GL_VERTEX_ARRAY
-                state->legacy_vertex.enabled = true;
-                break;
-            case 0x8075:  // GL_NORMAL_ARRAY
-                state->legacy_normal.enabled = true;
-                break;
-            case 0x8076:  // GL_COLOR_ARRAY
-                state->legacy_color.enabled = true;
-                break;
-            case 0x8078:  // GL_TEXTURE_COORD_ARRAY
-                state->legacy_texcoord.enabled = true;
-                break;
-            default:
-                break;
-        }
     });
-    registry.Add("glDisableClientState", [state](HleCall& call) {
+    registry.Add("glDisableClientState", [](HleCall& call) {
         static const auto function = Gl1<void (*)(unsigned int)>("glDisableClientState");
         if (function != nullptr) {
             function(call.Arg(0));
         }
-        const std::lock_guard lock(state->mutex);
-        switch (call.Arg(0)) {
-            case 0x8074:  // GL_VERTEX_ARRAY
-                state->legacy_vertex.enabled = false;
-                break;
-            case 0x8075:  // GL_NORMAL_ARRAY
-                state->legacy_normal.enabled = false;
-                break;
-            case 0x8076:  // GL_COLOR_ARRAY
-                state->legacy_color.enabled = false;
-                break;
-            case 0x8078:  // GL_TEXTURE_COORD_ARRAY
-                state->legacy_texcoord.enabled = false;
-                break;
-            default:
-                break;
-        }
     });
-    registry.Add("glVertexPointer", [state](HleCall& call) {
+    registry.Add("glVertexPointer", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(int, unsigned int, int, const void*)>("glVertexPointer");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer = OffsetOrPointer(call, call.Arg(3), buffer, 1, "glVertexPointer", &ok);
         if (!ok) {
             return;
         }
-        // Record the array even when a buffer is bound: the pointer is then an
-        // offset, and the zero buffer recorded above would make the draw-time
-        // check read guest address 0 and drop every such draw.
-        {
-            const std::lock_guard lock(state->mutex);
-            state->legacy_vertex.pointer = call.Arg(3);
-            state->legacy_vertex.buffer = buffer;
-            state->legacy_vertex.size = static_cast<int>(call.Arg(0));
-            state->legacy_vertex.type = call.Arg(1);
-            state->legacy_vertex.stride = static_cast<int>(call.Arg(2));
-        }
         function(static_cast<int>(call.Arg(0)), call.Arg(1), static_cast<int>(call.Arg(2)),
                  pointer);
     });
-    registry.Add("glColorPointer", [state](HleCall& call) {
+    registry.Add("glColorPointer", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(int, unsigned int, int, const void*)>("glColorPointer");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer = OffsetOrPointer(call, call.Arg(3), buffer, 1, "glColorPointer", &ok);
         if (!ok) {
             return;
         }
-        // Same as the vertex array: with a buffer bound the pointer is an offset,
-        // and leaving the array at buffer 0 makes the draw check reject it.
-        {
-            const std::lock_guard lock(state->mutex);
-            state->legacy_color.pointer = call.Arg(3);
-            state->legacy_color.buffer = buffer;
-            state->legacy_color.size = static_cast<int>(call.Arg(0));
-            state->legacy_color.type = call.Arg(1);
-            state->legacy_color.stride = static_cast<int>(call.Arg(2));
-        }
         function(static_cast<int>(call.Arg(0)), call.Arg(1), static_cast<int>(call.Arg(2)),
                  pointer);
     });
-    registry.Add("glTexCoordPointer", [state](HleCall& call) {
+    registry.Add("glTexCoordPointer", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(int, unsigned int, int, const void*)>("glTexCoordPointer");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer = OffsetOrPointer(call, call.Arg(3), buffer, 1, "glTexCoordPointer", &ok);
         if (!ok) {
             return;
         }
-        // Same as the vertex array: with a buffer bound the pointer is an offset.
-        {
-            const std::lock_guard lock(state->mutex);
-            state->legacy_texcoord.pointer = call.Arg(3);
-            state->legacy_texcoord.buffer = buffer;
-            state->legacy_texcoord.size = static_cast<int>(call.Arg(0));
-            state->legacy_texcoord.type = call.Arg(1);
-            state->legacy_texcoord.stride = static_cast<int>(call.Arg(2));
-        }
         function(static_cast<int>(call.Arg(0)), call.Arg(1), static_cast<int>(call.Arg(2)),
                  pointer);
     });
-    registry.Add("glNormalPointer", [state](HleCall& call) {
+    registry.Add("glNormalPointer", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, int, const void*)>("glNormalPointer");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer = OffsetOrPointer(call, call.Arg(2), buffer, 1, "glNormalPointer", &ok);
         if (!ok) {
             return;
         }
-        // Same as the vertex array: with a buffer bound the pointer is an offset.
-        {
-            const std::lock_guard lock(state->mutex);
-            state->legacy_normal.pointer = call.Arg(2);
-            state->legacy_normal.buffer = buffer;
-            state->legacy_normal.size = 3;
-            state->legacy_normal.type = call.Arg(0);
-            state->legacy_normal.stride = static_cast<int>(call.Arg(1));
-        }
         function(call.Arg(0), static_cast<int>(call.Arg(1)), pointer);
     });
-    registry.Add("glPointSizePointerOES", [state](HleCall& call) {
+    registry.Add("glPointSizePointerOES", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, int, const void*)>("glPointSizePointerOES");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer =
             OffsetOrPointer(call, call.Arg(2), buffer, 1, "glPointSizePointerOES", &ok);
@@ -4143,17 +5476,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // enum goes through glEnableClientState untouched, so the driver believes
     // the matrix-index array is live while its pointer was never set, and the
     // next draw dereferences it inside the driver and kills the host.
-    registry.Add("glMatrixIndexPointerOES", [state](HleCall& call) {
+    registry.Add("glMatrixIndexPointerOES", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(int, unsigned int, int, const void*)>("glMatrixIndexPointerOES");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer =
             OffsetOrPointer(call, call.Arg(3), buffer, 1, "glMatrixIndexPointerOES", &ok);
@@ -4163,17 +5493,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(static_cast<int>(call.Arg(0)), call.Arg(1), static_cast<int>(call.Arg(2)),
                  pointer);
     });
-    registry.Add("glWeightPointerOES", [state](HleCall& call) {
+    registry.Add("glWeightPointerOES", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(int, unsigned int, int, const void*)>("glWeightPointerOES");
         if (function == nullptr) {
             return;
         }
-        std::uint32_t buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            buffer = state->array_buffer;
-        }
+        const std::uint32_t buffer = BoundBuffer(0x8892 /* GL_ARRAY_BUFFER */);
         bool ok = true;
         void* pointer = OffsetOrPointer(call, call.Arg(3), buffer, 1, "glWeightPointerOES", &ok);
         if (!ok) {
@@ -4181,54 +5508,6 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(static_cast<int>(call.Arg(0)), call.Arg(1), static_cast<int>(call.Arg(2)),
                  pointer);
-    });
-    registry.Add("glCurrentPaletteMatrixOES", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int)>("glCurrentPaletteMatrixOES");
-        if (function != nullptr) {
-            function(call.Arg(0));
-        }
-    });
-    registry.Add("glLoadPaletteFromModelViewMatrixOES", [](HleCall&) {
-        static const auto function = Gl1<void (*)()>("glLoadPaletteFromModelViewMatrixOES");
-        if (function != nullptr) {
-            function();
-        }
-    });
-    registry.Add("glMatrixMode", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int)>("glMatrixMode");
-        if (function != nullptr) {
-            function(call.Arg(0));
-        }
-    });
-    registry.Add("glPushMatrix", [](HleCall&) {
-        static const auto function = Gl1<void (*)()>("glPushMatrix");
-        if (function != nullptr) {
-            function();
-        }
-    });
-    registry.Add("glPopMatrix", [](HleCall&) {
-        static const auto function = Gl1<void (*)()>("glPopMatrix");
-        if (function != nullptr) {
-            function();
-        }
-    });
-    registry.Add("glTranslatef", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(float, float, float)>("glTranslatef");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2));
-        }
-    });
-    registry.Add("glRotatef", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(float, float, float, float)>("glRotatef");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3));
-        }
-    });
-    registry.Add("glScalef", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(float, float, float)>("glScalef");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2));
-        }
     });
 
     // ---- the rest of the fixed-function state ------------------------------
@@ -4241,13 +5520,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // previous frame left it and the engine draws its next screen in clip space:
     // the window fills with garbage instead of failing. The whole ES 1.1
     // fixed-function surface is forwarded for that reason.
-    registry.Add("glLoadIdentity", [](HleCall&) {
-        static const auto function = Gl1<void (*)()>("glLoadIdentity");
-        if (function != nullptr) {
-            function();
-        }
-    });
     registry.Add("glLoadMatrixf", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(const float*)>("glLoadMatrixf");
         const float* values = ArrayArg<float, 16>(call, call.Arg(0), "glLoadMatrixf");
         if (function != nullptr && values != nullptr) {
@@ -4255,6 +5529,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glLoadMatrixx", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(const int*)>("glLoadMatrixx");
         const int* values = ArrayArg<int, 16>(call, call.Arg(0), "glLoadMatrixx");
         if (function != nullptr && values != nullptr) {
@@ -4262,6 +5537,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glMultMatrixf", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(const float*)>("glMultMatrixf");
         const float* values = ArrayArg<float, 16>(call, call.Arg(0), "glMultMatrixf");
         if (function != nullptr && values != nullptr) {
@@ -4269,135 +5545,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glMultMatrixx", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(const int*)>("glMultMatrixx");
         const int* values = ArrayArg<int, 16>(call, call.Arg(0), "glMultMatrixx");
         if (function != nullptr && values != nullptr) {
             function(values);
         }
     });
-    registry.Add("glOrthof", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(float, float, float, float, float, float)>("glOrthof");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3),
-                     FloatArg(call, 4), FloatArg(call, 5));
-        }
-    });
-    registry.Add("glOrthox", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(int, int, int, int, int, int)>("glOrthox");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                     static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)));
-        }
-    });
-    registry.Add("glFrustumf", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(float, float, float, float, float, float)>("glFrustumf");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3),
-                     FloatArg(call, 4), FloatArg(call, 5));
-        }
-    });
-    registry.Add("glFrustumx", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(int, int, int, int, int, int)>("glFrustumx");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                     static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)));
-        }
-    });
-    registry.Add("glTranslatex", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int, int)>("glTranslatex");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)));
-        }
-    });
-    registry.Add("glScalex", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int, int)>("glScalex");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)));
-        }
-    });
-    registry.Add("glRotatex", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int, int, int)>("glRotatex");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glColor4f", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(float, float, float, float)>("glColor4f");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3));
-        }
-    });
-    registry.Add("glColor4x", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int, int, int)>("glColor4x");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glColor4ub", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned char, unsigned char, unsigned char, unsigned char)>(
-                "glColor4ub");
-        if (function != nullptr) {
-            function(static_cast<unsigned char>(call.Arg(0)),
-                     static_cast<unsigned char>(call.Arg(1)),
-                     static_cast<unsigned char>(call.Arg(2)),
-                     static_cast<unsigned char>(call.Arg(3)));
-        }
-    });
-    registry.Add("glNormal3f", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(float, float, float)>("glNormal3f");
-        if (function != nullptr) {
-            function(FloatArg(call, 0), FloatArg(call, 1), FloatArg(call, 2));
-        }
-    });
-    registry.Add("glNormal3x", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int, int)>("glNormal3x");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)));
-        }
-    });
-    registry.Add("glShadeModel", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int)>("glShadeModel");
-        if (function != nullptr) {
-            function(call.Arg(0));
-        }
-    });
-    registry.Add("glAlphaFunc", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, float)>("glAlphaFunc");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1));
-        }
-    });
-    registry.Add("glAlphaFuncx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, int)>("glAlphaFuncx");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)));
-        }
-    });
-    registry.Add("glFogf", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, float)>("glFogf");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1));
-        }
-    });
-    registry.Add("glFogx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, int)>("glFogx");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)));
-        }
-    });
     registry.Add("glFogfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, const float*)>("glFogfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(1), "glFogfv");
         if (function != nullptr && values != nullptr) {
@@ -4405,25 +5561,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glFogxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, const int*)>("glFogxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(1), "glFogxv");
         if (function != nullptr && values != nullptr) {
             function(call.Arg(0), values);
         }
     });
-    registry.Add("glLightModelf", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, float)>("glLightModelf");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1));
-        }
-    });
-    registry.Add("glLightModelx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, int)>("glLightModelx");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)));
-        }
-    });
     registry.Add("glLightModelfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, const float*)>("glLightModelfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(1), "glLightModelfv");
         if (function != nullptr && values != nullptr) {
@@ -4431,25 +5577,15 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glLightModelxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, const int*)>("glLightModelxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(1), "glLightModelxv");
         if (function != nullptr && values != nullptr) {
             function(call.Arg(0), values);
         }
     });
-    registry.Add("glLightf", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, unsigned int, float)>("glLightf");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), FloatArg(call, 2));
-        }
-    });
-    registry.Add("glLightx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, unsigned int, int)>("glLightx");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
-        }
-    });
     registry.Add("glLightfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const float*)>("glLightfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(2), "glLightfv");
@@ -4458,6 +5594,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glLightxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const int*)>("glLightxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(2), "glLightxv");
@@ -4465,21 +5602,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             function(call.Arg(0), call.Arg(1), values);
         }
     });
-    registry.Add("glMaterialf", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, float)>("glMaterialf");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), FloatArg(call, 2));
-        }
-    });
-    registry.Add("glMaterialx", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, int)>("glMaterialx");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
-        }
-    });
     registry.Add("glMaterialfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const float*)>("glMaterialfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(2), "glMaterialfv");
@@ -4488,6 +5612,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glMaterialxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const int*)>("glMaterialxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(2), "glMaterialxv");
@@ -4495,28 +5620,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             function(call.Arg(0), call.Arg(1), values);
         }
     });
-    registry.Add("glTexEnvi", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, int)>("glTexEnvi");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
-        }
-    });
-    registry.Add("glTexEnvf", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, float)>("glTexEnvf");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), FloatArg(call, 2));
-        }
-    });
-    registry.Add("glTexEnvx", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, int)>("glTexEnvx");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
-        }
-    });
     registry.Add("glTexEnvfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const float*)>("glTexEnvfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(2), "glTexEnvfv");
@@ -4525,6 +5630,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glTexEnvxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const int*)>("glTexEnvxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(2), "glTexEnvxv");
@@ -4533,6 +5639,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glTexEnviv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const int*)>("glTexEnviv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(2), "glTexEnviv");
@@ -4562,6 +5669,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glTexGenfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const float*)>("glTexGenfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(2), "glTexGenfv");
@@ -4570,6 +5678,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glTexGenxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const int*)>("glTexGenxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(2), "glTexGenxv");
@@ -4583,41 +5692,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             function(call.Arg(0));
         }
     });
-    registry.Add("glMultiTexCoord4f", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, float, float, float, float)>("glMultiTexCoord4f");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1), FloatArg(call, 2), FloatArg(call, 3),
-                     FloatArg(call, 4));
-        }
-    });
-    registry.Add("glMultiTexCoord4x", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, int, int, int, int)>("glMultiTexCoord4x");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)), static_cast<int>(call.Arg(2)),
-                     static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)));
-        }
-    });
-    registry.Add("glPointSize", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(float)>("glPointSize");
-        if (function != nullptr) {
-            function(FloatArg(call, 0));
-        }
-    });
-    registry.Add("glPointSizex", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int)>("glPointSizex");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)));
-        }
-    });
-    registry.Add("glPointParameterf", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, float)>("glPointParameterf");
-        if (function != nullptr) {
-            function(call.Arg(0), FloatArg(call, 1));
-        }
-    });
     registry.Add("glPointParameterfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, const float*)>("glPointParameterfv");
         const float* values = ArrayArg<float, 4>(call, call.Arg(1), "glPointParameterfv");
@@ -4625,13 +5701,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             function(call.Arg(0), values);
         }
     });
-    registry.Add("glPointParameterx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(unsigned int, int)>("glPointParameterx");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)));
-        }
-    });
     registry.Add("glPointParameterxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, const int*)>("glPointParameterxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(1), "glPointParameterxv");
@@ -4640,6 +5711,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glClipPlanef", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, const float*)>("glClipPlanef");
         const float* values = ArrayArg<float, 4>(call, call.Arg(1), "glClipPlanef");
         if (function != nullptr && values != nullptr) {
@@ -4647,156 +5719,20 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glClipPlanex", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, const int*)>("glClipPlanex");
         const int* values = ArrayArg<int, 4>(call, call.Arg(1), "glClipPlanex");
         if (function != nullptr && values != nullptr) {
             function(call.Arg(0), values);
         }
     });
-    registry.Add("glDepthRangex", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int, int)>("glDepthRangex");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)));
-        }
-    });
-    registry.Add("glClearDepthx", [](HleCall& call) {
-        static const auto function = Gl1<void (*)(int)>("glClearDepthx");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)));
-        }
-    });
 
     // ---- uniforms ----------------------------------------------------------
 
-    registry.Add("glUniform1i", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, int)>("glUniform1i");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)));
-        }
-    });
-    registry.Add("glUniform2i", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, int, int)>("glUniform2i");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)));
-        }
-    });
-    registry.Add("glUniform3i", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, int, int, int)>("glUniform3i");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glUniform4i", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, int, int, int, int)>("glUniform4i");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                     static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                     static_cast<int>(call.Arg(4)));
-        }
-    });
-    registry.Add("glUniform1f", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, float)>("glUniform1f");
-        if (function != nullptr) function(static_cast<int>(call.Arg(0)), FloatArg(call, 1));
-    });
-    registry.Add("glUniform2f", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, float, float)>("glUniform2f");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), FloatArg(call, 1), FloatArg(call, 2));
-        }
-    });
-    registry.Add("glUniform3f", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, float, float, float)>("glUniform3f");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), FloatArg(call, 1), FloatArg(call, 2),
-                     FloatArg(call, 3));
-        }
-    });
-    registry.Add("glUniform4f", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, float, float, float, float)>("glUniform4f");
-        if (function != nullptr) {
-            function(static_cast<int>(call.Arg(0)), FloatArg(call, 1), FloatArg(call, 2),
-                     FloatArg(call, 3), FloatArg(call, 4));
-        }
-    });
     // Array uniforms: count is the number of vectors the guest promised, and the
     // driver reads count * components floats.
-    const auto uniform_vector = [&registry](const char* name, std::size_t components) {
-        using Function = void (*)(int, int, const float*);
-        const Function function = Gl<Function>(name);  // resolved once, at registration
-        registry.Add(name, [name, function, components](HleCall& call) {
-            if (function == nullptr) {
-                return;
-            }
-            const int count = static_cast<int>(call.Arg(1));
-            if (count < 0 || count > 65536) {
-                return;
-            }
-            const std::size_t length = static_cast<std::size_t>(count) * components * sizeof(float);
-            const Buffer values = GuestBuffer(call, call.Arg(2), length);
-            if (!CheckBuffer(name, call.Arg(2), values, length)) {
-                return;
-            }
-            function(static_cast<int>(call.Arg(0)), count,
-                     static_cast<const float*>(values.bytes));
-        });
-    };
-    uniform_vector("glUniform1fv", 1);
-    uniform_vector("glUniform2fv", 2);
-    uniform_vector("glUniform3fv", 3);
-    uniform_vector("glUniform4fv", 4);
-    const auto uniform_int_vector = [&registry](const char* name, std::size_t components) {
-        using Function = void (*)(int, int, const int*);
-        const Function function = Gl<Function>(name);  // resolved once, at registration
-        registry.Add(name, [name, function, components](HleCall& call) {
-            if (function == nullptr) {
-                return;
-            }
-            const int count = static_cast<int>(call.Arg(1));
-            if (count < 0 || count > 65536) {
-                return;
-            }
-            const std::size_t length = static_cast<std::size_t>(count) * components * sizeof(int);
-            const Buffer values = GuestBuffer(call, call.Arg(2), length);
-            if (!CheckBuffer(name, call.Arg(2), values, length)) {
-                return;
-            }
-            function(static_cast<int>(call.Arg(0)), count,
-                     static_cast<const int*>(values.bytes));
-        });
-    };
-    uniform_int_vector("glUniform1iv", 1);
-    uniform_int_vector("glUniform2iv", 2);
-    uniform_int_vector("glUniform3iv", 3);
-    uniform_int_vector("glUniform4iv", 4);
-    const auto uniform_matrix = [&registry](const char* name, std::size_t edge) {
-        using Function = void (*)(int, int, unsigned char, const float*);
-        const Function function = Gl<Function>(name);  // resolved once, at registration
-        registry.Add(name, [name, function, edge](HleCall& call) {
-            if (function == nullptr) {
-                return;
-            }
-            const int count = static_cast<int>(call.Arg(1));
-            if (count < 0 || count > 65536) {
-                return;
-            }
-            const std::size_t length =
-                static_cast<std::size_t>(count) * edge * edge * sizeof(float);
-            const Buffer values = GuestBuffer(call, call.Arg(3), length);
-            if (!CheckBuffer(name, call.Arg(3), values, length)) {
-                return;
-            }
-            function(static_cast<int>(call.Arg(0)), count,
-                     static_cast<unsigned char>(call.Arg(2)),
-                     static_cast<const float*>(values.bytes));
-        });
-    };
-    uniform_matrix("glUniformMatrix2fv", 2);
-    uniform_matrix("glUniformMatrix3fv", 3);
-    uniform_matrix("glUniformMatrix4fv", 4);
     registry.Add("glGetUniformfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, float*)>("glGetUniformfv");
         if (function == nullptr) {
@@ -4812,6 +5748,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), static_cast<int>(call.Arg(1)), out);
     });
     registry.Add("glGetUniformiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, int*)>("glGetUniformiv");
         if (function == nullptr) {
@@ -4824,51 +5761,68 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), static_cast<int>(call.Arg(1)), out);
     });
+    registry.Add("glGetUniformuiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int*)>("glGetUniformuiv");
+        if (function == nullptr) {
+            return;
+        }
+        unsigned int* out =
+            reinterpret_cast<unsigned int*>(call.Mapped(call.Arg(2), 4 * sizeof(unsigned int)));
+        if (out == nullptr) {
+            RejectBuffer("glGetUniformuiv", call.Arg(2), 4 * sizeof(unsigned int));
+            return;
+        }
+        function(call.Arg(0), static_cast<int>(call.Arg(1)), out);
+    });
+    registry.Add("glGetUniformIndices", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, int, const char* const*, unsigned int*)>(
+                "glGetUniformIndices");
+        if (function == nullptr) {
+            return;
+        }
+        const int count = static_cast<int>(call.Arg(1));
+        if (count < 0 || count > 65536) {
+            return;
+        }
+        const std::size_t table_bytes =
+            static_cast<std::size_t>(count) * sizeof(std::uint32_t);
+        const Buffer table = GuestBuffer(call, call.Arg(2), table_bytes);
+        if (!RequireArray("glGetUniformIndices", call.Arg(2), table, table_bytes, count)) {
+            return;
+        }
+        const std::size_t out_bytes =
+            static_cast<std::size_t>(count) * sizeof(unsigned int);
+        unsigned int* out = count > 0
+            ? reinterpret_cast<unsigned int*>(call.Mapped(call.Arg(3), out_bytes))
+            : nullptr;
+        if (count > 0 && out == nullptr) {
+            RejectBuffer("glGetUniformIndices", call.Arg(3), out_bytes);
+            return;
+        }
+        std::vector<std::string> names(static_cast<std::size_t>(count));
+        std::vector<const char*> pointers(static_cast<std::size_t>(count), nullptr);
+        for (int i = 0; i < count; ++i) {
+            std::uint32_t address = 0;
+            std::memcpy(&address,
+                        static_cast<const std::byte*>(table.bytes) +
+                            static_cast<std::size_t>(i) * sizeof(std::uint32_t),
+                        sizeof(address));
+            if (address == 0 ||
+                !call.ReadCString(address, names[static_cast<std::size_t>(i)], 4096)) {
+                RejectBuffer("glGetUniformIndices", address, 1);
+                return;
+            }
+            pointers[static_cast<std::size_t>(i)] = names[static_cast<std::size_t>(i)].c_str();
+        }
+        function(call.Arg(0), count, pointers.data(), out);
+    });
 
     // ---- textures ----------------------------------------------------------
 
-    registry.Add("glGenTextures", [](HleCall& call) {
-        static const auto function = Gl<void (*)(int, unsigned int*)>("glGenTextures");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer out = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glGenTextures", call.Arg(1), out, length, count)) {
-            return;
-        }
-        function(count, static_cast<unsigned int*>(out.bytes));
-    });
-    registry.Add("glDeleteTextures", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, const unsigned int*)>("glDeleteTextures");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer names = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glDeleteTextures", call.Arg(1), names, length, count)) {
-            return;
-        }
-        function(count, static_cast<const unsigned int*>(names.bytes));
-    });
-    registry.Add("glBindTexture", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glBindTexture");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
-    registry.Add("glActiveTexture", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glActiveTexture");
-        if (function != nullptr) function(call.Arg(0));
-    });
     registry.Add("glTexImage2D", [&registry, state](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, int, int, int, int, int, unsigned int, unsigned int,
@@ -4877,12 +5831,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         PixelStore store;
-        std::uint32_t unpack_buffer = 0;
         {
             const std::lock_guard lock(state->mutex);
             store = UnpackStoreLocked(*state);
-            unpack_buffer = state->unpack_buffer;
         }
+        const std::uint32_t unpack_buffer =
+            BoundPixelBuffer(0x88ec /* GL_PIXEL_UNPACK_BUFFER */);
         const std::size_t length =
             ImageSize(call.Arg(3), call.Arg(4), call.Arg(6), call.Arg(7), store.alignment,
                       store.row_length, store.skip_rows, store.skip_pixels);
@@ -4916,12 +5870,12 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         PixelStore store;
-        std::uint32_t unpack_buffer = 0;
         {
             const std::lock_guard lock(state->mutex);
             store = UnpackStoreLocked(*state);
-            unpack_buffer = state->unpack_buffer;
         }
+        const std::uint32_t unpack_buffer =
+            BoundPixelBuffer(0x88ec /* GL_PIXEL_UNPACK_BUFFER */);
         // glTexSubImage2D(target, level, xoffset, yoffset, width, height, format,
         // type, pixels): the size of the source image comes from width and
         // height, which sit two slots later than in glTexImage2D.
@@ -4953,103 +5907,227 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<int>(call.Arg(5)), call.Arg(6), call.Arg(7), pixels);
     });
     // ---- ES 3.0 texture storage and framebuffer ---------------------------
-    // The host driver is ES 3.x and reports that even for the ES 2.0 context the
-    // guest asks for. Engines read the version string and therefore reach these
-    // calls; forward them so the renderer sees the same surface as on a device.
-    registry.Add("glTexStorage2D", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, unsigned int, int, int)>("glTexStorage2D");
+    // Host driver is ES 3.x even in an ES 2.0 guest context; forward storage
+    // calls so engines see the same surface as on a device.
+    registry.Add("glTexStorage2D", [state](HleCall& call) {
+        using Function = void (*)(unsigned int, int, unsigned int, int, int);
+        const unsigned target = call.Arg(0);
+        const unsigned internal_format = call.Arg(2);
+        LegacyStorageFormat legacy{};
+        if (LegacyStorage(internal_format, &legacy)) {
+            unsigned error = 0;
+            if (AllocateLegacyStorage2D(target, static_cast<int>(call.Arg(1)), call.Arg(3),
+                                        call.Arg(4), legacy, &error)) {
+                return;
+            }
+            if (error != 0) {
+                StashHostError(state->pending_error);
+                PushGlError(state->pending_error, error);
+                return;
+            }
+        }
+        const unsigned format = StorageFormat(internal_format);
+        Function function = nullptr;
+        if (DriverContextVersion() >= 3) {
+            static const auto core = Gl<Function>("glTexStorage2D");
+            function = core;
+        }
+        if (function == nullptr && DriverHasExtension("GL_EXT_texture_storage") &&
+            IsCoreStorageTarget2D(target)) {
+            static const auto ext = GlExtension<Function>("glTexStorage2DEXT");
+            function = ext;
+        }
         if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
+        function(target, static_cast<int>(call.Arg(1)), format,
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)));
     });
-    registry.Add("glTexStorage3D", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, unsigned int, int, int, int)>(
-                "glTexStorage3D");
+    registry.Add("glTexStorage2DEXT", [state](HleCall& call) {
+        using Function = void (*)(unsigned int, int, unsigned int, int, int);
+        const unsigned target = call.Arg(0);
+        const unsigned internal_format = call.Arg(2);
+        LegacyStorageFormat legacy{};
+        if (LegacyStorage(internal_format, &legacy)) {
+            unsigned error = 0;
+            if (AllocateLegacyStorage2D(target, static_cast<int>(call.Arg(1)), call.Arg(3),
+                                        call.Arg(4), legacy, &error)) {
+                return;
+            }
+            if (error != 0) {
+                StashHostError(state->pending_error);
+                PushGlError(state->pending_error, error);
+                return;
+            }
+        }
+        const unsigned format = StorageFormat(internal_format);
+        Function function = nullptr;
+        if (DriverHasExtension("GL_EXT_texture_storage")) {
+            static const auto ext = GlExtension<Function>("glTexStorage2DEXT");
+            function = ext;
+        }
+        if (function == nullptr && DriverContextVersion() >= 3 &&
+            IsCoreStorageTarget2D(target)) {
+            static const auto core = Gl<Function>("glTexStorage2D");
+            function = core;
+        }
         if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
+        function(target, static_cast<int>(call.Arg(1)), format,
+                 static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)));
+    });
+    registry.Add("glTexStorage3D", [state](HleCall& call) {
+        using Function = void (*)(unsigned int, int, unsigned int, int, int, int);
+        const unsigned target = call.Arg(0);
+        const unsigned format = call.Arg(2);
+        LegacyStorageFormat legacy{};
+        if (LegacyStorage(format, &legacy)) {
+            unsigned error = 0;
+            if (AllocateLegacyStorage3D(target, static_cast<int>(call.Arg(1)), call.Arg(3),
+                                        call.Arg(4), call.Arg(5), legacy, &error)) {
+                return;
+            }
+            if (error != 0) {
+                StashHostError(state->pending_error);
+                PushGlError(state->pending_error, error);
+                return;
+            }
+        }
+        Function function = nullptr;
+        if (DriverContextVersion() >= 3) {
+            static const auto core = Gl<Function>("glTexStorage3D");
+            function = core;
+        }
+        if (function == nullptr && IsCoreStorageTarget3D(target) &&
+            IsCoreStorageFormat(format) && HasTextureStorage3DExtension()) {
+            static const auto ext = GlExtension<Function>("glTexStorage3DEXT");
+            function = ext;
+        }
+        if (function == nullptr) return;
+        function(target, static_cast<int>(call.Arg(1)), format,
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
                  static_cast<int>(call.Arg(5)));
     });
-    registry.Add("glTexImage3D", [&registry, state](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, int, int, int, int, int, unsigned int,
-                        unsigned int, const void*)>("glTexImage3D");
-        if (function == nullptr) return;
-        PixelStore store;
-        std::uint32_t unpack_buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            store = UnpackStoreLocked(*state);
-            unpack_buffer = state->unpack_buffer;
-        }
-        const std::size_t length =
-            ImageSize3D(call.Arg(3), call.Arg(4), call.Arg(5), call.Arg(7), call.Arg(8),
-                        store.alignment, store.row_length, store.skip_rows, store.skip_pixels,
-                        store.image_height, store.skip_images);
-        const std::size_t checked = length != 0 ? length : 1;
-        void* pixels = nullptr;
-        if (unpack_buffer != 0) {
-            pixels = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(9)));
-        } else {
-            StagedRead staged(registry, call, call.Arg(9), checked);
-            if (!staged.ok()) {
-                RejectBuffer("glTexImage3D", call.Arg(9), checked);
+    registry.Add("glTexStorage3DEXT", [state](HleCall& call) {
+        using Function = void (*)(unsigned int, int, unsigned int, int, int, int);
+        const unsigned target = call.Arg(0);
+        const unsigned format = call.Arg(2);
+        LegacyStorageFormat legacy{};
+        if (LegacyStorage(format, &legacy)) {
+            unsigned error = 0;
+            if (AllocateLegacyStorage3D(target, static_cast<int>(call.Arg(1)), call.Arg(3),
+                                        call.Arg(4), call.Arg(5), legacy, &error)) {
                 return;
             }
-            pixels = staged.bytes();
+            if (error != 0) {
+                StashHostError(state->pending_error);
+                PushGlError(state->pending_error, error);
+                return;
+            }
+        }
+        Function function = nullptr;
+        if (HasTextureStorage3DExtension()) {
+            static const auto ext = GlExtension<Function>("glTexStorage3DEXT");
+            function = ext;
+        }
+        if (function == nullptr && DriverContextVersion() >= 3 &&
+            IsCoreStorageTarget3D(target) && IsCoreStorageFormat(format)) {
+            static const auto core = Gl<Function>("glTexStorage3D");
+            function = core;
+        }
+        if (function == nullptr) return;
+        function(target, static_cast<int>(call.Arg(1)), format,
+                 static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
+                 static_cast<int>(call.Arg(5)));
+    });
+    const auto add_tex_image_3d = [&registry, state](const char* name, const char* extension) {
+        using Function = void (*)(unsigned int, int, int, int, int, int, int, unsigned int,
+                                  unsigned int, const void*);
+        const Function function = extension != nullptr
+            ? GlExtensionOrCore<Function>(extension, "glTexImage3D")
+            : Gl<Function>("glTexImage3D");
+        if (function == nullptr) return;
+        registry.Add(name, [&registry, state, name, function](HleCall& call) {
+            PixelStore store;
+            {
+                const std::lock_guard lock(state->mutex);
+                store = UnpackStoreLocked(*state);
+            }
+            const std::uint32_t unpack_buffer =
+                BoundPixelBuffer(0x88ec /* GL_PIXEL_UNPACK_BUFFER */);
+            const std::size_t length =
+                ImageSize3D(call.Arg(3), call.Arg(4), call.Arg(5), call.Arg(7), call.Arg(8),
+                            store.alignment, store.row_length, store.skip_rows, store.skip_pixels,
+                            store.image_height, store.skip_images);
+            const std::size_t checked = length != 0 ? length : 1;
+            void* pixels = nullptr;
+            if (unpack_buffer != 0) {
+                pixels = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(9)));
+            } else {
+                StagedRead staged(registry, call, call.Arg(9), checked);
+                if (!staged.ok()) {
+                    RejectBuffer(name, call.Arg(9), checked);
+                    return;
+                }
+                pixels = staged.bytes();
+                function(call.Arg(0), static_cast<int>(call.Arg(1)),
+                         static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
+                         static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
+                         static_cast<int>(call.Arg(6)), call.Arg(7), call.Arg(8), pixels);
+                return;
+            }
             function(call.Arg(0), static_cast<int>(call.Arg(1)),
                      static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
                      static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
                      static_cast<int>(call.Arg(6)), call.Arg(7), call.Arg(8), pixels);
-            return;
-        }
-        function(call.Arg(0), static_cast<int>(call.Arg(1)),
-                 static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                 static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
-                 static_cast<int>(call.Arg(6)), call.Arg(7), call.Arg(8), pixels);
-    });
-    registry.Add("glTexSubImage3D", [&registry, state](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, int, int, int, int, int, int, unsigned int,
-                        unsigned int, const void*)>("glTexSubImage3D");
+        });
+    };
+    add_tex_image_3d("glTexImage3D", nullptr);
+    add_tex_image_3d("glTexImage3DOES", "glTexImage3DOES");
+    const auto add_tex_sub_image_3d = [&registry, state](const char* name,
+                                                         const char* extension) {
+        using Function = void (*)(unsigned int, int, int, int, int, int, int, int, unsigned int,
+                                  unsigned int, const void*);
+        const Function function = extension != nullptr
+            ? GlExtensionOrCore<Function>(extension, "glTexSubImage3D")
+            : Gl<Function>("glTexSubImage3D");
         if (function == nullptr) return;
-        PixelStore store;
-        std::uint32_t unpack_buffer = 0;
-        {
-            const std::lock_guard lock(state->mutex);
-            store = UnpackStoreLocked(*state);
-            unpack_buffer = state->unpack_buffer;
-        }
-        const std::size_t length =
-            ImageSize3D(call.Arg(5), call.Arg(6), call.Arg(7), call.Arg(8), call.Arg(9),
-                        store.alignment, store.row_length, store.skip_rows, store.skip_pixels,
-                        store.image_height, store.skip_images);
-        const std::size_t checked = length != 0 ? length : 1;
-        void* pixels = nullptr;
-        if (unpack_buffer != 0) {
-            pixels = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(10)));
-        } else {
-            StagedRead staged(registry, call, call.Arg(10), checked);
-            if (!staged.ok()) {
-                RejectBuffer("glTexSubImage3D", call.Arg(10), checked);
+        registry.Add(name, [&registry, state, name, function](HleCall& call) {
+            PixelStore store;
+            {
+                const std::lock_guard lock(state->mutex);
+                store = UnpackStoreLocked(*state);
+            }
+            const std::uint32_t unpack_buffer =
+                BoundPixelBuffer(0x88ec /* GL_PIXEL_UNPACK_BUFFER */);
+            const std::size_t length =
+                ImageSize3D(call.Arg(5), call.Arg(6), call.Arg(7), call.Arg(8), call.Arg(9),
+                            store.alignment, store.row_length, store.skip_rows, store.skip_pixels,
+                            store.image_height, store.skip_images);
+            const std::size_t checked = length != 0 ? length : 1;
+            void* pixels = nullptr;
+            if (unpack_buffer != 0) {
+                pixels = reinterpret_cast<void*>(static_cast<std::uintptr_t>(call.Arg(10)));
+            } else {
+                StagedRead staged(registry, call, call.Arg(10), checked);
+                if (!staged.ok()) {
+                    RejectBuffer(name, call.Arg(10), checked);
+                    return;
+                }
+                pixels = staged.bytes();
+                function(call.Arg(0), static_cast<int>(call.Arg(1)),
+                         static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
+                         static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
+                         static_cast<int>(call.Arg(6)), static_cast<int>(call.Arg(7)),
+                         call.Arg(8), call.Arg(9), pixels);
                 return;
             }
-            pixels = staged.bytes();
             function(call.Arg(0), static_cast<int>(call.Arg(1)),
                      static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
                      static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
                      static_cast<int>(call.Arg(6)), static_cast<int>(call.Arg(7)),
                      call.Arg(8), call.Arg(9), pixels);
-            return;
-        }
-        function(call.Arg(0), static_cast<int>(call.Arg(1)),
-                 static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                 static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
-                 static_cast<int>(call.Arg(6)), static_cast<int>(call.Arg(7)),
-                 call.Arg(8), call.Arg(9), pixels);
-    });
+        });
+    };
+    add_tex_sub_image_3d("glTexSubImage3D", nullptr);
+    add_tex_sub_image_3d("glTexSubImage3DOES", "glTexSubImage3DOES");
     registry.Add("glCompressedTexImage3D", [&registry, state](HleCall& call) {
         static const auto function =
             Gl<void (*)(unsigned int, int, unsigned int, int, int, int, int, int,
@@ -5081,58 +6159,6 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<int>(call.Arg(6)), static_cast<int>(call.Arg(7)),
                  call.Arg(8), size, data.bytes());
     });
-    registry.Add("glCopyTexSubImage3D", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, int, int, int, int, int, int, int)>(
-                "glCopyTexSubImage3D");
-        if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)),
-                 static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                 static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
-                 static_cast<int>(call.Arg(6)), static_cast<int>(call.Arg(7)),
-                 static_cast<int>(call.Arg(8)));
-    });
-    registry.Add("glFramebufferTextureLayer", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int, int, int)>(
-                "glFramebufferTextureLayer");
-        if (function == nullptr) return;
-        function(call.Arg(0), call.Arg(1), call.Arg(2), static_cast<int>(call.Arg(3)),
-                 static_cast<int>(call.Arg(4)));
-    });
-    registry.Add("glRenderbufferStorageMultisample", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, unsigned int, int, int)>(
-                "glRenderbufferStorageMultisample");
-        if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
-                 static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)));
-    });
-    registry.Add("glBlitFramebuffer", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, int, int, int, int, int, int, int, unsigned int,
-                        unsigned int)>("glBlitFramebuffer");
-        if (function == nullptr) return;
-        function(static_cast<int>(call.Arg(0)), static_cast<int>(call.Arg(1)),
-                 static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)),
-                 static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)),
-                 static_cast<int>(call.Arg(6)), static_cast<int>(call.Arg(7)),
-                 call.Arg(8), call.Arg(9));
-    });
-    registry.Add("glDrawBuffers", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, const unsigned int*)>("glDrawBuffers");
-        if (function == nullptr) return;
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0) return;
-        const Buffer buffers =
-            GuestBuffer(call, call.Arg(1), static_cast<std::size_t>(count) * sizeof(unsigned));
-        if (!RequireArray("glDrawBuffers", call.Arg(1), buffers,
-                          static_cast<std::size_t>(count) * sizeof(unsigned), count)) {
-            return;
-        }
-        function(count, static_cast<const unsigned int*>(buffers.bytes));
-    });
     // GL_EXT_discard_framebuffer / ES 3.0 invalidation is only advisory: the driver
     // is allowed to throw the contents of the listed attachments away. An engine
     // passes it for a target it will not read again, but the container sits between
@@ -5142,6 +6168,9 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // composite samples, and the window presented black while every draw counter
     // looked healthy. Keeping the contents costs one tile write-back per target and
     // is always correct.
+    registry.Add("glDiscardFramebufferEXT", [](HleCall&) {
+        // Advisory discard: keeping the attachments' contents is always valid.
+    });
     registry.Add("glInvalidateFramebuffer", [](HleCall&) {
         // Deliberately does nothing; see the comment above.
     });
@@ -5200,6 +6229,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         call.Return(function != nullptr && sync != nullptr ? function(sync) : 0);
     });
     registry.Add("glGetSynciv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(void*, unsigned int, int, int*, int*)>("glGetSynciv");
         void* sync = armbat::LookupHostHandle(call.Arg(0));
@@ -5221,6 +6251,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(sync, call.Arg(1), size, length, values);
     });
     registry.Add("glGetInternalformativ", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, unsigned int, int, int*)>(
                 "glGetInternalformativ");
@@ -5237,6 +6268,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), call.Arg(1), call.Arg(2), count, out);
     });
     registry.Add("glClearBufferfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, const float*)>("glClearBufferfv");
         if (function == nullptr) return;
@@ -5246,6 +6278,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<const float*>(value.bytes));
     });
     registry.Add("glClearBufferiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, const int*)>("glClearBufferiv");
         if (function == nullptr) return;
@@ -5255,6 +6288,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<const int*>(value.bytes));
     });
     registry.Add("glClearBufferuiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, const unsigned int*)>("glClearBufferuiv");
         if (function == nullptr) return;
@@ -5264,13 +6298,6 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
         function(call.Arg(0), static_cast<int>(call.Arg(1)),
                  static_cast<const unsigned int*>(value.bytes));
-    });
-    registry.Add("glClearBufferfi", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, float, int)>("glClearBufferfi");
-        if (function == nullptr) return;
-        function(call.Arg(0), static_cast<int>(call.Arg(1)), FloatArg(call, 2),
-                 static_cast<int>(call.Arg(3)));
     });
     registry.Add("glCompressedTexImage2D", [&registry, state](HleCall& call) {
         const int size = static_cast<int>(call.Arg(6));
@@ -5282,31 +6309,40 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         if (!data.ok()) {
             return;
         }
-        // ETC1 is decoded by the container: an old engine ships ETC1 pages, and a
-        // newer GPU is not required to accept them. The advertised name is true
-        // because this path exists, not because Android promises it.
+        // ETC1 and PVRTC are decoded by the container: an old engine ships
+        // compressed pages, and a newer GPU is not required to accept them. The
+        // advertised names are true because these paths exist, not because
+        // Android promises them.
         // With a pixel unpack buffer bound the argument is an offset inside that
         // buffer object, not a pointer into guest memory. The bytes are read back
         // rather than handed to the driver: a texture needs one representation
         // for its whole life, and an uncompressed update into compressed storage
-        // (or the reverse) is not something a driver has to accept. Decoding
-        // every ETC1 page here is also what makes the advertised name true on a
-        // GPU that has no ETC1 of its own.
-        if (call.Arg(2) == kEtc1Rgb8Oes) {
+        // (or the reverse) is not something a driver has to accept.
+        const unsigned format = static_cast<unsigned>(call.Arg(2));
+        const bool is_etc1 = format == kEtc1Rgb8Oes;
+        const bool is_pvrtc = IsPvrtcFormat(format);
+        const bool is_s3tc = IsDecodedS3tcFormat(format);
+        if (is_etc1 || is_pvrtc || is_s3tc) {
             std::vector<unsigned char> staged;
             const void* source = data.bytes();
             if (!data.cpu()) {
                 staged.resize(static_cast<std::size_t>(size));
-                if (!ReadBackRange(0x88ec /* GL_PIXEL_UNPACK_BUFFER */,
+                if (!ReadBackRange(state->pending_error, 0x88ec /* GL_PIXEL_UNPACK_BUFFER */,
                                    static_cast<std::intptr_t>(call.Arg(7)),
                                    static_cast<std::intptr_t>(size), staged.data())) {
                     return;
                 }
                 source = staged.data();
             }
+            const int width = static_cast<int>(call.Arg(3));
+            const int height = static_cast<int>(call.Arg(4));
             const std::vector<unsigned char> pixels =
-                DecodeEtc1(source, static_cast<std::size_t>(size),
-                           static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)));
+                is_etc1 ? DecodeEtc1(source, static_cast<std::size_t>(size), width, height)
+                : is_s3tc
+                    ? DecodeS3tcTexture(source, static_cast<std::size_t>(size), width, height,
+                                        format)
+                    : DecodePvrtcTexture(source, static_cast<std::size_t>(size), width, height,
+                                             format);
             static const auto upload =
                 Gl<void (*)(unsigned int, int, int, int, int, int, unsigned int, unsigned int,
                             const void*)>("glTexImage2D");
@@ -5349,24 +6385,34 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             return;
         }
         // Same decode as glCompressedTexImage2D, uploaded as a rectangle: the
-        // sub-image stride is its own width because ETC1 blocks start at its
-        // origin. A call that addresses a pixel unpack buffer is read back for
-        // the same reason as the image call above.
-        if (call.Arg(6) == kEtc1Rgb8Oes) {
+        // sub-image stride is its own width because compressed blocks start at
+        // its origin. A call that addresses a pixel unpack buffer is read back
+        // for the same reason as the image call above.
+        const unsigned format = static_cast<unsigned>(call.Arg(6));
+        const bool is_etc1 = format == kEtc1Rgb8Oes;
+        const bool is_pvrtc = IsPvrtcFormat(format);
+        const bool is_s3tc = IsDecodedS3tcFormat(format);
+        if (is_etc1 || is_pvrtc || is_s3tc) {
             std::vector<unsigned char> staged;
             const void* source = data.bytes();
             if (!data.cpu()) {
                 staged.resize(static_cast<std::size_t>(size));
-                if (!ReadBackRange(0x88ec /* GL_PIXEL_UNPACK_BUFFER */,
+                if (!ReadBackRange(state->pending_error, 0x88ec /* GL_PIXEL_UNPACK_BUFFER */,
                                    static_cast<std::intptr_t>(call.Arg(8)),
                                    static_cast<std::intptr_t>(size), staged.data())) {
                     return;
                 }
                 source = staged.data();
             }
+            const int width = static_cast<int>(call.Arg(4));
+            const int height = static_cast<int>(call.Arg(5));
             const std::vector<unsigned char> pixels =
-                DecodeEtc1(source, static_cast<std::size_t>(size),
-                           static_cast<int>(call.Arg(4)), static_cast<int>(call.Arg(5)));
+                is_etc1 ? DecodeEtc1(source, static_cast<std::size_t>(size), width, height)
+                : is_s3tc
+                    ? DecodeS3tcTexture(source, static_cast<std::size_t>(size), width, height,
+                                        format)
+                    : DecodePvrtcTexture(source, static_cast<std::size_t>(size), width, height,
+                                             format);
             static const auto upload =
                 Gl<void (*)(unsigned int, int, int, int, int, int, unsigned int, unsigned int,
                             const void*)>("glTexSubImage2D");
@@ -5394,73 +6440,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
                  static_cast<int>(call.Arg(5)), call.Arg(6), size, data.bytes());
     });
-    registry.Add("glCopyTexImage2D", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, unsigned int, int, int, int, int)>("glCopyTexImage2D");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2),
-                     static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
-                     static_cast<int>(call.Arg(5)), static_cast<int>(call.Arg(6)));
-        }
-    });
-    registry.Add("glCopyTexSubImage2D", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, int, int, int, int, int, int, int)>("glCopyTexSubImage2D");
-        if (function != nullptr) {
-            function(call.Arg(0), static_cast<int>(call.Arg(1)), static_cast<int>(call.Arg(2)),
-                     static_cast<int>(call.Arg(3)), static_cast<int>(call.Arg(4)),
-                     static_cast<int>(call.Arg(5)), static_cast<int>(call.Arg(6)),
-                     static_cast<int>(call.Arg(7)));
-        }
-    });
-    registry.Add("glTexParameteri", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, int)>("glTexParameteri");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
-        }
-    });
-    registry.Add("glTexParameterf", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, float)>("glTexParameterf");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1), FloatArg(call, 2));
-    });
-    registry.Add("glTexParameterfv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, const float*)>("glTexParameterfv");
-        if (function == nullptr) {
-            return;
-        }
-        const Buffer values = GuestBuffer(call, call.Arg(2), 4 * sizeof(float));
-        if (!CheckBuffer("glTexParameterfv", call.Arg(2), values, 4 * sizeof(float))) {
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), static_cast<const float*>(values.bytes));
-    });
-    registry.Add("glTexParameteriv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, const int*)>("glTexParameteriv");
-        if (function == nullptr) {
-            return;
-        }
-        const Buffer values = GuestBuffer(call, call.Arg(2), 4 * sizeof(int));
-        if (!CheckBuffer("glTexParameteriv", call.Arg(2), values, 4 * sizeof(int))) {
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), static_cast<const int*>(values.bytes));
-    });
+    AddConstParam<float>(registry, "glTexParameterfv", nullptr, "glTexParameterfv");
+    AddConstParam<int>(registry, "glTexParameteriv", nullptr, "glTexParameteriv");
     // The fixed-point twin of glTexParameterf. It is not a formatting variant:
     // the driver keeps the filter and wrap modes as real texture state, and a
     // dropped call leaves GL_NEAREST_MIPMAP_LINEAR behind. A title that uploads
     // only level 0 then owns a complete-less texture and samples black.
-    registry.Add("glTexParameterx", [](HleCall& call) {
-        static const auto function =
-            Gl1<void (*)(unsigned int, unsigned int, int)>("glTexParameterx");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)));
-        }
-    });
     registry.Add("glTexParameterxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, const int*)>("glTexParameterxv");
         const int* values = ArrayArg<int, 4>(call, call.Arg(2), "glTexParameterxv");
@@ -5469,6 +6456,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetTexParameterxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, int*)>("glGetTexParameterxv");
         if (function == nullptr) {
@@ -5479,32 +6467,8 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             function(call.Arg(0), call.Arg(1), out);
         }
     });
-    registry.Add("glGetTexParameterfv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, float*)>("glGetTexParameterfv");
-        if (function == nullptr) {
-            return;
-        }
-        float* out = reinterpret_cast<float*>(call.Mapped(call.Arg(2), 4 * sizeof(float)));
-        if (out == nullptr) {
-            RejectBuffer("glGetTexParameterfv", call.Arg(2), 4 * sizeof(float));
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), out);
-    });
-    registry.Add("glGetTexParameteriv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, int*)>("glGetTexParameteriv");
-        if (function == nullptr) {
-            return;
-        }
-        int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(2), 4 * sizeof(int)));
-        if (out == nullptr) {
-            RejectBuffer("glGetTexParameteriv", call.Arg(2), 4 * sizeof(int));
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), out);
-    });
+    AddOutParam<float>(registry, "glGetTexParameterfv", nullptr, "glGetTexParameterfv");
+    AddOutParam<int>(registry, "glGetTexParameteriv", nullptr, "glGetTexParameteriv");
 
     // ---- GLES 1.x queries ---------------------------------------------------
     //
@@ -5512,6 +6476,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // fixed-function state above. A title that seeds its own render state from
     // a query and receives nothing puts the defaults back on every frame.
     registry.Add("glGetFixedv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, int*)>("glGetFixedv");
         if (function == nullptr) {
             return;
@@ -5526,12 +6491,14 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // never see. Answering null is the only answer that cannot be dereferenced
     // into host memory.
     registry.Add("glGetPointerv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         int* out = QueryArg<int>(call, call.Arg(1), 1, "glGetPointerv");
         if (out != nullptr) {
             *out = 0;
         }
     });
     registry.Add("glGetClipPlanef", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, float*)>("glGetClipPlanef");
         if (function == nullptr) {
@@ -5543,6 +6510,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetClipPlanex", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function = Gl1<void (*)(unsigned int, int*)>("glGetClipPlanex");
         if (function == nullptr) {
             return;
@@ -5553,6 +6521,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetLightfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, float*)>("glGetLightfv");
         if (function == nullptr) {
@@ -5564,6 +6533,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetLightxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, int*)>("glGetLightxv");
         if (function == nullptr) {
@@ -5575,6 +6545,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetMaterialfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, float*)>("glGetMaterialfv");
         if (function == nullptr) {
@@ -5586,6 +6557,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetMaterialxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, int*)>("glGetMaterialxv");
         if (function == nullptr) {
@@ -5597,6 +6569,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetTexEnvfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, float*)>("glGetTexEnvfv");
         if (function == nullptr) {
@@ -5608,6 +6581,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetTexEnviv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, int*)>("glGetTexEnviv");
         if (function == nullptr) {
@@ -5619,6 +6593,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         }
     });
     registry.Add("glGetTexEnvxv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl1<void (*)(unsigned int, unsigned int, int*)>("glGetTexEnvxv");
         if (function == nullptr) {
@@ -5629,130 +6604,20 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             function(call.Arg(0), call.Arg(1), out);
         }
     });
-    registry.Add("glGenerateMipmap", [](HleCall& call) {
-        static const auto function = Gl<void (*)(unsigned int)>("glGenerateMipmap");
-        if (function != nullptr) function(call.Arg(0));
-    });
-    registry.Add("glIsTexture", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsTexture");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
 
-    // ---- framebuffer objects (core in GLES 2.0) ---------------------------
-
-    registry.Add("glGenFramebuffers", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, unsigned int*)>("glGenFramebuffers");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer out = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glGenFramebuffers", call.Arg(1), out, length, count)) {
-            return;
-        }
-        function(count, static_cast<unsigned int*>(out.bytes));
-    });
-    registry.Add("glDeleteFramebuffers", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, const unsigned int*)>("glDeleteFramebuffers");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer names = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glDeleteFramebuffers", call.Arg(1), names, length, count)) {
-            return;
-        }
-        function(count, static_cast<const unsigned int*>(names.bytes));
-    });
-    registry.Add("glBindFramebuffer", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glBindFramebuffer");
-        if (function == nullptr) {
-            return;
-        }
-        // The window may be an offscreen frame the container interposes so the
-        // finished picture can be sharpened on its way to the panel. The guest
-        // asked for its window and gets it; only the id underneath differs.
-        function(call.Arg(0), image::FramebufferFor(call.Arg(1)));
-    });
-    registry.Add("glFramebufferTexture2D", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int, int)>(
-                "glFramebufferTexture2D");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), call.Arg(2), call.Arg(3),
-                     static_cast<int>(call.Arg(4)));
-        }
-    });
-    registry.Add("glFramebufferRenderbuffer", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int, unsigned int)>(
-                "glFramebufferRenderbuffer");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), call.Arg(2), call.Arg(3));
-        }
-    });
-    registry.Add("glCheckFramebufferStatus", [](HleCall& call) {
-        static const auto function = Gl<unsigned int (*)(unsigned int)>("glCheckFramebufferStatus");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glIsFramebuffer", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsFramebuffer");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glGenRenderbuffers", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, unsigned int*)>("glGenRenderbuffers");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer out = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glGenRenderbuffers", call.Arg(1), out, length, count)) {
-            return;
-        }
-        function(count, static_cast<unsigned int*>(out.bytes));
-    });
-    registry.Add("glDeleteRenderbuffers", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(int, const unsigned int*)>("glDeleteRenderbuffers");
-        if (function == nullptr) {
-            return;
-        }
-        const int count = static_cast<int>(call.Arg(0));
-        if (count < 0 || count > 65536) {
-            return;
-        }
-        const std::size_t length = static_cast<std::size_t>(count) * sizeof(unsigned int);
-        const Buffer names = GuestBuffer(call, call.Arg(1), length);
-        if (!RequireArray("glDeleteRenderbuffers", call.Arg(1), names, length, count)) {
-            return;
-        }
-        function(count, static_cast<const unsigned int*>(names.bytes));
-    });
     // ES 3's object factories all share one shape: a count and a guest array of
     // GLuint names the driver fills. The names are the only thing that crosses
     // the boundary, so the handler validates the range and hands the arena
     // pointer over. Without these the shim exports the entry point, the call
     // succeeds, and the engine binds object zero because no name was written.
     {
-        const auto add_name_array = [&registry](const char* gen_name, const char* del_name) {
-            const auto gen = Gl<void (*)(int, unsigned int*)>(gen_name);
-            const auto del = Gl<void (*)(int, const unsigned int*)>(del_name);
+        const auto add_name_array = [&registry](const char* gen_name, const char* del_name,
+                                                 const char* host_gen = nullptr,
+                                                 const char* host_del = nullptr) {
+            const auto gen = Gl<void (*)(int, unsigned int*)>(host_gen != nullptr ? host_gen
+                                                                                   : gen_name);
+            const auto del = Gl<void (*)(int, const unsigned int*)>(host_del != nullptr ? host_del
+                                                                                         : del_name);
             const std::string gen_id = gen_name;
             const std::string del_id = del_name;
             registry.Add(gen_name, [gen, gen_id](HleCall& call) {
@@ -5787,10 +6652,17 @@ void RegisterGlesFunctions(HleRegistry& registry) {
             });
         };
         add_name_array("glGenVertexArrays", "glDeleteVertexArrays");
+        // OES/EXT aliases are what ES 2 engines call; left stubbed they never
+        // write a name and every object collapses onto zero. A GLES 1.x context has
+        // these two as well, and there the core names jump to address zero.
+        add_name_array("glGenVertexArraysOES", "glDeleteVertexArraysOES");
         add_name_array("glGenSamplers", "glDeleteSamplers");
         add_name_array("glGenQueries", "glDeleteQueries");
+        add_name_array("glGenQueriesEXT", "glDeleteQueriesEXT", "glGenQueries", "glDeleteQueries");
         add_name_array("glGenTransformFeedbacks", "glDeleteTransformFeedbacks");
         add_name_array("glGenProgramPipelines", "glDeleteProgramPipelines");
+        add_name_array("glGenProgramPipelinesEXT", "glDeleteProgramPipelinesEXT",
+                       "glGenProgramPipelines", "glDeleteProgramPipelines");
     }
 
     // Unity 5 skins on ES 3 with transform feedback: a vertex pass writes the
@@ -5798,6 +6670,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
     // varyings the program captures nothing, glBeginTransformFeedback fails,
     // and every skinned mesh is drawn from a buffer nothing wrote.
     registry.Add("glTransformFeedbackVaryings", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, int, const char* const*, unsigned int)>(
                 "glTransformFeedbackVaryings");
@@ -5829,6 +6702,7 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), count, strings.data(), call.Arg(3));
     });
     registry.Add("glGetTransformFeedbackVarying", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(unsigned int, unsigned int, int, int*, int*, unsigned int*, char*)>(
                 "glGetTransformFeedbackVarying");
@@ -5865,66 +6739,22 @@ void RegisterGlesFunctions(HleRegistry& registry) {
         function(call.Arg(0), call.Arg(1), size, length, elements, type,
                  static_cast<char*>(name.bytes));
     });
-    registry.Add("glBindRenderbuffer", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int)>("glBindRenderbuffer");
-        if (function != nullptr) function(call.Arg(0), call.Arg(1));
-    });
-    registry.Add("glRenderbufferStorage", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, int, int)>("glRenderbufferStorage");
-        if (function != nullptr) {
-            function(call.Arg(0), call.Arg(1), static_cast<int>(call.Arg(2)),
-                     static_cast<int>(call.Arg(3)));
-        }
-    });
-    registry.Add("glIsRenderbuffer", [](HleCall& call) {
-        static const auto function = Gl<unsigned char (*)(unsigned int)>("glIsRenderbuffer");
-        call.Return(function != nullptr ? function(call.Arg(0)) : 0);
-    });
-    registry.Add("glGetFramebufferAttachmentParameteriv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, unsigned int, int*)>(
-                "glGetFramebufferAttachmentParameteriv");
-        if (function == nullptr) {
-            return;
-        }
-        int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(3), sizeof(int)));
-        if (out == nullptr) {
-            RejectBuffer("glGetFramebufferAttachmentParameteriv", call.Arg(3), sizeof(int));
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), call.Arg(2), out);
-    });
-    registry.Add("glGetRenderbufferParameteriv", [](HleCall& call) {
-        static const auto function =
-            Gl<void (*)(unsigned int, unsigned int, int*)>("glGetRenderbufferParameteriv");
-        if (function == nullptr) {
-            return;
-        }
-        int* out = reinterpret_cast<int*>(call.Mapped(call.Arg(2), sizeof(int)));
-        if (out == nullptr) {
-            RejectBuffer("glGetRenderbufferParameteriv", call.Arg(2), sizeof(int));
-            return;
-        }
-        function(call.Arg(0), call.Arg(1), out);
-    });
-
     // ---- readback and synchronisation -------------------------------------
 
     registry.Add("glReadPixels", [state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
         static const auto function =
             Gl<void (*)(int, int, int, int, unsigned int, unsigned int, void*)>("glReadPixels");
         if (function == nullptr) {
             return;
         }
         PixelStore store;
-        std::uint32_t pack_buffer = 0;
         {
             const std::lock_guard lock(state->mutex);
             store = PackStoreLocked(*state);
-            pack_buffer = state->pack_buffer;
         }
+        const std::uint32_t pack_buffer =
+            BoundPixelBuffer(0x88eb /* GL_PIXEL_PACK_BUFFER */);
         const std::size_t length = ImageSize(call.Arg(2), call.Arg(3), call.Arg(4), call.Arg(5),
                                              store.alignment, store.row_length, store.skip_rows,
                                              store.skip_pixels);
@@ -5947,14 +6777,365 @@ void RegisterGlesFunctions(HleRegistry& registry) {
                  static_cast<int>(call.Arg(2)), static_cast<int>(call.Arg(3)), call.Arg(4),
                  call.Arg(5), pixels);
     });
-    registry.Add("glFlush", [](HleCall&) {
-        static const auto function = Gl<void (*)(void)>("glFlush");
-        if (function != nullptr) function();
+
+    // ---- GLES 3.0 queries, samplers and instanced draws --------------------
+
+    registry.Add("glDrawRangeElements", [&registry, state](HleCall& call) {
+        static const auto function = Gl<void (*)(unsigned int, unsigned int, unsigned int, int,
+                                                  unsigned int, const void*)>(
+            "glDrawRangeElements");
+        if (function == nullptr) {
+            return;
+        }
+        const GuestArena::ReadLease draw_lock = call.LockForRead();
+        const ElementDraw draw =
+            PrepareElementDraw(call, registry, state, "glDrawRangeElements",
+                               static_cast<int>(call.Arg(3)), call.Arg(4), call.Arg(5));
+        if (!draw.ok) {
+            return;
+        }
+        function(call.Arg(0), call.Arg(1), call.Arg(2), static_cast<int>(call.Arg(3)),
+                 call.Arg(4), draw.indices);
     });
-    registry.Add("glFinish", [](HleCall&) {
-        static const auto function = Gl<void (*)(void)>("glFinish");
-        if (function != nullptr) function();
+    const auto add_draw_instanced = [&registry, state](const char* name, const char* extension) {
+        using Function = void (*)(unsigned int, int, unsigned int, const void*, int);
+        registry.Add(name, [&registry, state, name, extension, core = "glDrawElementsInstanced",
+                            function = Function(nullptr), tried = false](HleCall& call) mutable {
+            if (!tried) {
+                tried = true;
+                function = extension != nullptr
+                    ? GlExtensionOrCore<Function>(extension, core)
+                    : Gl<Function>(core);
+            }
+            if (function == nullptr) {
+                return;
+            }
+            const GuestArena::ReadLease draw_lock = call.LockForRead();
+            const ElementDraw draw =
+                PrepareElementDraw(call, registry, state, name, static_cast<int>(call.Arg(1)),
+                                   call.Arg(2), call.Arg(3), 0, static_cast<int>(call.Arg(4)));
+            if (!draw.ok) {
+                return;
+            }
+            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), draw.indices,
+                     static_cast<int>(call.Arg(4)));
+        });
+    };
+    add_draw_instanced("glDrawElementsInstanced", nullptr);
+    add_draw_instanced("glDrawElementsInstancedEXT", "glDrawElementsInstancedEXT");
+    add_draw_instanced("glDrawElementsInstancedANGLE", "glDrawElementsInstancedANGLE");
+    add_draw_instanced("glDrawElementsInstancedNV", "glDrawElementsInstancedNV");
+
+    const auto add_draw_range_base_vertex = [&registry, state](const char* name,
+                                                               const char* extension) {
+        using Function =
+            void (*)(unsigned int, unsigned int, unsigned int, int, unsigned int, const void*,
+                     int);
+        registry.Add(name, [&registry, state, name, extension,
+                            core = "glDrawRangeElementsBaseVertex", function = Function(nullptr),
+                            tried = false](HleCall& call) mutable {
+            if (!tried) {
+                tried = true;
+                function = extension != nullptr
+                    ? GlExtensionOrCore<Function>(extension, core)
+                    : Gl<Function>(core);
+            }
+            if (function == nullptr) {
+                return;
+            }
+            const GuestArena::ReadLease draw_lock = call.LockForRead();
+            const int base_vertex = static_cast<int>(call.Arg(6));
+            const ElementDraw draw =
+                PrepareElementDraw(call, registry, state, name, static_cast<int>(call.Arg(3)),
+                                   call.Arg(4), call.Arg(5), base_vertex);
+            if (!draw.ok) {
+                return;
+            }
+            function(call.Arg(0), call.Arg(1), call.Arg(2), static_cast<int>(call.Arg(3)),
+                     call.Arg(4), draw.indices, base_vertex);
+        });
+    };
+    add_draw_range_base_vertex("glDrawRangeElementsBaseVertex", nullptr);
+    add_draw_range_base_vertex("glDrawRangeElementsBaseVertexEXT",
+                               "glDrawRangeElementsBaseVertexEXT");
+    add_draw_range_base_vertex("glDrawRangeElementsBaseVertexOES",
+                               "glDrawRangeElementsBaseVertexOES");
+
+    const auto add_draw_instanced_base_vertex = [&registry, state](const char* name,
+                                                                   const char* extension) {
+        using Function = void (*)(unsigned int, int, unsigned int, const void*, int, int);
+        registry.Add(name, [&registry, state, name, extension,
+                            core = "glDrawElementsInstancedBaseVertex",
+                            function = Function(nullptr), tried = false](HleCall& call) mutable {
+            if (!tried) {
+                tried = true;
+                function = extension != nullptr
+                    ? GlExtensionOrCore<Function>(extension, core)
+                    : Gl<Function>(core);
+            }
+            if (function == nullptr) {
+                return;
+            }
+            const GuestArena::ReadLease draw_lock = call.LockForRead();
+            const int base_vertex = static_cast<int>(call.Arg(5));
+            const int instances = static_cast<int>(call.Arg(4));
+            const ElementDraw draw =
+                PrepareElementDraw(call, registry, state, name, static_cast<int>(call.Arg(1)),
+                                   call.Arg(2), call.Arg(3), base_vertex, instances);
+            if (!draw.ok) {
+                return;
+            }
+            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), draw.indices,
+                     instances, base_vertex);
+        });
+    };
+    add_draw_instanced_base_vertex("glDrawElementsInstancedBaseVertex", nullptr);
+    add_draw_instanced_base_vertex("glDrawElementsInstancedBaseVertexEXT",
+                                   "glDrawElementsInstancedBaseVertexEXT");
+    add_draw_instanced_base_vertex("glDrawElementsInstancedBaseVertexOES",
+                                   "glDrawElementsInstancedBaseVertexOES");
+    registry.Add("glDrawElementsInstancedBaseInstanceEXT", [&registry, state](HleCall& call) {
+        using Function =
+            void (*)(unsigned int, int, unsigned int, const void*, int, unsigned int);
+        static const Function function =
+            GlExtension<Function>("glDrawElementsInstancedBaseInstanceEXT");
+        if (function == nullptr) {
+            return;
+        }
+        const GuestArena::ReadLease draw_lock = call.LockForRead();
+        const int instances = static_cast<int>(call.Arg(4));
+        const std::uint32_t base_instance = call.Arg(5);
+        const ElementDraw draw = PrepareElementDraw(
+            call, registry, state, "glDrawElementsInstancedBaseInstanceEXT",
+            static_cast<int>(call.Arg(1)), call.Arg(2), call.Arg(3), 0, instances,
+            base_instance);
+        if (!draw.ok) {
+            return;
+        }
+        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), draw.indices,
+                 instances, base_instance);
     });
+    registry.Add("glDrawElementsInstancedBaseVertexBaseInstanceEXT",
+                 [&registry, state](HleCall& call) {
+        using Function = void (*)(unsigned int, int, unsigned int, const void*, int, int,
+                                  unsigned int);
+        static const Function function =
+            GlExtension<Function>("glDrawElementsInstancedBaseVertexBaseInstanceEXT");
+        if (function == nullptr) {
+            return;
+        }
+        const GuestArena::ReadLease draw_lock = call.LockForRead();
+        const int instances = static_cast<int>(call.Arg(4));
+        const int base_vertex = static_cast<int>(call.Arg(5));
+        const std::uint32_t base_instance = call.Arg(6);
+        const ElementDraw draw = PrepareElementDraw(
+            call, registry, state, "glDrawElementsInstancedBaseVertexBaseInstanceEXT",
+            static_cast<int>(call.Arg(1)), call.Arg(2), call.Arg(3), base_vertex, instances,
+            base_instance);
+        if (!draw.ok) {
+            return;
+        }
+        function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), draw.indices,
+                 instances, base_vertex, base_instance);
+    });
+
+    registry.Add("glCopyBufferSubData", [state](HleCall& call) {
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, std::intptr_t, std::intptr_t,
+                        std::ptrdiff_t)>("glCopyBufferSubData");
+        if (function == nullptr) {
+            return;
+        }
+        const std::int32_t read_offset = static_cast<std::int32_t>(call.Arg(2));
+        const std::int32_t write_offset = static_cast<std::int32_t>(call.Arg(3));
+        const std::int32_t size = static_cast<std::int32_t>(call.Arg(4));
+        function(call.Arg(0), call.Arg(1), read_offset, write_offset, size);
+        SyncCopiedIndexData(state, call.Arg(1), write_offset, size);
+    });
+    registry.Add("glCopyBufferSubDataNV", [state](HleCall& call) {
+        using Function = void (*)(unsigned int, unsigned int, std::intptr_t, std::intptr_t,
+                                  std::ptrdiff_t);
+        static const Function function = GlExtensionOrCore<Function>(
+            "glCopyBufferSubDataNV", "glCopyBufferSubData");
+        if (function == nullptr) {
+            return;
+        }
+        const std::int32_t read_offset = static_cast<std::int32_t>(call.Arg(2));
+        const std::int32_t write_offset = static_cast<std::int32_t>(call.Arg(3));
+        const std::int32_t size = static_cast<std::int32_t>(call.Arg(4));
+        function(call.Arg(0), call.Arg(1), read_offset, write_offset, size);
+        SyncCopiedIndexData(state, call.Arg(1), write_offset, size);
+    });
+    registry.Add("glGetFragDataLocation", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<int (*)(unsigned int, const char*)>("glGetFragDataLocation");
+        std::string name;
+        if (function == nullptr || !call.ReadCString(call.Arg(1), name, 1024)) {
+            call.Return(0xffffffffu);
+            return;
+        }
+        call.Return(static_cast<std::uint32_t>(function(call.Arg(0), name.c_str())));
+    });
+    registry.Add("glGetInteger64v", [state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, std::int64_t*)>("glGetInteger64v");
+        if (function == nullptr) {
+            return;
+        }
+        const std::size_t length =
+            ValueCountQuery(state->pending_error, call.Arg(0)) * sizeof(std::int64_t);
+        std::int64_t* out = length != 0
+            ? reinterpret_cast<std::int64_t*>(call.Mapped(call.Arg(1), length))
+            : nullptr;
+        if (length != 0 && out == nullptr) {
+            RejectBuffer("glGetInteger64v", call.Arg(1), length);
+            return;
+        }
+        function(call.Arg(0), out);
+    });
+    AddOutValue<std::int64_t>(registry, "glGetInteger64i_v", nullptr, "glGetInteger64i_v");
+    AddOutValue<std::int64_t>(registry, "glGetBufferParameteri64v", nullptr,
+                              "glGetBufferParameteri64v");
+    AddOutValue<int>(registry, "glGetIntegeri_v", nullptr, "glGetIntegeri_v");
+    AddOutValue<int>(registry, "glGetQueryiv", nullptr, "glGetQueryiv");
+    AddOutValue<unsigned int>(registry, "glGetQueryObjectuiv", nullptr,
+                              "glGetQueryObjectuiv");
+    AddOutValue<int>(registry, "glGetFramebufferParameteriv", nullptr,
+                     "glGetFramebufferParameteriv");
+    // These three can return four components depending on the query.
+    AddOutParam<unsigned char>(registry, "glGetBooleani_v", nullptr, "glGetBooleani_v", 0);
+    AddOutParam<int>(registry, "glGetVertexAttribIiv", nullptr, "glGetVertexAttribIiv");
+    AddOutParam<unsigned int>(registry, "glGetVertexAttribIuiv", nullptr,
+                              "glGetVertexAttribIuiv");
+    AddOutParam<float>(registry, "glGetSamplerParameterfv", nullptr, "glGetSamplerParameterfv");
+    AddOutParam<int>(registry, "glGetSamplerParameteriv", nullptr, "glGetSamplerParameteriv");
+    AddOutParam<int>(registry, "glGetSamplerParameterIiv", nullptr, "glGetSamplerParameterIiv");
+    AddOutParam<int>(registry, "glGetSamplerParameterIivOES", "glGetSamplerParameterIivOES",
+                     "glGetSamplerParameterIiv");
+    AddOutParam<int>(registry, "glGetSamplerParameterIivEXT", "glGetSamplerParameterIivEXT",
+                     "glGetSamplerParameterIiv");
+    AddOutParam<unsigned int>(registry, "glGetSamplerParameterIuiv", nullptr,
+                              "glGetSamplerParameterIuiv");
+    AddOutParam<unsigned int>(registry, "glGetSamplerParameterIuivOES",
+                              "glGetSamplerParameterIuivOES", "glGetSamplerParameterIuiv");
+    AddOutParam<unsigned int>(registry, "glGetSamplerParameterIuivEXT",
+                              "glGetSamplerParameterIuivEXT", "glGetSamplerParameterIuiv");
+    AddOutParam<int>(registry, "glGetTexParameterIiv", nullptr, "glGetTexParameterIiv");
+    AddOutParam<int>(registry, "glGetTexParameterIivOES", "glGetTexParameterIivOES",
+                     "glGetTexParameterIiv");
+    AddOutParam<int>(registry, "glGetTexParameterIivEXT", "glGetTexParameterIivEXT",
+                     "glGetTexParameterIiv");
+    AddOutParam<unsigned int>(registry, "glGetTexParameterIuiv", nullptr,
+                              "glGetTexParameterIuiv");
+    AddOutParam<unsigned int>(registry, "glGetTexParameterIuivOES", "glGetTexParameterIuivOES",
+                              "glGetTexParameterIuiv");
+    AddOutParam<unsigned int>(registry, "glGetTexParameterIuivEXT", "glGetTexParameterIuivEXT",
+                              "glGetTexParameterIuiv");
+    AddConstParam<float>(registry, "glSamplerParameterfv", nullptr, "glSamplerParameterfv");
+    AddConstParam<int>(registry, "glSamplerParameteriv", nullptr, "glSamplerParameteriv");
+    AddConstParam<int>(registry, "glSamplerParameterIiv", nullptr, "glSamplerParameterIiv");
+    AddConstParam<int>(registry, "glSamplerParameterIivOES", "glSamplerParameterIivOES",
+                       "glSamplerParameterIiv");
+    AddConstParam<int>(registry, "glSamplerParameterIivEXT", "glSamplerParameterIivEXT",
+                       "glSamplerParameterIiv");
+    AddConstParam<unsigned int>(registry, "glSamplerParameterIuiv", nullptr,
+                                "glSamplerParameterIuiv");
+    AddConstParam<unsigned int>(registry, "glSamplerParameterIuivOES",
+                                "glSamplerParameterIuivOES", "glSamplerParameterIuiv");
+    AddConstParam<unsigned int>(registry, "glSamplerParameterIuivEXT",
+                                "glSamplerParameterIuivEXT", "glSamplerParameterIuiv");
+    AddConstParam<int>(registry, "glTexParameterIiv", nullptr, "glTexParameterIiv");
+    AddConstParam<int>(registry, "glTexParameterIivOES", "glTexParameterIivOES",
+                       "glTexParameterIiv");
+    AddConstParam<int>(registry, "glTexParameterIivEXT", "glTexParameterIivEXT",
+                       "glTexParameterIiv");
+    AddConstParam<unsigned int>(registry, "glTexParameterIuiv", nullptr,
+                                "glTexParameterIuiv");
+    AddConstParam<unsigned int>(registry, "glTexParameterIuivOES", "glTexParameterIuivOES",
+                                "glTexParameterIuiv");
+    AddConstParam<unsigned int>(registry, "glTexParameterIuivEXT", "glTexParameterIuivEXT",
+                                "glTexParameterIuiv");
+    registry.Add("glGetTexLevelParameterfv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int, float*)>("glGetTexLevelParameterfv");
+        if (function == nullptr) {
+            return;
+        }
+        float* out = QueryArg<float>(call, call.Arg(3), 1, "glGetTexLevelParameterfv");
+        if (out != nullptr) {
+            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), out);
+        }
+    });
+    registry.Add("glGetTexLevelParameteriv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, int, unsigned int, int*)>("glGetTexLevelParameteriv");
+        if (function == nullptr) {
+            return;
+        }
+        int* out = QueryArg<int>(call, call.Arg(3), 1, "glGetTexLevelParameteriv");
+        if (out != nullptr) {
+            function(call.Arg(0), static_cast<int>(call.Arg(1)), call.Arg(2), out);
+        }
+    });
+    registry.Add("glGetMultisamplefv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, unsigned int, float*)>("glGetMultisamplefv");
+        if (function == nullptr) {
+            return;
+        }
+        float* out = QueryArg<float>(call, call.Arg(2), 2, "glGetMultisamplefv");
+        if (out != nullptr) {
+            function(call.Arg(0), call.Arg(1), out);
+        }
+    });
+    registry.Add("glVertexAttribI4iv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, const int*)>("glVertexAttribI4iv");
+        const int* values = ArrayArg<int, 4>(call, call.Arg(1), "glVertexAttribI4iv");
+        if (function != nullptr && values != nullptr) {
+            function(call.Arg(0), values);
+        }
+    });
+    registry.Add("glVertexAttribI4uiv", [](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        static const auto function =
+            Gl<void (*)(unsigned int, const unsigned int*)>("glVertexAttribI4uiv");
+        const unsigned int* values =
+            ArrayArg<unsigned int, 4>(call, call.Arg(1), "glVertexAttribI4uiv");
+        if (function != nullptr && values != nullptr) {
+            function(call.Arg(0), values);
+        }
+    });
+    const auto get_buffer_pointer = [state](HleCall& call) {
+        const GuestArena::ReadLease call_lock = call.LockForRead();
+        std::uint32_t* out =
+            reinterpret_cast<std::uint32_t*>(call.Mapped(call.Arg(2), sizeof(std::uint32_t)));
+        if (out == nullptr) {
+            RejectBuffer("glGetBufferPointerv", call.Arg(2), sizeof(std::uint32_t));
+            return;
+        }
+        *out = 0;
+        if (call.Arg(1) != 0x88bd /* GL_BUFFER_MAP_POINTER */) {
+            return;
+        }
+        const std::uint32_t buffer = BoundBuffer(call.Arg(0));
+        if (buffer == 0) {
+            return;
+        }
+        const std::lock_guard lock(state->mutex);
+        const auto found = state->mappings.find(BufferKey(ShareGroup(*state), buffer));
+        if (found != state->mappings.end()) {
+            *out = found->second.cell;
+        }
+    };
+    registry.Add("glGetBufferPointerv", get_buffer_pointer);
+    registry.Add("glGetBufferPointervOES", get_buffer_pointer);
 }
 
 }  // namespace armbat

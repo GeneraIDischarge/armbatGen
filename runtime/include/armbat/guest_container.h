@@ -14,6 +14,25 @@ class GuestHeap;
 class HleRegistry;
 class DynamicLoader;
 class JniBridge;
+struct GuestSignalInfo;
+
+// Routes a thread-directed guest signal to the thread that can answer it.
+// A platform thread borrows a parked lender's TLS and stack to run guest code;
+// while it is inside that call the signal belongs to the borrower, and while the
+// borrower is outside guest code it belongs to the parked lender, whose own guest
+// thread can still run the handler. Returns the host tid to wake, or 0 when no
+// live machine owns the target.
+std::uint32_t RouteGuestSignal(std::uint32_t tid, const GuestSignalInfo& signal);
+
+// Whether the thread a signal for `tid` goes to blocks it. The signal then waits
+// there, also when its default action would end the process.
+bool GuestSignalBlocked(std::uint32_t tid, int signal);
+
+// Takes one deliverable signal from a machine and marks its handler as in flight.
+// Signal 0 when none is queued. The two functions hold the context routing lock so a
+// borrower cannot enter the guest between taking the bit and starting the handler.
+GuestSignalInfo TakeGuestSignalForDelivery(A32Machine& machine);
+void FinishGuestSignalDelivery(A32Machine& machine);
 
 // One guest world for one application: the arena, the machine and the HLE
 // subsystems that its libraries can reach while being mapped and initialized.
@@ -24,6 +43,9 @@ class JniBridge;
 // The archive's own network switch. Set before Start(); the kernel reads it
 // when it is built and answers the guest's sockets accordingly.
 void SetGuestNetworkEnabled(bool enabled);
+
+// Whether the archive declares itself an S3TC edition. Call before it starts.
+void SetGuestS3tcTextures(bool declared);
 
 class GuestContainer {
 public:
@@ -38,10 +60,11 @@ public:
     bool Start(std::string* error);
     bool Started() const;
 
-    // Maps every ARMv7 library of the APK, runs its initializers and returns the
-    // report. `target_sdk` is the archive's targetSdkVersion, which the guest's
-    // linker needs to enable the legacy behaviour the application was built
-    // against. `error` explains the first library that could not be completed.
+    // Indexes every ARMv7 library of the APK and returns the report. Nothing is
+    // mapped here: an archive's initializers run when its Java side asks for the
+    // library, exactly as they do on a device. `target_sdk` is the archive's
+    // targetSdkVersion, which the guest's linker needs to enable the legacy
+    // behaviour the application was built against.
     std::string LoadApk(const std::string& apk_path, const std::string& cache_dir,
                         std::uint32_t target_sdk, std::string* error);
 
@@ -83,6 +106,13 @@ public:
     // The library is remembered so a later launch can run its JNI_OnLoad again.
     LoadResult LoadGuestLibrary(const std::string& path, std::string* error);
 
+    // Maps one library the APK shipped, named as System.loadLibrary names it
+    // ("GameMain"), by its file ("libGameMain.so") or by its soname, running
+    // its dependencies first and then its own initializers at the moment the
+    // guest's Java asks for it. Answers false with an empty `error` when the
+    // archive has no such library, and with the reason when mapping failed.
+    bool LoadArchiveLibrary(const std::string& name, std::string* error);
+
     // Re-arms the JNI_OnLoad of every library the guest has mapped. A new
     // launch defines the archive's Java classes again with a fresh class
     // loader, and each library has to bind its natives to those classes; the
@@ -116,12 +146,13 @@ public:
     std::string StartNativeActivity(const std::string& data_path);
 
     // The guest's own folders on the shared storage: the stand-ins for
-    // /data/data/<package> and /sdcard/Android/obb/<package>, the package the
-    // archive was built as, and the folder the guest sees as its /sdcard. Set
-    // before LoadApk; both the kernel's path mapper and the native activity's
-    // paths are built from them.
-    void SetGuestStorage(const std::string& data_root, const std::string& obb_root,
-                         const std::string& package_name, const std::string& shared_root);
+    // /data/data/<package>, /sdcard/Android/data/<package> and
+    // /sdcard/Android/obb/<package>, the package the archive was built as, and
+    // the folder the guest sees as its /sdcard. Set before LoadApk; both the
+    // kernel's path mapper and the native activity's paths are built from them.
+    void SetGuestStorage(const std::string& data_root, const std::string& external_root,
+                         const std::string& obb_root, const std::string& package_name,
+                         const std::string& shared_root);
 
     // The activity object the archive calls back into. ANativeActivity.clazz is
     // a global reference the platform makes before onCreate, and an archive that
@@ -148,6 +179,9 @@ public:
     // it was resized and that it needs to redraw, in the platform's order.
     std::string ResizeNativeWindow();
 
+    // The window asks for a redraw without a resize.
+    std::string RedrawNativeWindow();
+
     // "libminecraftpe.so+0x12345 in SomeSymbol", for crash reports.
     std::string DescribeAddress(std::uint32_t address) const;
 
@@ -170,6 +204,7 @@ public:
 
 private:
     struct Impl;
+    bool LoadArchiveLibraryAt(std::size_t index, std::string* error);
     std::unique_ptr<Impl> impl_;
 };
 

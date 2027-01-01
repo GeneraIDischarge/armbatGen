@@ -44,6 +44,39 @@ class ApkManifestTest {
     }
 
     @Test
+    fun skipsComponentInsideActivity() {
+        // As in Shark Dash: the receiver comes before the activity's own filter.
+        val manifest = document(
+            element(
+                "manifest",
+                element(
+                    "application",
+                    element(
+                        "activity",
+                        mapOf("name" to "com.example.Game"),
+                        element(
+                            "receiver",
+                            mapOf("name" to "com.example.Network"),
+                            element("intent-filter", element("action", mapOf("name" to "CHANGE"))),
+                        ),
+                        launcherFilter(),
+                    ),
+                    element(
+                        "activity",
+                        mapOf("name" to "com.example.Splash"),
+                        element("intent-filter", element("action", main())),
+                    ),
+                ),
+            ),
+        )
+
+        assertEquals("com.example.Game", ApkManifest.launcherActivity(manifest))
+        val filters = ApkManifest.filters(manifest, null)
+        assertEquals(setOf(ApkManifest.Kind.ACTIVITY), filters.keys)
+        assertEquals(1, filters.getValue(ApkManifest.Kind.ACTIVITY)["com.example.Game"]?.size)
+    }
+
+    @Test
     fun skipsDisabledLauncher() {
         val manifest = document(
             element(
@@ -112,6 +145,26 @@ class ApkManifestTest {
         )
 
         assertNull(ApkManifest.launcherActivity(manifest))
+    }
+
+    @Test
+    fun readsTextureFormats() {
+        val manifest = document(
+            element(
+                "manifest",
+                element(
+                    "supports-gl-texture",
+                    mapOf("name" to "GL_EXT_texture_compression_s3tc"),
+                ),
+                element("application"),
+            ),
+        )
+
+        assertEquals(
+            setOf("GL_EXT_texture_compression_s3tc"),
+            ApkManifest.glTextures(manifest),
+        )
+        assertEquals(emptySet<String>(), ApkManifest.glTextures(residentEvilShaped(utf8 = false)))
     }
 
     @Test

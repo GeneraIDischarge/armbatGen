@@ -17,8 +17,10 @@
 
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
+#include "armbat/guest_container.h"
 #include "armbat/guest_modules.h"
 #include "armbat/guest_pthread.h"
+#include "armbat/guest_timer.h"
 #include "armbat/trace.h"
 
 namespace armbat {
@@ -58,19 +60,10 @@ constexpr std::uint32_t kSaRestart = 0x10000000u;
 constexpr std::uint32_t kSaNodefer = 0x40000000u;
 constexpr std::uint32_t kSigDfl = 0;
 constexpr std::uint32_t kSigIgn = 1;
-// si_code for a thread-directed signal sent with tkill; the guest's handlers
-// only compare it against SI_USER/SI_TKILL.
-constexpr std::uint32_t kSiTkill = static_cast<std::uint32_t>(-6);
-
-struct Action {
-    std::uint32_t handler = kSigDfl;
-    std::uint32_t flags = 0;
-    std::uint32_t restorer = 0;
-    // sa_mask: signals the handler blocks while it runs. libmono's Boehm suspend
-    // handler is installed with every signal in it, which is what keeps the
-    // restart signal queued instead of running it inside the suspend handler.
-    std::uint64_t mask = 0;
-};
+// sa_mask: signals the handler blocks while it runs. libmono's Boehm suspend
+// handler is installed with every signal in it, which is what keeps the restart
+// signal queued instead of running it inside the suspend handler.
+using Action = GuestSignalAction;
 
 GuestArena* g_arena = nullptr;
 std::mutex g_actions_mutex;
@@ -93,6 +86,16 @@ constexpr std::uint32_t kSiSegv = 11;
 constexpr std::uint32_t kSegvMaperr = 1;  // the page is not mapped at all
 constexpr std::uint32_t kSegvAccerr = 2;  // the page exists, the access does not
 constexpr std::uint32_t kThumbCpsr = 0x20;
+
+// The restorer runs `mov r7, #__NR_rt_sigreturn; svc #0` from the trap page,
+// whose first word is the halt instruction. A handler that returns normally
+// lands here; one that siglongjmp()s abandons the stack frame below.
+constexpr std::uint32_t kSignalRestorer = 0x00f00100;
+constexpr std::uint32_t kSyncFrameSize = 0x520;
+constexpr std::uint32_t kSyncSavedMaskOffset = 0x500;
+constexpr std::uint32_t kSyncMagicOffset = 0x508;
+constexpr std::uint32_t kSyncMagic = 0x53494752u;  // "SIGR"
+constexpr std::uint32_t kHandlerStackSlack = 256;
 
 std::atomic<std::uint64_t> g_frame_used[kFrameWords];
 
@@ -153,6 +156,15 @@ void InitGuestSignals(GuestArena& arena) {
                             "signals: cannot map the signal frame page");
         return;
     }
+    if (!arena.IsWritable(kSignalRestorer, 8)) {
+        ARMBAT_LOG_ERROR("Armbat", "signals: cannot write the signal restorer");
+        return;
+    }
+    const std::uint32_t restorer[2] = {
+        0xE3A070ADu,  // mov r7, #173
+        0xEF000000u,  // svc #0
+    };
+    std::memcpy(arena.Ptr(kSignalRestorer), restorer, sizeof(restorer));
 
     struct sigaction action {};
     action.sa_handler = WakeupHandler;
@@ -205,6 +217,14 @@ void SetGuestSignalAction(int signal, std::uint32_t handler, std::uint32_t flags
     g_actions[signal].mask = mask;
 }
 
+GuestSignalAction GetGuestSignalAction(int signal) {
+    if (signal <= 0 || signal >= 65) {
+        return {};
+    }
+    const std::lock_guard lock(g_actions_mutex);
+    return g_actions[signal];
+}
+
 bool HasGuestSignalHandler(int signal) {
     if (signal <= 0 || signal >= 65) {
         return false;
@@ -230,34 +250,38 @@ bool GuestSignalsRestart(std::uint64_t deliverable) {
     return true;
 }
 
-bool SendGuestSignal(std::uint32_t tid, int signal) {
-    if (signal <= 0 || signal >= 65) {
-        return false;
-    }
+std::array<std::uint32_t, 32> GuestSiginfo(const GuestSignalInfo& signal) {
+    // siginfo_t on ARM32: int si_signo, si_errno, si_code, then the union.
+    return {signal.signal, 0,           static_cast<std::uint32_t>(signal.code),
+            signal.timer,  signal.overrun, signal.value};
+}
+
+bool SendGuestSignal(std::uint32_t tid, const GuestSignalInfo& signal) {
     // A guest thread running on a borrowed context carries the lender's
     // identity: bionic answers pthread_self() with the lender's pthread, and the
     // tid cached in it is what raise(), pthread_kill() and a collector's
-    // stop-the-world address. The signal belongs to whoever runs on that
-    // context, not to the lender parked in the container's stub.
-    tid = BorrowingThreadForLender(tid);
-    if (FindLiveGuestThread(tid) == nullptr) {
+    // stop-the-world address. RouteGuestSignal sends it to the borrower while
+    // that platform thread is inside guest code and to the parked lender while
+    // it is back in host/Java code.
+    const std::uint32_t target = RouteGuestSignal(tid, signal);
+    if (target == 0) {
         return false;
     }
-    RequestSignalForThread(tid, static_cast<int>(signal));
     // A thread blocked in a syscall has no instruction stream to interrupt: the
     // host signal makes that syscall fail with EINTR, and the guest's retry runs
     // through an SVC, which is the safe point where its handler is delivered.
-    return ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(tid), kWakeupSignal) == 0;
+    return ::syscall(__NR_tgkill, ::getpid(), static_cast<int>(target), kWakeupSignal) == 0;
 }
 
-void DeliverGuestSignals(A32Machine& machine) {
+int DeliverGuestSignals(A32Machine& machine) {
     if (!g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
-        return;
+        return 0;
     }
     for (;;) {
-        const std::uint32_t signal = machine.TakePendingSignal();
+        const GuestSignalInfo taken = TakeGuestSignalForDelivery(machine);
+        const std::uint32_t signal = taken.signal;
         if (signal == 0) {
-            return;
+            return 0;
         }
         Action action;
         {
@@ -265,9 +289,13 @@ void DeliverGuestSignals(A32Machine& machine) {
             action = g_actions[signal];
         }
         if (action.handler == kSigDfl || action.handler == kSigIgn) {
-            // SIG_DFL termination is not emulated: the container never had
-            // signal semantics, and killing the whole guest for a signal it
-            // ignored would be a regression, not a feature.
+            // A signal that had a handler when it was sent does not end the
+            // process: the container can deliver it later than a device would,
+            // after the guest took the handler away.
+            FinishGuestSignalDelivery(machine);
+            if (action.handler == kSigDfl && taken.ends_process) {
+                return static_cast<int>(signal);
+            }
             continue;
         }
 
@@ -275,14 +303,13 @@ void DeliverGuestSignals(A32Machine& machine) {
         if (frame == 0) {
             // Every frame is with a handler that is still running. Leaving the
             // signal pending offers it again at the next safe point.
-            machine.RequestSignal(signal);
-            return;
+            machine.RequestSignal(taken);
+            FinishGuestSignalDelivery(machine);
+            return 0;
         }
-        // siginfo_t on ARM32: int si_signo, si_errno, si_code, then the union.
-        std::uint32_t info[32] = {};
-        info[0] = signal;
-        info[2] = kSiTkill;
-        std::memcpy(g_arena->Ptr(frame), info, sizeof(info));
+        NoteGuestTimerSignal(taken);
+        const auto info = GuestSiginfo(taken);
+        std::memcpy(g_arena->Ptr(frame), info.data(), sizeof(info));
         // The handler gets the context the thread was interrupted with. It used
         // to be zeroed: a handler that only read si_signo was fine, and a
         // collector's suspend handler -- which walks the stack the context names
@@ -314,6 +341,7 @@ void DeliverGuestSignals(A32Machine& machine) {
         machine.CallNestedPreservingRegisters(action.handler, arguments);
         machine.SetBlockedSignals(previous);
         ReleaseFrame(frame);
+        FinishGuestSignalDelivery(machine);
     }
 }
 
@@ -397,6 +425,14 @@ bool DeliverGuestFault(A32Machine& machine, std::uint32_t address) {
     machine.CallNestedPreservingRegisters(action.handler, arguments);
     depth = 0;
     machine.SetBlockedSignals(previous);
+    if (machine.NestedHandlerFailed()) {
+        // The handler itself faulted or stopped: it never reached a return, so
+        // the interrupted context is untouched and retrying the fault would run
+        // a dead handler again until the retry watchdog fires. The nested
+        // failure has already been reported; let the caller report this fault.
+        ReleaseFrame(frame);
+        return false;
+    }
 
     // The handler ran with the interrupted file saved and restored around it, so
     // the only way to say "continue elsewhere" is the context it was given.
@@ -460,6 +496,116 @@ bool DeliverGuestFault(A32Machine& machine, std::uint32_t address) {
     machine.SetCpsr(cpsr);
     ReleaseFrame(frame);
 
+    return true;
+}
+
+bool DeliverGuestSynchronousSignal(A32Machine& machine, int signal, int code,
+                                   std::uint32_t fault_pc, std::uint32_t fault_address) {
+    if (!g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
+        return false;
+    }
+    const Action action = GetGuestSignalAction(signal);
+    if (action.handler == kSigDfl || action.handler == kSigIgn) {
+        return false;
+    }
+
+    GuestArena& arena = *g_arena;
+    std::uint32_t interrupted[16] = {};
+    for (std::uint32_t index = 0; index < 16; ++index) {
+        interrupted[index] = machine.Reg(index);
+    }
+    // Dynarmic has already advanced the PC past the faulting instruction when
+    // ExceptionRaised reports it; the guest context must point at the
+    // instruction itself.
+    interrupted[15] = fault_pc;
+    const std::uint32_t interrupted_cpsr = machine.Cpsr();
+    const std::uint32_t sp = interrupted[13];
+    if (sp < kSyncFrameSize + kHandlerStackSlack) {
+        return false;
+    }
+    const std::uint32_t frame = (sp - kSyncFrameSize - kHandlerStackSlack) & ~7u;
+    if (!arena.IsWritable(frame - kHandlerStackSlack, kSyncFrameSize + kHandlerStackSlack)) {
+        return false;
+    }
+
+    // The frame stays on the guest stack. If the handler longjmps, the saved
+    // stack pointer abandons it without leaving any runtime bookkeeping behind.
+    std::memset(arena.Ptr(frame), 0, kSyncFrameSize);
+    auto* const info = reinterpret_cast<std::uint32_t*>(arena.Ptr(frame));
+    info[0] = static_cast<std::uint32_t>(signal);
+    info[2] = static_cast<std::uint32_t>(code);
+    info[3] = fault_address;
+    const std::uint32_t ucontext = frame + kUcontextOffset;
+    WriteSigcontext(arena, ucontext, interrupted, interrupted_cpsr, fault_address);
+    const std::uint64_t previous_mask = machine.BlockedSignals();
+    *reinterpret_cast<std::uint64_t*>(arena.Ptr(frame + kSyncSavedMaskOffset)) = previous_mask;
+    *reinterpret_cast<std::uint32_t*>(arena.Ptr(frame + kSyncMagicOffset)) = kSyncMagic;
+
+    std::uint64_t during = previous_mask | action.mask;
+    if ((action.flags & kSaNodefer) == 0 && signal >= 1 && signal <= 64) {
+        during |= 1ull << (signal - 1);
+    }
+    machine.SetBlockedSignals(during);
+
+    for (std::uint32_t index = 0; index < 13; ++index) {
+        machine.SetReg(index, interrupted[index]);
+    }
+    machine.SetReg(0, static_cast<std::uint32_t>(signal));
+    if ((action.flags & kSaSiginfo) != 0) {
+        machine.SetReg(1, frame);
+        machine.SetReg(2, ucontext);
+    } else {
+        machine.SetReg(1, 0);
+        machine.SetReg(2, 0);
+    }
+    machine.SetReg(13, frame);
+    machine.SetReg(14, kSignalRestorer);
+    machine.SetReg(15, action.handler & ~1u);
+    machine.SetCpsr((interrupted_cpsr & ~kThumbCpsr) |
+                    ((action.handler & 1u) != 0 ? kThumbCpsr : 0u));
+    return true;
+}
+
+bool RestoreGuestSynchronousSignal(A32Machine& machine, std::uint32_t* restored_r0) {
+    if (!g_ready.load(std::memory_order_acquire) || g_arena == nullptr) {
+        return false;
+    }
+    GuestArena& arena = *g_arena;
+    const std::uint32_t frame = machine.Reg(13);
+    if (frame == 0 || !arena.IsWritable(frame, kSyncFrameSize) ||
+        *reinterpret_cast<const std::uint32_t*>(arena.Ptr(frame + kSyncMagicOffset)) !=
+            kSyncMagic) {
+        return false;
+    }
+    const std::uint32_t ucontext = frame + kUcontextOffset;
+    const std::uint32_t* const context =
+        reinterpret_cast<const std::uint32_t*>(arena.Ptr(ucontext + kUcMcontext));
+    std::uint32_t registers[16] = {};
+    for (std::uint32_t index = 0; index <= 10; ++index) {
+        registers[index] = context[3 + index];
+    }
+    registers[11] = context[14];
+    registers[12] = context[15];
+    registers[13] = context[16];
+    registers[14] = context[17];
+    registers[15] = context[18];
+    std::uint32_t pc = registers[15];
+    std::uint32_t cpsr = context[19];
+    if ((pc & 1u) != 0) {
+        pc &= ~1u;
+        cpsr |= kThumbCpsr;
+    }
+    const std::uint64_t previous_mask =
+        *reinterpret_cast<const std::uint64_t*>(arena.Ptr(frame + kSyncSavedMaskOffset));
+    for (std::uint32_t index = 0; index < 15; ++index) {
+        machine.SetReg(index, registers[index]);
+    }
+    machine.SetReg(15, pc);
+    machine.SetCpsr(cpsr);
+    machine.SetBlockedSignals(previous_mask);
+    if (restored_r0 != nullptr) {
+        *restored_r0 = registers[0];
+    }
     return true;
 }
 

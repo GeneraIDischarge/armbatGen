@@ -25,8 +25,10 @@
 //     two tables, and a neighbourhood blend. It smooths geometry the guest
 //     rasterised without multisampling, which sharpening cannot do anything
 //     about. Three passes, six extra taps at worst.
+//   * Xbrz runs xBRZ freescale's corner blend (Hyllian MIT; xBRZ GPL-3.0 with
+//     the MAME exception) in one pass at the guest's resolution, adding no pixels.
 //
-// Both effects see the finished frame and nothing else, so they work for any
+// All these effects see the finished frame and nothing else, so they work for any
 // engine, including the ones that never bind framebuffer zero themselves.
 //
 // Every call comes from the thread that owns the context, which is the thread
@@ -38,11 +40,15 @@ enum class Mode : int {
     Off = 0,
     Sharpen = 1,
     Smaa = 2,
+    Xbrz = 3,
 };
 
-// The mode the container was launched with. A change takes effect on the next
-// launch, like every other guest-side setting.
-void Configure(int mode);
+// The initial mode. Runtime changes go through SetMode and apply at the next frame.
+// `downscaled` means the guest frame is larger than the view, so the effect is skipped.
+void Configure(int mode, bool downscaled = false);
+// Updates the view scale until the first frame is taken over.
+void SetDownscaled(bool downscaled);
+void SetMode(int mode);
 Mode Current();
 bool Enabled();
 
@@ -91,6 +97,13 @@ void Present(void* display, void* surface);
 // empty dispatch slots.
 void PresentNow();
 
+// A GLSurfaceView has just made its new context current. EGL can hand out the
+// address of one that is gone, and what was built there went with it.
+void JavaContextCreated();
+
+// A Java EGL call created, destroyed, or terminated a context.
+void JavaContextChanged();
+
 // The context is gone. The objects went with it, so forget them silently.
 void Forget();
 
@@ -105,6 +118,9 @@ void Forget();
 // anything below 2.0.
 void ContextCreated(void* context, int client_version);
 void ContextDestroyed(void* context);
+
+// Bumped whenever an EGL context is created or gone, including Java contexts.
+std::uint64_t ContextGeneration();
 
 // The file this run records the guest's GL API into, so the library can say
 // what an archive draws with before the user turns the setting on for it.

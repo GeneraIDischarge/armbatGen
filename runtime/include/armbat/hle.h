@@ -13,6 +13,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "armbat/guest_arena.h"
+
 namespace armbat {
 
 class A32Machine;
@@ -25,7 +27,7 @@ class GuestKernel;
 // One call from guest code into a host implementation.
 class HleCall {
 public:
-    HleCall(A32Machine& machine, GuestArena& arena) : machine_(machine), arena_(arena) {}
+    HleCall(A32Machine& machine, GuestArena& arena);
 
     // AAPCS argument: r0..r3, then stacked words.
     std::uint32_t Arg(std::size_t index) const;
@@ -60,6 +62,12 @@ public:
     // Host view of a mapped guest range, or nullptr when it is not mapped.
     std::byte* Mapped(std::uint32_t address, std::size_t length);
 
+    // Validated guest range that stays locked through the host call.
+    GuestArena::ReadLease Lease(std::uint32_t address, std::uint64_t length);
+    GuestArena::ReadLease LeaseString(std::uint32_t address,
+                                      std::uint64_t max_length = 64ull << 20);
+    GuestArena::ReadLease LockForRead();
+
     // The machine that executed the trap. A handler that has to call back into
     // guest code (pthread_once) needs it.
     A32Machine& Machine() { return machine_; }
@@ -74,6 +82,7 @@ private:
 
     A32Machine& machine_;
     GuestArena& arena_;
+    std::uint32_t* regs_ = nullptr;
 };
 
 using HleFunction = std::function<void(HleCall&)>;
@@ -87,6 +96,10 @@ using HleFunction = std::function<void(HleCall&)>;
 class HleRegistry {
 public:
     HleRegistry(A32Machine& machine, GuestArena& arena, std::uint32_t stub_base);
+    ~HleRegistry();
+
+    // Blocks new dispatches and waits for active ones before teardown.
+    void CloseDispatch();
 
     // Maps and fills the stub page, and installs the SVC handler on the machine.
     bool Prepare(std::string* error);
@@ -170,9 +183,11 @@ private:
     void Record(std::uint32_t index, std::uint32_t pc, bool jni) const;
     std::string DescribeRecent(const RecentCall& entry) const;
 
+    struct DispatchGate;
     A32Machine& machine_;
     GuestArena& arena_;
     std::uint32_t stub_base_;
+    std::shared_ptr<DispatchGate> dispatch_gate_;
     // Where blocks too large for the data area come from. Null until the
     // container has built the kernel; such a block then answers null as before.
     GuestMemory* memory_ = nullptr;
@@ -212,6 +227,9 @@ private:
     // added later simply is not counted.
     mutable std::unique_ptr<std::atomic<std::uint32_t>[]> counts_;
     mutable std::size_t counts_size_ = 0;
+    // 0: not a graphics call, 1: gl*/egl*, 2: eglSwapBuffers. Computed once
+    // per name so the call path does not scan strings on every draw.
+    std::vector<std::uint8_t> census_kinds_;
     // The platform shims dispatch by name, and a trampoline always hands over
     // the address of the same name string. Resolving it through a string hash on
     // every GL call is pure overhead, so the address is the key of a direct
@@ -222,11 +240,6 @@ private:
     mutable std::array<std::atomic<std::uint64_t>, kNameCacheSlots> name_cache_{};
     mutable std::mutex name_cache_mutex_;
 };
-
-// Registers the functions Armbat currently implements: the C memory and string
-// routines and the ARM EABI integer division helpers that compiled ARMv7 code
-// cannot do without.
-void RegisterStandardFunctions(HleRegistry& registry);
 
 // The address a guest passed to abort(), recorded so the container can name
 // the function it came from. An ARMv7 image has no unwinder here.
@@ -249,6 +262,9 @@ void SetGuestMemory(GuestMemory* memory);
 // The guest kernel owns the descriptors returned by AAsset_openFileDescriptor.
 void SetGuestKernel(GuestKernel* kernel);
 
+// The host file behind a path the guest hands to a platform library.
+std::string GuestHostFile(const std::string& guest_path);
+
 // The asset-table handle for the Java AssetManager behind a guest object handle,
 // converted once per handle; 0 if it cannot be converted. AAssetManager_fromJava
 // answers with it, and so does ANativeActivity.assetManager.
@@ -259,11 +275,20 @@ void RegisterAndroidFunctions(HleRegistry& registry);
 // GLES 2.0 entry points, reached through eglGetProcAddress.
 void RegisterGlesFunctions(HleRegistry& registry);
 
+// The host OES and core functions behind the context-dependent GLES extensions
+// that this device's GLES libraries do not have, by name; empty when all are there.
+std::string MissingHostExtensionCalls();
+
 // Run by glLinkProgram after the guest's link, with the driver's `link`. When the
 // driver refused `program` over a uniform declared at two precisions, which the
 // drivers of an archive's era accepted, matches them and links again. Declared
 // here for tests/gles_precision_test.cpp.
 void MatchUniformPrecision(unsigned int program, void (*link)(unsigned int));
+
+// Whether the driver's own GL_VERSION says the context current on this thread
+// is ES 3.x. A driver may answer a request for 2.0 with one, and its
+// eglQueryContext can still say 2.
+bool CurrentContextIsEs3();
 
 // The sensor API (android/sensor.h). The host's own sensors are pumped on a
 // thread of the container's and copied into the queues the guest created, so the
@@ -291,6 +316,7 @@ void DetachGuestLooperSource(std::uint32_t fd);
 // and every method forwards to the platform: states, queue depth, volume and
 // callbacks are the real ones, only the ABI is adapted here.
 void RegisterOpenslesFunctions(HleRegistry& registry);
+void ShutdownOpensles(HleRegistry& registry);
 
 // Runs a guest function on a host thread that owns a guest context. The audio
 // engine needs it: OpenSL ES delivers buffer-queue callbacks on a thread of its
@@ -298,16 +324,21 @@ void RegisterOpenslesFunctions(HleRegistry& registry);
 // the only place that can hand a host thread a guest context, so it injects the
 // runner.
 using GuestCallRunner =
-    std::function<bool(std::uint32_t entry, const std::vector<std::uint32_t>& args)>;
+    std::function<bool(std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                       std::uint32_t* result)>;
 void SetGuestCallRunner(GuestCallRunner runner);
+
+// Drives a guest callback from a host thread that may already be inside a
+// platform callback (an adopted Android looper) rather than the audio queue.
+bool CallGuestFunction(std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                       std::uint32_t* result);
 
 // Stops the thread that delivers those callbacks. Called before the container
 // tears down the arena that thread runs on.
 void StopGuestCallThread();
 
-// libm, the rest of libc that platform libraries call, and liblog. The bionic
-// path needs this for liblog alone: its shim traps __android_log_print by name,
-// and without the registration the guest's own diagnostics go nowhere.
+// Platform logging shims and the minimal compatibility helpers used by the
+// embedded helper libraries that load before the guest's own bionic.
 void RegisterExtraFunctions(HleRegistry& registry);
 
 // logd drops a process's own lines once it logs faster than its share allows,
@@ -324,6 +355,12 @@ std::string GraphicsCallSummary();
 // samples it to separate a guest that is idle from one that keeps drawing but
 // stopped getting resources.
 std::uint32_t GraphicCallCount(const char* name);
+
+// Draws, uploads and queries the container refused because the guest handed it
+// a range it never mapped. The refused draw still counts as a draw, so the
+// watchdog reports this next to the counters: an engine whose every scene draw
+// is dropped looks exactly like an engine that draws nothing at all.
+std::uint64_t GraphicsRejectedBuffers();
 
 // The registry a fault report reads: a guest that dies deep inside a library is
 // usually explained by the platform calls that led there, and those are only

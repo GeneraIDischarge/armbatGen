@@ -23,8 +23,8 @@ import kotlin.math.min
  * settings of the container, never a per-application branch in the emulator,
  * and an entry for one archive overrides the global one.
  *
- * A choice here takes effect on the next launch: the guest's resources and its
- * display are built once, before its own code runs.
+ * The in-game menu applies display changes by restarting the guest process
+ * with the persisted screen size, so engines see the new shape from creation.
  */
 object GuestScreen {
     private const val PREFS = "armbat.screen"
@@ -63,11 +63,28 @@ object GuestScreen {
      */
     val OFFERED_RATES = listOf(60, 90, 120)
 
-    fun widescreen(context: Context): Boolean =
-        prefs(context).getBoolean(KEY_WIDESCREEN, false)
+    fun widescreen(context: Context, packageName: String? = null): Boolean {
+        if (packageName != null) {
+            widescreenOverride(context, packageName)?.let { return it }
+        }
+        return prefs(context).getBoolean(KEY_WIDESCREEN, false)
+    }
+
+    fun widescreenOverride(context: Context, packageName: String): Boolean? {
+        val prefs = prefs(context)
+        val key = "$KEY_WIDESCREEN.$packageName"
+        return if (prefs.contains(key)) prefs.getBoolean(key, false) else null
+    }
 
     fun setWidescreen(context: Context, on: Boolean) {
-        prefs(context).edit().putBoolean(KEY_WIDESCREEN, on).apply()
+        prefs(context).edit().putBoolean(KEY_WIDESCREEN, on).commit()
+    }
+
+    fun setWidescreenOverride(context: Context, packageName: String, on: Boolean?) {
+        val key = "$KEY_WIDESCREEN.$packageName"
+        val editor = prefs(context).edit()
+        if (on == null) editor.remove(key) else editor.putBoolean(key, on)
+        editor.commit()
     }
 
     /**
@@ -91,7 +108,7 @@ object GuestScreen {
         val key = if (packageName == null) KEY_RESOLUTION else "$KEY_RESOLUTION.$packageName"
         val editor = prefs(context).edit()
         if (value == null) editor.remove(key) else editor.putString(key, value.stored)
-        editor.apply()
+        editor.commit()
     }
 
     /**

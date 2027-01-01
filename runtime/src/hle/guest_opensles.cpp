@@ -1,9 +1,11 @@
 #include <SLES/OpenSLES.h>
 #include <SLES/OpenSLES_Android.h>
 #include <android/log.h>
+#include <strings.h>
 
 #include "armbat/log.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -75,6 +77,10 @@ constexpr const char* kKeyBufferQueue = "bufferqueue";
 constexpr const char* kKeyAndroidBufferQueue = "androidbufferqueue";
 constexpr const char* kKeyConfiguration = "configuration";
 constexpr const char* kKeyOutputMix = "outputmix";
+constexpr const char* kKeySeek = "seek";
+constexpr const char* kKeyPrefetchStatus = "prefetchstatus";
+constexpr const char* kKeyMuteSolo = "mutesolo";
+constexpr const char* kKeyPlaybackRate = "playbackrate";
 
 // An interface the container can wrap: the guest's name for it, the platform's
 // own SLInterfaceID, and the vtable layout. Anything absent from this table is
@@ -98,6 +104,10 @@ const InterfaceInfo kInterfaces[] = {
      kKeyAndroidBufferQueue},
     {"SL_IID_ANDROIDCONFIGURATION", SL_IID_ANDROIDCONFIGURATION, kKeyConfiguration},
     {"SL_IID_OUTPUTMIX", SL_IID_OUTPUTMIX, kKeyOutputMix},
+    {"SL_IID_SEEK", SL_IID_SEEK, kKeySeek},
+    {"SL_IID_PREFETCHSTATUS", SL_IID_PREFETCHSTATUS, kKeyPrefetchStatus},
+    {"SL_IID_MUTESOLO", SL_IID_MUTESOLO, kKeyMuteSolo},
+    {"SL_IID_PLAYBACKRATE", SL_IID_PLAYBACKRATE, kKeyPlaybackRate},
 };
 
 template <typename T, std::size_t N>
@@ -134,6 +144,7 @@ const Slot kObjectSlots[] = {
     {1, "sl.object.Resume"},
     {2, "sl.object.GetState"},
     {3, "sl.object.GetInterface"},
+    {4, "sl.object.RegisterCallback"},
     {5, "sl.object.AbortAsyncOperation"},
     {6, "sl.object.Destroy"},
     {7, "sl.object.SetPriority"},
@@ -215,6 +226,39 @@ const Slot kOutputMixSlots[] = {
     {2, "sl.outputmix.ReRoute"},
 };
 
+const Slot kSeekSlots[] = {
+    {0, "sl.seek.SetPosition"},
+    {1, "sl.seek.SetLoop"},
+    {2, "sl.seek.GetLoop"},
+};
+
+const Slot kPrefetchStatusSlots[] = {
+    {0, "sl.prefetchstatus.GetPrefetchStatus"},
+    {1, "sl.prefetchstatus.GetFillLevel"},
+    {2, "sl.prefetchstatus.RegisterCallback"},
+    {3, "sl.prefetchstatus.SetCallbackEventsMask"},
+    {4, "sl.prefetchstatus.GetCallbackEventsMask"},
+    {5, "sl.prefetchstatus.SetFillUpdatePeriod"},
+    {6, "sl.prefetchstatus.GetFillUpdatePeriod"},
+};
+
+const Slot kMuteSoloSlots[] = {
+    {0, "sl.mutesolo.SetChannelMute"},
+    {1, "sl.mutesolo.GetChannelMute"},
+    {2, "sl.mutesolo.SetChannelSolo"},
+    {3, "sl.mutesolo.GetChannelSolo"},
+    {4, "sl.mutesolo.GetNumChannels"},
+};
+
+const Slot kPlaybackRateSlots[] = {
+    {0, "sl.playbackrate.SetRate"},
+    {1, "sl.playbackrate.GetRate"},
+    {2, "sl.playbackrate.SetPropertyConstraints"},
+    {3, "sl.playbackrate.GetProperties"},
+    {4, "sl.playbackrate.GetCapabilitiesOfRate"},
+    {5, "sl.playbackrate.GetRateRange"},
+};
+
 const SlotTable kSlotTables[] = {
     {kKeyObject, kObjectSlots, Count(kObjectSlots)},
     {kKeyEngine, kEngineSlots, Count(kEngineSlots)},
@@ -225,9 +269,26 @@ const SlotTable kSlotTables[] = {
     {kKeyAndroidBufferQueue, kQueueSlots, Count(kQueueSlots)},
     {kKeyConfiguration, kConfigurationSlots, Count(kConfigurationSlots)},
     {kKeyOutputMix, kOutputMixSlots, Count(kOutputMixSlots)},
+    {kKeySeek, kSeekSlots, Count(kSeekSlots)},
+    {kKeyPrefetchStatus, kPrefetchStatusSlots, Count(kPrefetchStatusSlots)},
+    {kKeyMuteSolo, kMuteSoloSlots, Count(kMuteSoloSlots)},
+    {kKeyPlaybackRate, kPlaybackRateSlots, Count(kPlaybackRateSlots)},
 };
 
 enum class Kind : std::uint32_t { Engine, OutputMix, Player, Recorder };
+
+HleRegistry* g_registry = nullptr;
+std::uint64_t g_registry_generation = 0;
+std::uint64_t g_registry_serial = 0;
+std::uint64_t g_object_serial = 0;
+// Process-lifetime storage keeps OpenSL state usable during registry shutdown
+// regardless of static destruction order.
+std::mutex& g_mutex = *new std::mutex();
+std::mutex& g_lifecycle_mutex = *new std::mutex();
+std::mutex& g_call_mutex = *new std::mutex();
+std::condition_variable& g_call_idle = *new std::condition_variable();
+unsigned g_active_calls = 0;
+bool g_calls_closing = false;
 
 // One guest block: [vtable][object]. `host` is the platform interface pointer
 // this block stands for, so a forwarding method needs nothing but the pointer
@@ -247,22 +308,76 @@ struct GuestObject {
     std::uint32_t address = 0;
     SLObjectItf host = nullptr;
     Kind kind = Kind::Engine;
+    std::uint64_t serial = 0;
+    std::uint64_t registry_generation = 0;
+    std::mutex host_mutex;
     // An interface is handed out once: the platform returns the same pointer for
     // a repeated GetInterface, and an engine that compares them expects that.
     std::unordered_map<std::string, std::shared_ptr<Block>> interfaces;
-};
 
-HleRegistry* g_registry = nullptr;
+    void DestroyHost() {
+        const std::lock_guard lock(host_mutex);
+        if (host == nullptr) {
+            return;
+        }
+        const SLObjectItf object = host;
+        host = nullptr;
+        (*object)->Destroy(object);
+    }
+
+    // The host object stays alive while any guest call still holds a shared_ptr.
+    ~GuestObject() {
+        DestroyHost();
+        const std::lock_guard lock(g_mutex);
+        if (g_registry != nullptr && registry_generation == g_registry_generation) {
+            g_registry->ReleaseData(address);
+            for (const auto& entry : interfaces) {
+                if (entry.second != nullptr) {
+                    g_registry->ReleaseData(entry.second->address);
+                }
+            }
+        }
+    }
+};
 
 // Guest threads reach these objects concurrently: the mixer thread drives the
 // player while the application thread realizes and queries it. The lock only
 // guards the maps -- no platform call is made while it is held, so a Destroy
 // that blocks cannot stall another thread's audio.
-std::mutex g_mutex;
-std::unordered_map<std::uint32_t, std::shared_ptr<GuestObject>> g_objects;
-std::unordered_map<std::uint32_t, std::shared_ptr<Block>> g_blocks;
-std::unordered_map<std::string, std::uint32_t> g_vtables;
+std::unordered_map<std::uint32_t, std::shared_ptr<GuestObject>>& g_objects =
+    *new std::unordered_map<std::uint32_t, std::shared_ptr<GuestObject>>();
+std::unordered_map<std::uint32_t, std::shared_ptr<Block>>& g_blocks =
+    *new std::unordered_map<std::uint32_t, std::shared_ptr<Block>>();
+std::unordered_map<std::string, std::uint32_t>& g_vtables =
+    *new std::unordered_map<std::string, std::uint32_t>();
 std::uint64_t g_generation = 0;
+
+class HleCallScope {
+public:
+    HleCallScope() {
+        const std::lock_guard lock(g_call_mutex);
+        if (!g_calls_closing) {
+            ++g_active_calls;
+            entered_ = true;
+        }
+    }
+    HleCallScope(const HleCallScope&) = delete;
+    HleCallScope& operator=(const HleCallScope&) = delete;
+    ~HleCallScope() {
+        if (!entered_) {
+            return;
+        }
+        {
+            const std::lock_guard lock(g_call_mutex);
+            --g_active_calls;
+        }
+        g_call_idle.notify_all();
+    }
+    explicit operator bool() const { return entered_; }
+
+private:
+    bool entered_ = false;
+};
 
 // ---- callbacks -----------------------------------------------------------
 //
@@ -271,28 +386,36 @@ std::uint64_t g_generation = 0;
 // the order the guest's mixer expects. The buffer queue is the exception and
 // runs on the platform's thread -- see RunCallbackHere.
 struct CallbackRequest {
+    enum class Type { Simple, Event, Object };
     std::uint32_t callback = 0;
     std::uint32_t itf = 0;
     std::uint32_t context = 0;
     std::uint32_t event = 0;
     std::uint64_t generation = 0;
-    bool has_event = false;
+    Type type = Type::Simple;
+    SLresult result = SL_RESULT_SUCCESS;
+    SLuint32 param = 0;
+    std::uint32_t interface_address = 0;
 };
 
 GuestCallRunner g_guest_call;
-std::mutex g_callback_mutex;
-std::condition_variable g_callback_ready;
-std::condition_variable g_callback_idle;
-std::deque<CallbackRequest> g_callback_queue;
-std::thread g_callback_thread;
+std::mutex& g_callback_mutex = *new std::mutex();
+std::condition_variable& g_callback_ready = *new std::condition_variable();
+std::condition_variable& g_callback_idle = *new std::condition_variable();
+std::deque<CallbackRequest>& g_callback_queue = *new std::deque<CallbackRequest>();
+std::thread& g_callback_thread = *new std::thread();
 bool g_callback_stopping = false;
 unsigned g_callbacks_running = 0;
 
-// Whether the guest may still be entered with the block a request names.
-bool CallbackStillCurrent(const CallbackRequest& request) {
+// Pins the object and guest block a request names for the whole guest callback.
+std::shared_ptr<GuestObject> PinCallback(const CallbackRequest& request) {
     const std::lock_guard lock(g_mutex);
     const auto block = g_blocks.find(request.itf);
-    return block != g_blocks.end() && block->second->generation == request.generation;
+    if (block == g_blocks.end() || block->second->generation != request.generation) {
+        return nullptr;
+    }
+    const auto object = g_objects.find(block->second->object);
+    return object != g_objects.end() ? object->second : nullptr;
 }
 
 // Runs one callback on the thread the platform called it from.
@@ -318,15 +441,22 @@ bool RunCallbackHere(const CallbackRequest& request) {
         runner = g_guest_call;
         ++g_callbacks_running;
     }
-    if (!CallbackStillCurrent(request)) {
-        const std::lock_guard lock(g_callback_mutex);
-        --g_callbacks_running;
+    const std::shared_ptr<GuestObject> pin = PinCallback(request);
+    if (pin == nullptr) {
+        {
+            const std::lock_guard lock(g_callback_mutex);
+            --g_callbacks_running;
+        }
+        g_callback_idle.notify_all();
         return false;
     }
-    if (request.has_event) {
-        runner(request.callback, {request.itf, request.context, request.event});
+    if (request.type == CallbackRequest::Type::Object) {
+        runner(request.callback, {request.itf, request.context, request.event, request.result,
+                                  request.param, request.interface_address}, nullptr);
+    } else if (request.type == CallbackRequest::Type::Event) {
+        runner(request.callback, {request.itf, request.context, request.event}, nullptr);
     } else {
-        runner(request.callback, {request.itf, request.context});
+        runner(request.callback, {request.itf, request.context}, nullptr);
     }
     {
         const std::lock_guard lock(g_callback_mutex);
@@ -339,7 +469,6 @@ bool RunCallbackHere(const CallbackRequest& request) {
 void CallbackLoop() {
     for (;;) {
         CallbackRequest request;
-        GuestCallRunner runner;
         {
             std::unique_lock lock(g_callback_mutex);
             g_callback_ready.wait(
@@ -349,19 +478,8 @@ void CallbackLoop() {
             }
             request = g_callback_queue.front();
             g_callback_queue.pop_front();
-            runner = g_guest_call;
         }
-        // The object may have been destroyed between the platform raising the
-        // event and this thread delivering it. The generation tells a block from
-        // a later one that happens to reuse the address.
-        if (!CallbackStillCurrent(request) || !runner) {
-            continue;
-        }
-        if (request.has_event) {
-            runner(request.callback, {request.itf, request.context, request.event});
-        } else {
-            runner(request.callback, {request.itf, request.context});
-        }
+        RunCallbackHere(request);
     }
 }
 
@@ -571,6 +689,8 @@ std::uint32_t CreateObject(Kind kind, SLObjectItf host) {
     object->address = address;
     object->host = host;
     object->kind = kind;
+    object->serial = ++g_object_serial;
+    object->registry_generation = g_registry_generation;
     g_blocks.emplace(address, std::move(block));
     g_objects.emplace(address, std::move(object));
     return address;
@@ -640,6 +760,38 @@ bool ClaimCallback(std::uint32_t self, CallbackRequest* request) {
     return true;
 }
 
+void ObjectCallback(SLObjectItf caller, const void* context, SLuint32 event,
+                    SLresult result, SLuint32 param, void* interface) {
+    CallbackRequest request;
+    if (!ClaimCallback(ContextBlock(context), &request)) {
+        return;
+    }
+    request.type = CallbackRequest::Type::Object;
+    request.event = event;
+    request.result = result;
+    request.param = param;
+    // Only return a handle the guest knows. A host interface pointer is
+    // neither a guest address nor safe to retain after the callback.
+    if (interface != nullptr) {
+        const std::lock_guard lock(g_mutex);
+        const auto object = g_objects.find(request.itf);
+        if (object == g_objects.end() || object->second->host != caller) {
+            return;
+        }
+        if (interface == caller) {
+            request.interface_address = request.itf;
+        } else {
+            for (const auto& [key, block] : object->second->interfaces) {
+                if (block->host == interface) {
+                    request.interface_address = block->address;
+                    break;
+                }
+            }
+        }
+    }
+    PostCallback(request);
+}
+
 void QueueCallback(SLAndroidSimpleBufferQueueItf queue, void* context) {
     (void)queue;
     CallbackRequest request;
@@ -653,7 +805,17 @@ void PlayCallback(SLPlayItf caller, void* context, SLuint32 event) {
     CallbackRequest request;
     if (ClaimCallback(ContextBlock(context), &request)) {
         request.event = event;
-        request.has_event = true;
+        request.type = CallbackRequest::Type::Event;
+        PostCallback(request);
+    }
+}
+
+void PrefetchCallback(SLPrefetchStatusItf caller, void* context, SLuint32 event) {
+    (void)caller;
+    CallbackRequest request;
+    if (ClaimCallback(ContextBlock(context), &request)) {
+        request.event = event;
+        request.type = CallbackRequest::Type::Event;
         PostCallback(request);
     }
 }
@@ -663,7 +825,7 @@ void RecordCallback(SLRecordItf caller, void* context, SLuint32 event) {
     CallbackRequest request;
     if (ClaimCallback(ContextBlock(context), &request)) {
         request.event = event;
-        request.has_event = true;
+        request.type = CallbackRequest::Type::Event;
         PostCallback(request);
     }
 }
@@ -685,11 +847,6 @@ void ObjectRealize(HleCall& call) {
         return;
     }
     const std::uint32_t async = call.Arg(1);
-    if (async != 0) {
-        // The platform would report completion through an object callback, and
-        // that callback carries six arguments this container does not deliver.
-        LogOnce("opensles-async", "opensles: async realize not reported to the guest");
-    }
     call.Return((*object->host)
                     ->Realize(object->host,
                               async != 0 ? SL_BOOLEAN_TRUE : SL_BOOLEAN_FALSE));
@@ -794,7 +951,6 @@ void ObjectAbortAsyncOperation(HleCall& call) {
 
 void ObjectDestroy(HleCall& call) {
     std::shared_ptr<GuestObject> object;
-    std::vector<std::uint32_t> blocks;
     {
         const std::lock_guard lock(g_mutex);
         const auto found = g_objects.find(call.Arg(0));
@@ -808,19 +964,9 @@ void ObjectDestroy(HleCall& call) {
         // arrives during Destroy finds no block and is dropped, and a guest that
         // keeps calling through a stale pointer gets PARAMETER_INVALID instead of
         // a jump into reused memory.
-        blocks.push_back(object->address);
         g_blocks.erase(object->address);
         for (const auto& entry : object->interfaces) {
-            blocks.push_back(entry.second->address);
             g_blocks.erase(entry.second->address);
-        }
-    }
-    if (object->host != nullptr) {
-        (*object->host)->Destroy(object->host);
-    }
-    if (g_registry != nullptr) {
-        for (const std::uint32_t block : blocks) {
-            g_registry->ReleaseData(block);
         }
     }
     call.Return(SL_RESULT_SUCCESS);
@@ -937,15 +1083,31 @@ bool TranslateInterfaces(HleCall& call, std::uint32_t count, std::uint32_t ids_a
 // is rebuilt here, and an object reference (the output mix) is translated from a
 // guest block into the platform object it stands for.
 struct TranslatedData {
+    std::shared_ptr<GuestObject> mix_owner;
     SLDataLocator_AndroidSimpleBufferQueue simple{};
     SLDataLocator_AndroidBufferQueue android{};
     SLDataLocator_BufferQueue plain{};
     SLDataLocator_Address address{};
     SLDataLocator_IODevice device{};
     SLDataLocator_OutputMix mix{};
+    SLDataLocator_AndroidFD file{};
+    SLDataLocator_URI uri{};
     SLDataFormat_PCM pcm{};
     SLAndroidDataFormat_PCM_EX pcm_ex{};
+    SLDataFormat_MIME mime{};
+    std::string uri_text;
+    std::string mime_text;
 };
+
+// A URI names a file, with or without file://, or a stream. The platform opens a
+// file by the name it is given, so it has to be the host's.
+std::string TranslateUri(const std::string& uri) {
+    constexpr std::size_t kFileScheme = 7;
+    if (strncasecmp(uri.c_str(), "file://", kFileScheme) == 0) {
+        return GuestHostFile(uri.substr(kFileScheme));
+    }
+    return uri.find("://") != std::string::npos ? uri : GuestHostFile(uri);
+}
 
 bool TranslateFormat(HleCall& call, std::uint32_t guest, TranslatedData* data, void** out) {
     std::uint32_t type = 0;
@@ -964,6 +1126,22 @@ bool TranslateFormat(HleCall& call, std::uint32_t guest, TranslatedData* data, v
             return false;
         }
         *out = &data->pcm_ex;
+        return true;
+    }
+    if (type == SL_DATAFORMAT_MIME) {
+        std::uint32_t mime = 0;
+        std::uint32_t container = 0;
+        if (!call.CopyIn(guest + 4, &mime, sizeof(mime)) ||
+            !call.CopyIn(guest + 8, &container, sizeof(container)) ||
+            (mime != 0 && !call.ReadCString(mime, data->mime_text, 256))) {
+            return false;
+        }
+        data->mime.formatType = type;
+        // Without a type the platform looks at the content itself.
+        data->mime.mimeType =
+            mime == 0 ? nullptr : reinterpret_cast<SLchar*>(data->mime_text.data());
+        data->mime.containerType = container;
+        *out = &data->mime;
         return true;
     }
     return false;
@@ -1059,9 +1237,32 @@ bool TranslateData(HleCall& call, std::uint32_t guest, bool is_sink, TranslatedD
             if (mix == nullptr || mix->kind != Kind::OutputMix || mix->host == nullptr) {
                 return false;
             }
+            data->mix_owner = mix;
             data->mix.locatorType = type;
             data->mix.outputMix = mix->host;
             *locator = &data->mix;
+            break;
+        }
+        case SL_DATALOCATOR_ANDROIDFD: {
+            // No pointers in it, and a guest descriptor is the host's own.
+            static_assert(sizeof(data->file) == 24);
+            if (!call.CopyIn(locator_address, &data->file, sizeof(data->file))) {
+                return false;
+            }
+            *locator = &data->file;
+            break;
+        }
+        case SL_DATALOCATOR_URI: {
+            std::uint32_t uri = 0;
+            std::string text;
+            if (!call.CopyIn(locator_address + 4, &uri, sizeof(uri)) || uri == 0 ||
+                !call.ReadCString(uri, text, 4096)) {
+                return false;
+            }
+            data->uri_text = TranslateUri(text);
+            data->uri.locatorType = type;
+            data->uri.URI = reinterpret_cast<SLchar*>(data->uri_text.data());
+            *locator = &data->uri;
             break;
         }
         default:
@@ -1151,28 +1352,36 @@ void EngineCreateAudioPlayer(HleCall& call) {
         call.Return(result);
         return;
     }
-    if (LogAllowed("opensles-player", 1)) {
-        // The leading fields of SLDataFormat_PCM and SLAndroidDataFormat_PCM_EX
-        // agree, so either one reads as the same format here.
-        const auto* pcm = static_cast<const SLDataFormat_PCM*>(source.pFormat);
-        std::uint32_t buffers = 0;
-        if (source.pLocator == &source_data.simple) {
-            buffers = source_data.simple.numBuffers;
-        } else if (source.pLocator == &source_data.android) {
-            buffers = source_data.android.numBuffers;
-        } else if (source.pLocator == &source_data.plain) {
-            buffers = source_data.plain.numBuffers;
-        }
-        if (pcm != nullptr) {
-            ARMBAT_LOG_INFO("Armbat",
-                            "opensles: platform player %u Hz %u ch %u-bit, %u buffers, "
-                            "%u interfaces",
-                            static_cast<unsigned>(pcm->samplesPerSec / 1000),
-                            static_cast<unsigned>(pcm->numChannels),
-                            static_cast<unsigned>(pcm->bitsPerSample),
-                            static_cast<unsigned>(buffers),
-                            static_cast<unsigned>(ids.size()));
-        }
+    if (source.pLocator == &source_data.file || source.pLocator == &source_data.uri) {
+        static std::once_flag first_media;
+        std::call_once(first_media, [] {
+            ARMBAT_LOG_INFO("Armbat", "opensles: platform player for a media file");
+        });
+    } else {
+        static std::once_flag first_player;
+        std::call_once(first_player, [&] {
+            // The leading fields of SLDataFormat_PCM and SLAndroidDataFormat_PCM_EX
+            // agree, so either one reads as the same format here.
+            const auto* pcm = static_cast<const SLDataFormat_PCM*>(source.pFormat);
+            std::uint32_t buffers = 0;
+            if (source.pLocator == &source_data.simple) {
+                buffers = source_data.simple.numBuffers;
+            } else if (source.pLocator == &source_data.android) {
+                buffers = source_data.android.numBuffers;
+            } else if (source.pLocator == &source_data.plain) {
+                buffers = source_data.plain.numBuffers;
+            }
+            if (pcm != nullptr) {
+                ARMBAT_LOG_INFO("Armbat",
+                                "opensles: platform player %u Hz %u ch %u-bit, %u buffers, "
+                                "%u interfaces",
+                                static_cast<unsigned>(pcm->samplesPerSec / 1000),
+                                static_cast<unsigned>(pcm->numChannels),
+                                static_cast<unsigned>(pcm->bitsPerSample),
+                                static_cast<unsigned>(buffers),
+                                static_cast<unsigned>(ids.size()));
+            }
+        });
     }
     call.Return(AdoptObject(Kind::Player, host, call, out));
 }
@@ -1317,6 +1526,28 @@ bool SetCallback(std::uint32_t self, std::uint32_t callback, std::uint32_t conte
     block->second->callback = callback;
     block->second->context = context;
     return true;
+}
+
+void ObjectRegisterCallback(HleCall& call) {
+    const std::uint32_t self = call.Arg(0);
+    const auto object = InterfaceOf<SLObjectItf>(self, kKeyObject);
+    if (object == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    if (call.Arg(1) == 0) {
+        call.Return(ClearCallback(self) ? SL_RESULT_SUCCESS : SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    if (!SetCallback(self, call.Arg(1), call.Arg(2))) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    const SLresult result = (*object)->RegisterCallback(object, &ObjectCallback, BlockContext(self));
+    if (result != SL_RESULT_SUCCESS) {
+        ClearCallback(self);
+    }
+    call.Return(result);
 }
 
 void PlaySetPlayState(HleCall& call) {
@@ -1587,10 +1818,11 @@ void QueueEnqueue(HleCall& call) {
     if (KeyIs(block->key, kKeyAndroidBufferQueue)) {
         const auto queue = static_cast<SLAndroidSimpleBufferQueueItf>(block->host);
         const SLresult result = (*queue)->Enqueue(queue, data, size);
-        if (LogAllowed("opensles-enqueue", 1)) {
+        static std::once_flag first_buffer;
+        std::call_once(first_buffer, [size, result] {
             ARMBAT_LOG_INFO("Armbat", "opensles: first buffer of %u bytes, result %u",
                             static_cast<unsigned>(size), static_cast<unsigned>(result));
-        }
+        });
         call.Return(result);
         return;
     }
@@ -1807,6 +2039,247 @@ void VolumeGetStereoPosition(HleCall& call) {
     call.Return(result);
 }
 
+// ---- seek ----------------------------------------------------------------
+
+void SeekSetPosition(HleCall& call) {
+    const SLSeekItf seek = InterfaceOf<SLSeekItf>(call.Arg(0), kKeySeek);
+    if (seek == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*seek)->SetPosition(seek, call.Arg(1), call.Arg(2)));
+}
+
+void SeekSetLoop(HleCall& call) {
+    const SLSeekItf seek = InterfaceOf<SLSeekItf>(call.Arg(0), kKeySeek);
+    if (seek == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*seek)->SetLoop(seek, call.Arg(1) != 0 ? SL_BOOLEAN_TRUE : SL_BOOLEAN_FALSE,
+                                 call.Arg(2), call.Arg(3)));
+}
+
+void SeekGetLoop(HleCall& call) {
+    const SLSeekItf seek = InterfaceOf<SLSeekItf>(call.Arg(0), kKeySeek);
+    std::uint32_t* enabled = OutU32(call, call.Arg(1));
+    std::uint32_t* start = OutU32(call, call.Arg(2));
+    std::uint32_t* end = OutU32(call, call.Arg(3));
+    if (seek == nullptr || enabled == nullptr || start == nullptr || end == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*seek)->GetLoop(seek, enabled, start, end));
+}
+
+// ---- prefetch status -----------------------------------------------------
+
+void PrefetchGetStatus(HleCall& call) {
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(call.Arg(0), kKeyPrefetchStatus);
+    std::uint32_t* status = OutU32(call, call.Arg(1));
+    if (prefetch == nullptr || status == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*prefetch)->GetPrefetchStatus(prefetch, status));
+}
+
+void PrefetchGetFillLevel(HleCall& call) {
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(call.Arg(0), kKeyPrefetchStatus);
+    SLpermille level = 0;
+    if (prefetch == nullptr || call.Arg(1) == 0) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    const SLresult result = (*prefetch)->GetFillLevel(prefetch, &level);
+    if (result == SL_RESULT_SUCCESS) {
+        WriteI16(call, call.Arg(1), level);
+    }
+    call.Return(result);
+}
+
+void PrefetchRegisterCallback(HleCall& call) {
+    const std::uint32_t self = call.Arg(0);
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(self, kKeyPrefetchStatus);
+    if (prefetch == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    if (call.Arg(1) == 0) {
+        call.Return(ClearCallback(self) ? SL_RESULT_SUCCESS : SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    if (!SetCallback(self, call.Arg(1), call.Arg(2))) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*prefetch)->RegisterCallback(prefetch, &PrefetchCallback, BlockContext(self)));
+}
+
+void PrefetchSetCallbackEventsMask(HleCall& call) {
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(call.Arg(0), kKeyPrefetchStatus);
+    if (prefetch == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*prefetch)->SetCallbackEventsMask(prefetch, call.Arg(1)));
+}
+
+void PrefetchGetCallbackEventsMask(HleCall& call) {
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(call.Arg(0), kKeyPrefetchStatus);
+    std::uint32_t* mask = OutU32(call, call.Arg(1));
+    if (prefetch == nullptr || mask == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*prefetch)->GetCallbackEventsMask(prefetch, mask));
+}
+
+void PrefetchSetFillUpdatePeriod(HleCall& call) {
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(call.Arg(0), kKeyPrefetchStatus);
+    if (prefetch == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*prefetch)->SetFillUpdatePeriod(
+        prefetch, static_cast<SLpermille>(static_cast<std::int16_t>(call.Arg(1)))));
+}
+
+void PrefetchGetFillUpdatePeriod(HleCall& call) {
+    const auto prefetch = InterfaceOf<SLPrefetchStatusItf>(call.Arg(0), kKeyPrefetchStatus);
+    SLpermille period = 0;
+    if (prefetch == nullptr || call.Arg(1) == 0) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    const SLresult result = (*prefetch)->GetFillUpdatePeriod(prefetch, &period);
+    if (result == SL_RESULT_SUCCESS) {
+        WriteI16(call, call.Arg(1), period);
+    }
+    call.Return(result);
+}
+
+// ---- mute and solo -------------------------------------------------------
+
+using ChannelSetter = SLresult (*SLMuteSoloItf_::*)(SLMuteSoloItf, SLuint8, SLboolean);
+using ChannelGetter = SLresult (*SLMuteSoloItf_::*)(SLMuteSoloItf, SLuint8, SLboolean*);
+
+template <ChannelSetter Method>
+void SetChannel(HleCall& call) {
+    const SLMuteSoloItf channels = InterfaceOf<SLMuteSoloItf>(call.Arg(0), kKeyMuteSolo);
+    if (channels == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return(((*channels)->*Method)(channels, static_cast<SLuint8>(call.Arg(1)),
+                                       call.Arg(2) != 0 ? SL_BOOLEAN_TRUE : SL_BOOLEAN_FALSE));
+}
+
+template <ChannelGetter Method>
+void GetChannel(HleCall& call) {
+    const SLMuteSoloItf channels = InterfaceOf<SLMuteSoloItf>(call.Arg(0), kKeyMuteSolo);
+    std::uint32_t* on = OutU32(call, call.Arg(2));
+    if (channels == nullptr || on == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return(((*channels)->*Method)(channels, static_cast<SLuint8>(call.Arg(1)), on));
+}
+
+void MuteSoloGetNumChannels(HleCall& call) {
+    const SLMuteSoloItf channels = InterfaceOf<SLMuteSoloItf>(call.Arg(0), kKeyMuteSolo);
+    SLuint8 count = 0;
+    if (channels == nullptr || call.Arg(1) == 0) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    const SLresult result = (*channels)->GetNumChannels(channels, &count);
+    if (result == SL_RESULT_SUCCESS) {
+        call.CopyOut(call.Arg(1), &count, sizeof(count));
+    }
+    call.Return(result);
+}
+
+// ---- playback rate -------------------------------------------------------
+
+SLpermille RateArg(HleCall& call, unsigned index) {
+    return static_cast<SLpermille>(static_cast<std::int16_t>(call.Arg(index)));
+}
+
+void RateSetRate(HleCall& call) {
+    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
+    if (rate == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*rate)->SetRate(rate, RateArg(call, 1)));
+}
+
+void RateGetRate(HleCall& call) {
+    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
+    SLpermille value = 0;
+    if (rate == nullptr || call.Arg(1) == 0) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    const SLresult result = (*rate)->GetRate(rate, &value);
+    if (result == SL_RESULT_SUCCESS) {
+        WriteI16(call, call.Arg(1), value);
+    }
+    call.Return(result);
+}
+
+void RateSetPropertyConstraints(HleCall& call) {
+    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
+    if (rate == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*rate)->SetPropertyConstraints(rate, call.Arg(1)));
+}
+
+void RateGetProperties(HleCall& call) {
+    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
+    std::uint32_t* properties = OutU32(call, call.Arg(1));
+    if (rate == nullptr || properties == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*rate)->GetProperties(rate, properties));
+}
+
+void RateGetCapabilitiesOfRate(HleCall& call) {
+    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
+    std::uint32_t* capabilities = OutU32(call, call.Arg(2));
+    if (rate == nullptr || capabilities == nullptr) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    call.Return((*rate)->GetCapabilitiesOfRate(rate, RateArg(call, 1), capabilities));
+}
+
+void RateGetRateRange(HleCall& call) {
+    const auto rate = InterfaceOf<SLPlaybackRateItf>(call.Arg(0), kKeyPlaybackRate);
+    if (rate == nullptr || call.Arg(2) == 0 || call.Arg(3) == 0 || call.Arg(4) == 0 ||
+        call.Arg(5) == 0) {
+        call.Return(SL_RESULT_PARAMETER_INVALID);
+        return;
+    }
+    SLpermille lowest = 0;
+    SLpermille highest = 0;
+    SLpermille step = 0;
+    SLuint32 capabilities = 0;
+    const SLresult result = (*rate)->GetRateRange(rate, static_cast<SLuint8>(call.Arg(1)), &lowest,
+                                                  &highest, &step, &capabilities);
+    if (result == SL_RESULT_SUCCESS) {
+        WriteI16(call, call.Arg(2), lowest);
+        WriteI16(call, call.Arg(3), highest);
+        WriteI16(call, call.Arg(4), step);
+        WriteU32(call, call.Arg(5), capabilities);
+    }
+    call.Return(result);
+}
+
 // ---- Android configuration ----------------------------------------------
 //
 // The configuration keys are strings and the values are plain integers, or a
@@ -1970,15 +2443,126 @@ void SlCreateEngine(HleCall& call) {
 
 }  // namespace
 
+// Destroys host objects in dependency order while the registry and arena live;
+// stragglers releasing later see a null or newer registry and only destroy host.
+void ShutdownOpensles(HleRegistry& registry) {
+    const std::lock_guard lifecycle(g_lifecycle_mutex);
+    {
+        const std::lock_guard lock(g_mutex);
+        if (g_registry != &registry) {
+            return;
+        }
+    }
+    StopGuestCallThread();
+    {
+        std::unique_lock lock(g_callback_mutex);
+        g_callback_stopping = true;
+        g_callback_queue.clear();
+        g_callback_ready.notify_all();
+        g_callback_idle.wait(lock, [] { return g_callbacks_running == 0; });
+    }
+    {
+        std::unique_lock lock(g_call_mutex);
+        g_calls_closing = true;
+        g_call_idle.wait(lock, [] { return g_active_calls == 0; });
+    }
+    std::vector<std::shared_ptr<GuestObject>> objects;
+    std::vector<std::uint32_t> vtables;
+    std::vector<std::uint32_t> blocks;
+    {
+        const std::lock_guard lock(g_mutex);
+        objects.reserve(g_objects.size());
+        for (const auto& entry : g_objects) {
+            objects.push_back(entry.second);
+            blocks.push_back(entry.second->address);
+            for (const auto& interface : entry.second->interfaces) {
+                if (interface.second != nullptr) {
+                    blocks.push_back(interface.second->address);
+                }
+            }
+        }
+        g_objects.clear();
+        g_blocks.clear();
+        vtables.reserve(g_vtables.size());
+        for (const auto& entry : g_vtables) {
+            vtables.push_back(entry.second);
+        }
+        g_vtables.clear();
+    }
+    const auto rank = [](Kind kind) {
+        switch (kind) {
+            case Kind::Player:
+            case Kind::Recorder:
+                return 0;
+            case Kind::OutputMix:
+                return 1;
+            case Kind::Engine:
+                return 2;
+        }
+        return 3;
+    };
+    std::sort(objects.begin(), objects.end(),
+              [&rank](const std::shared_ptr<GuestObject>& left,
+                      const std::shared_ptr<GuestObject>& right) {
+                  const int left_rank = rank(left->kind);
+                  const int right_rank = rank(right->kind);
+                  if (left_rank != right_rank) {
+                      return left_rank < right_rank;
+                  }
+                  return left->serial > right->serial;
+              });
+    for (const auto& object : objects) {
+        object->DestroyHost();
+    }
+    {
+        const std::lock_guard lock(g_mutex);
+        for (const std::uint32_t address : blocks) {
+            registry.ReleaseData(address);
+        }
+        for (const std::uint32_t address : vtables) {
+            registry.ReleaseData(address);
+        }
+        if (g_registry == &registry) {
+            g_registry = nullptr;
+        }
+    }
+    objects.clear();
+}
+
 void SetGuestCallRunner(GuestCallRunner runner) {
     std::unique_lock lock(g_callback_mutex);
     const bool closing = !runner;
     g_guest_call = std::move(runner);
     if (closing) {
-        // A queue callback may be inside guest code on a platform thread right
-        // now; the arena it runs on is about to go away.
+        g_callback_stopping = true;
+        g_callback_queue.clear();
+        g_callback_ready.notify_all();
+        // A callback may be inside guest code on a platform thread right now;
+        // the arena it runs on is about to go away.
         g_callback_idle.wait(lock, [] { return g_callbacks_running == 0; });
+    } else {
+        g_callback_stopping = false;
     }
+}
+
+bool CallGuestFunction(std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                       std::uint32_t* result) {
+    GuestCallRunner runner;
+    {
+        const std::lock_guard lock(g_callback_mutex);
+        if (g_callback_stopping || !g_guest_call) {
+            return false;
+        }
+        runner = g_guest_call;
+        ++g_callbacks_running;
+    }
+    const bool ok = runner(entry, args, result);
+    {
+        const std::lock_guard lock(g_callback_mutex);
+        --g_callbacks_running;
+    }
+    g_callback_idle.notify_all();
+    return ok;
 }
 
 void StopGuestCallThread() {
@@ -1991,6 +2575,7 @@ void StopGuestCallThread() {
         // thread or queue another callback, including a detached one that is
         // still finishing its last event.
         g_callback_stopping = true;
+        g_callback_ready.notify_all();
         if (!g_callback_thread.joinable()) {
             return;
         }
@@ -2002,96 +2587,150 @@ void StopGuestCallThread() {
             thread = std::move(g_callback_thread);
             joined = true;
         }
-        g_callback_ready.notify_all();
     }
     if (joined) {
         thread.join();
-        const std::lock_guard lock(g_callback_mutex);
-        g_callback_stopping = false;
     }
 }
 
 void RegisterOpenslesFunctions(HleRegistry& registry) {
-    g_registry = &registry;
+    const std::lock_guard lifecycle(g_lifecycle_mutex);
+    {
+        const std::lock_guard lock(g_mutex);
+        g_registry = &registry;
+        g_registry_generation = ++g_registry_serial;
+    }
+    {
+        const std::lock_guard lock(g_call_mutex);
+        g_calls_closing = false;
+    }
+    auto add = [&registry](const char* name, HleFunction function) {
+        const bool engine_create = std::strcmp(name, "slCreateEngine") == 0;
+        const bool unsupported = std::strcmp(name, "sl.unsupported") == 0;
+        if (unsupported) {
+            registry.Add(name, std::move(function));
+            return;
+        }
+        registry.Add(name, [function = std::move(function), engine_create](HleCall& call) {
+            HleCallScope scope;
+            if (!scope) {
+                call.Return(static_cast<std::uint32_t>(SL_RESULT_PRECONDITIONS_VIOLATED));
+                return;
+            }
+            // Keep the host object alive for the whole platform call; Destroy
+            // erases the maps and lets the last reference release it.
+            std::shared_ptr<GuestObject> keep;
+            if (!engine_create) {
+                keep = ResolveObject(call.Arg(0));
+            }
+            function(call);
+        });
+    };
 
-    registry.Add("slCreateEngine", SlCreateEngine);
+    add("slCreateEngine", SlCreateEngine);
 
     // A slot the container does not forward. FEATURE_UNSUPPORTED is what the
     // platform itself answers for a method it does not implement, and it keeps a
     // caller from trusting out-parameters nobody wrote.
-    registry.Add("sl.unsupported",
-                 [](HleCall& call) { call.Return(SL_RESULT_FEATURE_UNSUPPORTED); });
+    add("sl.unsupported",
+        [](HleCall& call) { call.Return(SL_RESULT_FEATURE_UNSUPPORTED); });
 
-    registry.Add("sl.object.Realize", ObjectRealize);
-    registry.Add("sl.object.Resume", ObjectResume);
-    registry.Add("sl.object.GetState", ObjectGetState);
-    registry.Add("sl.object.GetInterface", ObjectGetInterface);
-    registry.Add("sl.object.AbortAsyncOperation", ObjectAbortAsyncOperation);
-    registry.Add("sl.object.Destroy", ObjectDestroy);
-    registry.Add("sl.object.SetPriority", ObjectSetPriority);
-    registry.Add("sl.object.GetPriority", ObjectGetPriority);
-    registry.Add("sl.object.SetLossOfControlInterfaces", ObjectSetLossOfControlInterfaces);
+    add("sl.object.Realize", ObjectRealize);
+    add("sl.object.Resume", ObjectResume);
+    add("sl.object.GetState", ObjectGetState);
+    add("sl.object.GetInterface", ObjectGetInterface);
+    add("sl.object.RegisterCallback", ObjectRegisterCallback);
+    add("sl.object.AbortAsyncOperation", ObjectAbortAsyncOperation);
+    add("sl.object.Destroy", ObjectDestroy);
+    add("sl.object.SetPriority", ObjectSetPriority);
+    add("sl.object.GetPriority", ObjectGetPriority);
+    add("sl.object.SetLossOfControlInterfaces", ObjectSetLossOfControlInterfaces);
 
-    registry.Add("sl.engine.CreateAudioPlayer", EngineCreateAudioPlayer);
-    registry.Add("sl.engine.CreateAudioRecorder", EngineCreateAudioRecorder);
-    registry.Add("sl.engine.CreateOutputMix", EngineCreateOutputMix);
-    registry.Add("sl.engine.QueryNumSupportedInterfaces", EngineQueryNumSupportedInterfaces);
-    registry.Add("sl.engine.QuerySupportedInterfaces", EngineQuerySupportedInterfaces);
-    registry.Add("sl.engine.QueryNumSupportedExtensions", EngineQueryNumSupportedExtensions);
-    registry.Add("sl.engine.QuerySupportedExtension", EngineQuerySupportedExtension);
-    registry.Add("sl.engine.IsExtensionSupported", EngineIsExtensionSupported);
+    add("sl.engine.CreateAudioPlayer", EngineCreateAudioPlayer);
+    add("sl.engine.CreateAudioRecorder", EngineCreateAudioRecorder);
+    add("sl.engine.CreateOutputMix", EngineCreateOutputMix);
+    add("sl.engine.QueryNumSupportedInterfaces", EngineQueryNumSupportedInterfaces);
+    add("sl.engine.QuerySupportedInterfaces", EngineQuerySupportedInterfaces);
+    add("sl.engine.QueryNumSupportedExtensions", EngineQueryNumSupportedExtensions);
+    add("sl.engine.QuerySupportedExtension", EngineQuerySupportedExtension);
+    add("sl.engine.IsExtensionSupported", EngineIsExtensionSupported);
 
-    registry.Add("sl.play.SetPlayState", PlaySetPlayState);
-    registry.Add("sl.play.GetPlayState", PlayGetPlayState);
-    registry.Add("sl.play.GetDuration", PlayGetDuration);
-    registry.Add("sl.play.GetPosition", PlayGetPosition);
-    registry.Add("sl.play.RegisterCallback", PlayRegisterCallback);
-    registry.Add("sl.play.SetCallbackEventsMask", PlaySetCallbackEventsMask);
-    registry.Add("sl.play.GetCallbackEventsMask", PlayGetCallbackEventsMask);
-    registry.Add("sl.play.SetMarkerPosition", PlaySetMarkerPosition);
-    registry.Add("sl.play.ClearMarkerPosition", PlayClearMarkerPosition);
-    registry.Add("sl.play.GetMarkerPosition", PlayGetMarkerPosition);
-    registry.Add("sl.play.SetPositionUpdatePeriod", PlaySetPositionUpdatePeriod);
-    registry.Add("sl.play.GetPositionUpdatePeriod", PlayGetPositionUpdatePeriod);
+    add("sl.play.SetPlayState", PlaySetPlayState);
+    add("sl.play.GetPlayState", PlayGetPlayState);
+    add("sl.play.GetDuration", PlayGetDuration);
+    add("sl.play.GetPosition", PlayGetPosition);
+    add("sl.play.RegisterCallback", PlayRegisterCallback);
+    add("sl.play.SetCallbackEventsMask", PlaySetCallbackEventsMask);
+    add("sl.play.GetCallbackEventsMask", PlayGetCallbackEventsMask);
+    add("sl.play.SetMarkerPosition", PlaySetMarkerPosition);
+    add("sl.play.ClearMarkerPosition", PlayClearMarkerPosition);
+    add("sl.play.GetMarkerPosition", PlayGetMarkerPosition);
+    add("sl.play.SetPositionUpdatePeriod", PlaySetPositionUpdatePeriod);
+    add("sl.play.GetPositionUpdatePeriod", PlayGetPositionUpdatePeriod);
 
-    registry.Add("sl.record.SetRecordState", RecordSetRecordState);
-    registry.Add("sl.record.GetRecordState", RecordGetRecordState);
-    registry.Add("sl.record.SetDurationLimit", RecordSetDurationLimit);
-    registry.Add("sl.record.GetPosition", RecordGetPosition);
-    registry.Add("sl.record.RegisterCallback", RecordRegisterCallback);
-    registry.Add("sl.record.SetCallbackEventsMask", RecordSetCallbackEventsMask);
-    registry.Add("sl.record.GetCallbackEventsMask", RecordGetCallbackEventsMask);
-    registry.Add("sl.record.SetMarkerPosition", RecordSetMarkerPosition);
-    registry.Add("sl.record.ClearMarkerPosition", RecordClearMarkerPosition);
-    registry.Add("sl.record.GetMarkerPosition", RecordGetMarkerPosition);
-    registry.Add("sl.record.SetPositionUpdatePeriod", RecordSetPositionUpdatePeriod);
-    registry.Add("sl.record.GetPositionUpdatePeriod", RecordGetPositionUpdatePeriod);
+    add("sl.record.SetRecordState", RecordSetRecordState);
+    add("sl.record.GetRecordState", RecordGetRecordState);
+    add("sl.record.SetDurationLimit", RecordSetDurationLimit);
+    add("sl.record.GetPosition", RecordGetPosition);
+    add("sl.record.RegisterCallback", RecordRegisterCallback);
+    add("sl.record.SetCallbackEventsMask", RecordSetCallbackEventsMask);
+    add("sl.record.GetCallbackEventsMask", RecordGetCallbackEventsMask);
+    add("sl.record.SetMarkerPosition", RecordSetMarkerPosition);
+    add("sl.record.ClearMarkerPosition", RecordClearMarkerPosition);
+    add("sl.record.GetMarkerPosition", RecordGetMarkerPosition);
+    add("sl.record.SetPositionUpdatePeriod", RecordSetPositionUpdatePeriod);
+    add("sl.record.GetPositionUpdatePeriod", RecordGetPositionUpdatePeriod);
 
-    registry.Add("sl.queue.Enqueue", QueueEnqueue);
-    registry.Add("sl.queue.Clear", QueueClear);
-    registry.Add("sl.queue.GetState", QueueGetState);
-    registry.Add("sl.queue.RegisterCallback", QueueRegisterCallback);
+    add("sl.queue.Enqueue", QueueEnqueue);
+    add("sl.queue.Clear", QueueClear);
+    add("sl.queue.GetState", QueueGetState);
+    add("sl.queue.RegisterCallback", QueueRegisterCallback);
 
-    registry.Add("sl.volume.SetVolumeLevel", VolumeSetLevel);
-    registry.Add("sl.volume.GetVolumeLevel", VolumeGetLevel);
-    registry.Add("sl.volume.GetMaxVolumeLevel", VolumeGetMaxLevel);
-    registry.Add("sl.volume.SetMute", VolumeSetMute);
-    registry.Add("sl.volume.GetMute", VolumeGetMute);
-    registry.Add("sl.volume.EnableStereoPosition", VolumeEnableStereoPosition);
-    registry.Add("sl.volume.IsEnabledStereoPosition", VolumeIsEnabledStereoPosition);
-    registry.Add("sl.volume.SetStereoPosition", VolumeSetStereoPosition);
-    registry.Add("sl.volume.GetStereoPosition", VolumeGetStereoPosition);
+    add("sl.volume.SetVolumeLevel", VolumeSetLevel);
+    add("sl.volume.GetVolumeLevel", VolumeGetLevel);
+    add("sl.volume.GetMaxVolumeLevel", VolumeGetMaxLevel);
+    add("sl.volume.SetMute", VolumeSetMute);
+    add("sl.volume.GetMute", VolumeGetMute);
+    add("sl.volume.EnableStereoPosition", VolumeEnableStereoPosition);
+    add("sl.volume.IsEnabledStereoPosition", VolumeIsEnabledStereoPosition);
+    add("sl.volume.SetStereoPosition", VolumeSetStereoPosition);
+    add("sl.volume.GetStereoPosition", VolumeGetStereoPosition);
 
-    registry.Add("sl.configuration.SetConfiguration", ConfigSetConfiguration);
-    registry.Add("sl.configuration.GetConfiguration", ConfigGetConfiguration);
-    registry.Add("sl.configuration.AcquireJavaProxy", ConfigAcquireJavaProxy);
-    registry.Add("sl.configuration.ReleaseJavaProxy", ConfigReleaseJavaProxy);
+    add("sl.seek.SetPosition", SeekSetPosition);
+    add("sl.seek.SetLoop", SeekSetLoop);
+    add("sl.seek.GetLoop", SeekGetLoop);
 
-    registry.Add("sl.outputmix.GetDestinationOutputDeviceIDs",
+    add("sl.prefetchstatus.GetPrefetchStatus", PrefetchGetStatus);
+    add("sl.prefetchstatus.GetFillLevel", PrefetchGetFillLevel);
+    add("sl.prefetchstatus.RegisterCallback", PrefetchRegisterCallback);
+    add("sl.prefetchstatus.SetCallbackEventsMask", PrefetchSetCallbackEventsMask);
+    add("sl.prefetchstatus.GetCallbackEventsMask", PrefetchGetCallbackEventsMask);
+    add("sl.prefetchstatus.SetFillUpdatePeriod", PrefetchSetFillUpdatePeriod);
+    add("sl.prefetchstatus.GetFillUpdatePeriod", PrefetchGetFillUpdatePeriod);
+
+    add("sl.mutesolo.SetChannelMute", SetChannel<&SLMuteSoloItf_::SetChannelMute>);
+    add("sl.mutesolo.GetChannelMute", GetChannel<&SLMuteSoloItf_::GetChannelMute>);
+    add("sl.mutesolo.SetChannelSolo", SetChannel<&SLMuteSoloItf_::SetChannelSolo>);
+    add("sl.mutesolo.GetChannelSolo", GetChannel<&SLMuteSoloItf_::GetChannelSolo>);
+    add("sl.mutesolo.GetNumChannels", MuteSoloGetNumChannels);
+
+    add("sl.playbackrate.SetRate", RateSetRate);
+    add("sl.playbackrate.GetRate", RateGetRate);
+    add("sl.playbackrate.SetPropertyConstraints", RateSetPropertyConstraints);
+    add("sl.playbackrate.GetProperties", RateGetProperties);
+    add("sl.playbackrate.GetCapabilitiesOfRate", RateGetCapabilitiesOfRate);
+    add("sl.playbackrate.GetRateRange", RateGetRateRange);
+
+    add("sl.configuration.SetConfiguration", ConfigSetConfiguration);
+    add("sl.configuration.GetConfiguration", ConfigGetConfiguration);
+    add("sl.configuration.AcquireJavaProxy", ConfigAcquireJavaProxy);
+    add("sl.configuration.ReleaseJavaProxy", ConfigReleaseJavaProxy);
+
+    add("sl.outputmix.GetDestinationOutputDeviceIDs",
                  MixGetDestinationOutputDeviceIDs);
-    registry.Add("sl.outputmix.RegisterDeviceChangeCallback",
+    add("sl.outputmix.RegisterDeviceChangeCallback",
                  MixRegisterDeviceChangeCallback);
-    registry.Add("sl.outputmix.ReRoute", MixReRoute);
+    add("sl.outputmix.ReRoute", MixReRoute);
 }
 
 }  // namespace armbat

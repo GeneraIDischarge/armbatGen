@@ -11,6 +11,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <fcntl.h>
+
 #include "armbat/guest_memory.h"
 #include "armbat/read_window.h"
 
@@ -55,6 +57,11 @@ public:
     void NetTraceConnect(int fd, const std::string& peer, std::int64_t opened_ms);
     void NetTraceBytes(int fd, bool sending, std::int64_t bytes);
     void NetTraceFirstBytes(int fd, bool sending, const void* data, std::size_t size);
+    // Every read and write attempt, including the ones that moved nothing. A
+    // peer that answered once and went quiet and a guest that stopped asking for
+    // more look identical in the byte counters; the calls and their empty
+    // results are what tell a stalled transfer from an abandoned one.
+    void NetTraceCall(int fd, bool sending, std::int64_t result, int error);
     void NetTraceClose(int fd);
     // One line per connection that is still open and either moved bytes or has
     // outlived the watchdog tick: a socket the guest opened and forgot.
@@ -62,8 +69,9 @@ public:
 
     // Translates a guest path to the host file it names. The bionic runtime uses
     // it to serve /system from the container's own sysroot; without a mapper the
-    // guest sees the host filesystem unchanged.
-    using PathMapper = std::function<std::string(const std::string&)>;
+    // guest sees the host filesystem unchanged. A relative *at lookup keeps
+    // its directory descriptor so the mapper can identify the file it names.
+    using PathMapper = std::function<std::string(const std::string&, int)>;
     void SetPathMapper(PathMapper mapper) { path_mapper_ = std::move(mapper); }
 
     // The path the guest should see as its own executable. The linker reads
@@ -71,6 +79,13 @@ public:
     // would find the *host* process image (app_process64 on a device), whose
     // name shows up in every loader warning.
     void SetExecutablePath(std::string path) { executable_path_ = std::move(path); }
+
+    // Native maps readers expect the APK in /proc/self/maps, so expose its mapping.
+    void SetApkMapping(std::uint32_t begin, std::uint32_t end, std::string path) {
+        apk_mapping_begin_ = begin;
+        apk_mapping_end_ = end;
+        apk_mapping_path_ = std::move(path);
+    }
 
     // What the kernel has to hand a new guest thread when the guest calls
     // clone(): the parent's register file exactly as the syscall left it, the
@@ -81,6 +96,7 @@ public:
         std::uint32_t sp = 0;
         std::uint32_t tls = 0;
         std::uint32_t clear_tid = 0;
+        std::uint64_t blocked_signals = 0;  // the parent's, which a clone inherits
         bool thumb = false;
         // State the kernel attached to this clone (see AttachCloneToken). It
         // travels with the start because the child runs on a host thread of its
@@ -136,6 +152,11 @@ public:
     int ExitCode() const { return exit_code_.load(std::memory_order_relaxed); }
     int ExitSignal() const { return exit_signal_.load(std::memory_order_relaxed); }
 
+    // Records that the process is over by a signal nothing handles, which `caller`
+    // raised or takes now, and logs where that thread stands. `target` is the
+    // thread it was sent to.
+    void EndOnSignal(A32Machine& caller, int signal, std::uint32_t target);
+
     // The guest's address-space manager. A subsystem outside the kernel that
     // has to hand the guest a buffer of its own -- a whole APK asset, which is
     // megabytes -- allocates it here, where the guest's mmap does, instead of
@@ -149,7 +170,12 @@ public:
     // The host path behind a guest path. The syscall layer translates every
     // path it opens this way, and a guest's Java half has to name the same
     // files, so it asks here instead of carrying a second table.
-    std::string MapPath(const std::string& guest_path) const;
+    std::string MapPath(const std::string& guest_path, int directory = AT_FDCWD) const;
+
+    // The host file behind any path the guest names, a relative one included.
+    std::string HostFile(std::string guest_path) {
+        return MapPath(ResolveGuestPath(std::move(guest_path)));
+    }
 
 private:
     bool Handle(std::uint32_t svc, A32Machine& machine);
@@ -181,7 +207,8 @@ private:
     // text to the runtime log instead of the guest's silence.
     bool IsLogSocket(int fd) const { return log_sockets_.count(fd) != 0; }
     void ForwardLogRecord(const void* data, std::size_t size);
-    void TracePath(const std::string& guest_path, const std::string& host_path, int result);
+    void TracePath(const std::string& guest_path, const std::string& host_path, int result,
+                   const char* operation = nullptr);
 
     // Module naming for the fault report. A file the guest maps is only a
     // candidate: it becomes a module when the guest is allowed to execute out of
@@ -286,6 +313,9 @@ private:
     GuestMemory memory_;
     PathMapper path_mapper_;
     std::string executable_path_;
+    std::uint32_t apk_mapping_begin_ = 0;
+    std::uint32_t apk_mapping_end_ = 0;
+    std::string apk_mapping_path_;
     std::function<void(std::uint32_t)> boot_ready_;
     std::unordered_set<int> log_sockets_;
     // Bumped by every write to a regular file; a window carries the generation it
@@ -315,6 +345,15 @@ private:
         // never logged.
         std::atomic<bool> first_tx{false};
         std::atomic<bool> first_rx{false};
+        // Calls in each direction, with the ones that moved nothing kept apart:
+        // `recv=12(9,0)` is a guest polling a socket with no data, `recv=1(0,0)`
+        // is a guest that read once and never came back, which is the shape of a
+        // transfer its own protocol stack abandoned.
+        std::atomic<std::uint64_t> recv_calls{0};
+        std::atomic<std::uint64_t> recv_empty{0};
+        std::atomic<std::uint64_t> recv_eof{0};
+        std::atomic<std::uint64_t> send_calls{0};
+        std::atomic<std::uint64_t> send_empty{0};
         // Written once when the connection opens and read later by the watchdog.
         // Slot reuse is the reason the mutex below exists: a descriptor closed and
         // reopened in the same slot would otherwise be described by the peer of
@@ -345,6 +384,9 @@ private:
     // that cannot be trusted.
     mutable std::mutex paths_mutex_;
     std::vector<std::string> path_traces_;
+    // Failed lookups are logged once per operation/path/error so a startup stuck
+    // in a retry loop cannot flood the log.
+    std::unordered_set<std::string> logged_path_failures_;
     // The guest's working directory, in guest paths. A real kernel keeps one per
     // process, and a guest that chdir()s into its own data folder then reads
     // names relative to it expects the same. The host's own working directory is

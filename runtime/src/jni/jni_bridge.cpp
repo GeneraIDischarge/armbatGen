@@ -21,17 +21,20 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
 
 #include "armbat/a32_machine.h"
 #include "armbat/debug_core.h"
+#include "armbat/deferred_releases.h"
 #include "armbat/dynamic_loader.h"
 #include "armbat/elf32_loader.h"
 #include "armbat/guest_arena.h"
@@ -99,6 +102,16 @@ thread_local PendingRef g_deferred_return;
 // detaches; DetachHostThread asks the bridge to do the same, which is the only
 // thing that gives an image loader's memory back.
 thread_local std::vector<std::uint32_t> g_thread_refs;
+
+// How many deleted references stay alive until the call returns. One covers
+// delete-then-return; the rest is slack for code that touches a reference a
+// few calls after deleting it, while keeping a thread's share of ART's 51200
+// global references small.
+constexpr std::size_t kDeferredDeletes = 256;
+
+// Every entry is also on the list of the frame it was deleted in, which
+// releases whatever is left of it when that frame ends.
+thread_local DeferredReleases<PendingRef> g_deleted_refs{kDeferredDeletes};
 
 void Log(const std::string& line) {
     ARMBAT_LOG_TEXT(LogLevel::Info, "Armbat", line);
@@ -350,6 +363,87 @@ std::string ClassNameOf(JNIEnv* env, jobject object) {
     }
     env->DeleteLocalRef(type);
     return name.empty() ? "?" : name;
+}
+
+// Dotted name of the class a jclass object represents, or empty.
+std::string ClassObjectName(JNIEnv* env, jclass type) {
+    if (type == nullptr) {
+        return {};
+    }
+    std::string name;
+    jclass class_class = env->GetObjectClass(type);
+    if (class_class != nullptr) {
+        jmethodID get_name = env->GetMethodID(class_class, "getName", "()Ljava/lang/String;");
+        if (get_name != nullptr) {
+            auto text = static_cast<jstring>(env->CallObjectMethod(type, get_name));
+            name = StringOf(env, text);
+            if (text != nullptr) {
+                env->DeleteLocalRef(text);
+            }
+        }
+        env->DeleteLocalRef(class_class);
+    }
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+    }
+    return name;
+}
+
+// Adds a class and all its supertypes to `names`.
+void CollectTypeNames(JNIEnv* env, jclass type, std::set<std::string>& names, int depth) {
+    if (type == nullptr || depth > 32) {
+        return;
+    }
+    const std::string name = ClassObjectName(env, type);
+    if (name.empty() || !names.insert(name).second) {
+        return;
+    }
+    jclass class_class = env->GetObjectClass(type);
+    if (class_class == nullptr) {
+        env->ExceptionClear();
+        return;
+    }
+    jmethodID get_super = env->GetMethodID(class_class, "getSuperclass", "()Ljava/lang/Class;");
+    jmethodID get_interfaces =
+        env->GetMethodID(class_class, "getInterfaces", "()[Ljava/lang/Class;");
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        get_super = nullptr;
+        get_interfaces = nullptr;
+    }
+    if (get_super != nullptr) {
+        jobject parent = env->CallObjectMethod(type, get_super);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        } else if (parent != nullptr) {
+            CollectTypeNames(env, static_cast<jclass>(parent), names, depth + 1);
+            env->DeleteLocalRef(parent);
+        }
+    }
+    if (get_interfaces != nullptr) {
+        auto interfaces =
+            static_cast<jobjectArray>(env->CallObjectMethod(type, get_interfaces));
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            interfaces = nullptr;
+        }
+        if (interfaces != nullptr) {
+            const jsize count = env->GetArrayLength(interfaces);
+            for (jsize i = 0; i < count; ++i) {
+                jobject iface = env->GetObjectArrayElement(interfaces, i);
+                if (env->ExceptionCheck()) {
+                    env->ExceptionClear();
+                    break;
+                }
+                if (iface != nullptr) {
+                    CollectTypeNames(env, static_cast<jclass>(iface), names, depth + 1);
+                    env->DeleteLocalRef(iface);
+                }
+            }
+            env->DeleteLocalRef(interfaces);
+        }
+    }
+    env->DeleteLocalRef(class_class);
 }
 
 bool IsString(JNIEnv* env, jobject value) {
@@ -781,10 +875,21 @@ struct JniBridge::Impl {
     };
 
     struct MethodRef {
+        MethodRef(jmethodID method_value, const std::string& method_name,
+                  const std::string& method_signature, bool method_static,
+                  jclass method_owner)
+            : method(method_value),
+              name(method_name),
+              signature(method_signature),
+              is_static(method_static),
+              owner(method_owner) {}
+
         jmethodID method = nullptr;
         std::string name;
         std::string signature;
         bool is_static = false;
+        // Set when a platform method is redirected to a container implementation.
+        std::atomic<jclass> owner;
     };
 
     struct FieldRef {
@@ -815,6 +920,9 @@ struct JniBridge::Impl {
         jsize length = 0;
         std::uint64_t bytes = 0;
         void (*refresh)(JNIEnv*, jobject, jsize, void*) = nullptr;
+        // Owned by the thread that acquired it; another thread refreshing this block
+        // would overwrite audio samples while the owner is still filling them.
+        std::uintptr_t owner = 0;
     };
     // A guest that holds a block for the whole session is the point of this; a
     // guest that leaks one per frame is not worth an unbounded table.
@@ -824,6 +932,7 @@ struct JniBridge::Impl {
     static constexpr std::uint64_t kAliasBudget = 16u << 20;
     std::mutex alias_mutex;
     std::vector<ElementsAlias> aliases;
+    std::atomic<std::size_t> alias_count{0};
 
     // Guest references. Index 0 is null, so a handle is 1-based. A slot whose
     // object is null is free and can be reused; a global entry belongs to the
@@ -932,6 +1041,11 @@ struct JniBridge::Impl {
     // VM. Callers key their own caches by it (Unity's proxy bridge does), so a
     // fresh index per call turns a cached method into an unknown one.
     std::unordered_map<jmethodID, std::uint32_t> method_ids;
+    // Same contract for fields: a lookup repeated on every touch event must not
+    // mint a new slot, or the table fills and its ids turn into zero. A jfieldID
+    // is only unique within its class: on Android 17 an int and an object field
+    // of two classes share one, so the type is part of the key.
+    std::map<std::tuple<jfieldID, std::string, bool>, std::uint32_t> field_ids;
 
     jobject loader = nullptr;
     jmethodID loader_load_class = nullptr;
@@ -960,11 +1074,12 @@ struct JniBridge::Impl {
     std::vector<NativeMethod> natives;
     std::atomic<std::uint32_t> natives_published{0};
 
-    // Libraries whose native methods are answered instead of run, and the flag
-    // that keeps the ordinary archive off the lookup: empty and false unless the
-    // user asked for it, and then one compare in Dispatch.
+    // Libraries and Java calls answered instead of run; each flag is false
+    // unless the archive's silence entries use that list.
     std::vector<std::string> silenced_libraries;
+    std::vector<std::string> silenced_calls;
     std::atomic<bool> silencing{false};
+    std::atomic<bool> answering_calls{false};
 
     // A direct buffer Java allocated lives in host memory that only the JVM can
     // address, while the guest can address nothing but the arena. The guest
@@ -980,6 +1095,8 @@ struct JniBridge::Impl {
         std::byte* host = nullptr;
         std::uint32_t guest = 0;
         std::uint64_t capacity = 0;
+        // Guest block size; stays fixed when a smaller buffer reuses it.
+        std::uint64_t block = 0;
         // Handed to the guest and not yet fully written back. Only these are
         // written back.
         // A mirror the guest did not ask for holds whatever Java had when it was
@@ -1021,6 +1138,8 @@ struct JniBridge::Impl {
     }
     // Handed out by this thread and not yet written back.
     static inline thread_local std::size_t mirror_pending = 0;
+    // Set once this thread creates or adopts a mirror; stale true only costs a scan.
+    static inline thread_local bool mirror_owned = false;
     std::vector<DirectMirror> mirrors;
     ARMBAT_LOCKABLE(std::mutex, mirrors_mutex);
     // Buffers are pinned, so every one of them holds its memory until the world
@@ -1033,6 +1152,10 @@ struct JniBridge::Impl {
     // every guest JNI call takes.
     std::atomic<std::size_t> mirror_count{0};
     bool mirror_refused = false;
+    // Direct-mirror blocks are pinned for the run, so they live outside the
+    // guest heap in a lazy-mapped range guests never map themselves.
+    static constexpr std::uint64_t kMirrorBlockAlign = 0x10000u;
+    std::uint32_t mirror_next = GuestArena::kMirrorBase;  // guarded by mirrors_mutex
 
     // Re-entrant on one thread. RegisterExports binds Java_* symbols by asking
     // the guest loader for their classes, and Class.forName runs static
@@ -1060,7 +1183,7 @@ struct JniBridge::Impl {
     // which is worse than no name at all.
     inline static thread_local std::size_t current_env_index = 0;
     inline static thread_local std::uint32_t current_env_lr = 0;
-    inline static thread_local std::string current_call;
+    inline static thread_local const MethodRef* current_call = nullptr;
 
     // Takes a pending throwable off the thread so the bridge can make JNI calls
     // of its own for a call the spec allows with one pending. Null if none.
@@ -1237,9 +1360,11 @@ struct JniBridge::Impl {
                 const bool legal = NullIsAJavaValue(current_env_index);
                 if (LogAllowed(legal ? "jni-null-value" : "jni-null", 40)) {
                     LogWrite(legal ? LogLevel::Debug : LogLevel::Error, "Armbat",
-                             "jni: #%zu at 0x%08x produced a null object%s%s",
+                             "jni: #%zu at 0x%08x produced a null object%s%s%s",
                              current_env_index, current_env_lr,
-                             current_call.empty() ? "" : " from ", current_call.c_str());
+                             current_call != nullptr ? " from " : "",
+                             current_call != nullptr ? current_call->name.c_str() : "",
+                             current_call != nullptr ? current_call->signature.c_str() : "");
                 }
             }
             return 0;
@@ -1725,6 +1850,13 @@ struct JniBridge::Impl {
     // result and then hands the same reference back to Java; a device without
     // CheckJNI reads the freed slot and gets away with it, so the container has
     // to keep the reference alive until the call is over.
+    //
+    // Only the thread's last kDeferredDeletes deletions are held that way; an
+    // older one is released now, as a device does at the delete. Fieldrunners 2
+    // makes and deletes ~48000 arrays inside one update() call while loading,
+    // and holding them all filled ART's global reference table. The frame keeps
+    // its entry; the generation makes its release at the end of the call a
+    // no-op.
     void MarkDeleted(std::uint32_t handle, bool guest_owned) {
         const std::lock_guard lock(refs_mutex);
         std::uint32_t index = 0;
@@ -1738,7 +1870,15 @@ struct JniBridge::Impl {
         entry.deleted = true;
         ref_ids.erase(entry.object);
         if (!g_local_frames.empty()) {
-            g_local_frames.back().push_back(PendingRef{index, entry.generation, guest_owned});
+            const PendingRef deleted{index, entry.generation, guest_owned};
+            g_local_frames.back().push_back(deleted);
+            g_deleted_refs.Defer(deleted, [this](const PendingRef& oldest) {
+                // An inner call may have ended and released it already.
+                const Ref& held = refs[oldest.handle - 1];
+                if (held.object != nullptr && held.generation == oldest.generation) {
+                    ReleaseRefLocked(oldest.handle, oldest.guest_owned, oldest.generation);
+                }
+            });
             return;
         }
         ReleaseRefLocked(index, guest_owned, entry.generation);
@@ -1878,6 +2018,10 @@ struct JniBridge::Impl {
                 ReleaseRef(ref.handle, ref.guest_owned, ref.generation);
             }
         }
+        if (g_local_frames.empty()) {
+            // Every deferred deletion sat on one of the frames just released.
+            g_deleted_refs.Clear();
+        }
     }
 
     // Takes the returned handle out of the call's frame: it must stay valid one
@@ -1978,43 +2122,51 @@ struct JniBridge::Impl {
 
     // ---- direct buffers ---------------------------------------------------
 
-    // Finds a mirror that has nothing left to mirror, for a new buffer of the
-    // same size to take over.
-    //
-    // A mirror is spent when nobody is in a call with it and its host range is
-    // gone: MediaCodec unmaps the buffers of a decoder it has torn down, and
-    // the engine that failed to set one up builds another and asks for fresh
-    // buffers at fresh addresses, so the old copies would sit in the heap for
-    // the rest of the run. Four attempts at a 7 MiB buffer is 28 MiB of a
-    // 64 MiB heap, and the attempt after that gets nothing.
-    //
-    // The block is handed to the new buffer rather than back to the heap. The
-    // guest may still hold its address, and a later allocation landing there
-    // would be far worse than reading a copy of another buffer of the same
-    // shape. Only reached when the heap has already refused, so a run that
-    // never comes under pressure never pays for any of this.
-    //
-    // Caller holds mirrors_mutex.
-    DirectMirror* SpentMirror(JNIEnv* env, std::uint64_t capacity) {
+    // Finds a spent mirror with a block that fits, smallest first; caller holds mirrors_mutex.
+    // The block stays in the mirror table so a stale guest address never overlaps heap.
+    DirectMirror* SpentMirror(JNIEnv* env, std::uint64_t bytes_needed) {
+        DirectMirror* best = nullptr;
         for (DirectMirror& mirror : mirrors) {
-            if (mirror.handed_out || mirror.capacity != capacity || mirror.host == nullptr) {
+            if (mirror.handed_out || mirror.block < bytes_needed || mirror.host == nullptr) {
                 continue;
             }
-            // Every page is asked, not just the ends: a copy that stops speaks
-            // only for the page it stopped at, and one the kernel refused says
-            // nothing at all, so neither makes a mirror spent. A buffer that is
-            // still mapped answers on its first page, and this runs only once
-            // the heap has refused.
+            if (best != nullptr && mirror.block >= best->block) {
+                continue;
+            }
+            // Every page is asked: a short copy speaks only for the page it stopped at.
             if (!NothingReachable(mirror.host, static_cast<std::size_t>(mirror.capacity))) {
                 continue;
             }
-            if (mirror.ref != nullptr) {
-                env->DeleteGlobalRef(mirror.ref);
-                mirror.ref = nullptr;
+            best = &mirror;
+            if (mirror.block == bytes_needed) {
+                break;
             }
-            return &mirror;
         }
-        return nullptr;
+        if (best == nullptr) {
+            return nullptr;
+        }
+        if (best->ref != nullptr) {
+            env->DeleteGlobalRef(best->ref);
+            best->ref = nullptr;
+        }
+        return best;
+    }
+
+    // Bump-allocates a page-aligned block for a pinned mirror; caller holds
+    // mirrors_mutex. Blocks are mapped once and never unmapped.
+    std::uint32_t AllocateMirrorBlock(std::uint64_t bytes, std::uint64_t* block) {
+        const std::uint64_t rounded = (bytes + kMirrorBlockAlign - 1) & ~(kMirrorBlockAlign - 1);
+        if (bytes == 0 || rounded < bytes ||
+            rounded > static_cast<std::uint64_t>(GuestArena::kMirrorEnd) - mirror_next) {
+            return 0;
+        }
+        const std::uint32_t guest = mirror_next;
+        if (!arena.MapReserved(guest, rounded)) {
+            return 0;
+        }
+        mirror_next += static_cast<std::uint32_t>(rounded);
+        *block = rounded;
+        return guest;
     }
 
     // The arena address of a direct buffer's contents. A buffer that already
@@ -2068,42 +2220,50 @@ struct JniBridge::Impl {
                 copied.moved < java_owned) {
                 NoteRefreshShort(mirror, copied.moved, java_owned);
             }
+            mirror_owned = true;
             return mirror.guest;
         }
-        const bool at_limit = mirrors.size() >= kMirrorLimit;
-        const std::uint32_t guest =
-            at_limit ? 0 : container.Heap().Allocate(static_cast<std::uint32_t>(bytes_needed));
-        if (guest == 0) {
-            // Nothing left to give. A mirror of this size whose own buffer is
-            // gone is worth more as this one's block than as a copy of
-            // something nobody can read.
-            if (DirectMirror* spent = SpentMirror(env, bytes_needed); spent != nullptr) {
-                jobject held = env->NewGlobalRef(buffer);
-                if (held == nullptr) {
-                    return 0;
-                }
-                if (LogAllowed("mirror-reuse", 8)) {
-                    ARMBAT_LOG_INFO("Armbat",
-                                    "jni: reusing a spent %llu-byte direct buffer mirror",
-                                    static_cast<unsigned long long>(bytes_needed));
-                }
-                spent->ref = held;
-                spent->host = host;
-                spent->handed_out = true;
-                spent->owner = thread;
-                const std::size_t moved =
-                    CopyForeign(arena.Ptr(spent->guest), host,
-                                static_cast<std::size_t>(bytes_needed), true).moved;
-                if (moved < bytes_needed) {
-                    // Only the part that was not there: what did arrive is this
-                    // buffer's own bytes and is worth keeping, and the rest has
-                    // to stop being the last buffer's.
-                    std::memset(arena.Ptr(spent->guest) + moved, 0,
-                                static_cast<std::size_t>(bytes_needed) - moved);
-                }
-                ++mirror_pending;
-                return spent->guest;
+        auto reuse = [&](DirectMirror* spent, jobject held) -> std::uint32_t {
+            if (LogAllowed("mirror-reuse", 8)) {
+                ARMBAT_LOG_INFO("Armbat",
+                                "jni: reusing a spent %llu-byte direct buffer mirror "
+                                "for a %llu-byte buffer",
+                                static_cast<unsigned long long>(spent->block),
+                                static_cast<unsigned long long>(bytes_needed));
             }
+            spent->ref = held;
+            spent->host = host;
+            spent->capacity = bytes_needed;
+            spent->handed_out = true;
+            spent->owner = thread;
+            spent->written = 0;
+            mirror_owned = true;
+            const std::size_t moved =
+                CopyForeign(arena.Ptr(spent->guest), host,
+                            static_cast<std::size_t>(bytes_needed), true).moved;
+            if (moved < spent->block) {
+                // Clear the unfilled part and the block's tail so no bytes
+                // from the old buffer remain readable through a stale address.
+                std::memset(arena.Ptr(spent->guest) + moved, 0,
+                            static_cast<std::size_t>(spent->block) - moved);
+            }
+            ++mirror_pending;
+            return spent->guest;
+        };
+        // Hold the buffer before taking a block so a failed reference does not consume it.
+        jobject kept = env->NewGlobalRef(buffer);
+        if (kept == nullptr) {
+            return 0;
+        }
+        const bool at_limit = mirrors.size() >= kMirrorLimit;
+        std::uint64_t block = 0;
+        const std::uint32_t guest = at_limit ? 0 : AllocateMirrorBlock(bytes_needed, &block);
+        if (guest == 0) {
+            // Reuse only when the bump allocator or mirror table has no room.
+            if (DirectMirror* spent = SpentMirror(env, bytes_needed); spent != nullptr) {
+                return reuse(spent, kept);
+            }
+            env->DeleteGlobalRef(kept);
             // Answering null is what the old code did for every host buffer, and
             // the guest dereferences it; there is nothing better to hand out.
             if (!mirror_refused) {
@@ -2118,25 +2278,18 @@ struct JniBridge::Impl {
         // The buffer is held for as long as its copy is reachable: the collector
         // frees the host memory as soon as the Java side lets go of it, and the
         // flush writes straight into that memory.
-        jobject kept = env->NewGlobalRef(buffer);
-        if (kept == nullptr) {
-            container.Heap().Release(guest);
-            return 0;
-        }
         const std::size_t moved =
             CopyForeign(arena.Ptr(guest), host, static_cast<std::size_t>(bytes_needed), true)
                 .moved;
         if (moved < bytes_needed) {
-            // Whatever could not be read is zeroed rather than left as the
-            // heap found it, and is read again by the first refresh after this
-            // hand-out is written back. The guest still needs an address it
-            // can use, so this hands over a whole copy rather than null: null
-            // is what the caller dereferences.
+            // Fresh pages are already zero past this; the first refresh retries it.
             std::memset(arena.Ptr(guest) + moved, 0,
                         static_cast<std::size_t>(bytes_needed) - moved);
         }
-        mirrors.push_back(DirectMirror{kept, host, guest, bytes_needed, true, MirrorThread()});
+        mirrors.push_back(
+            DirectMirror{kept, host, guest, bytes_needed, block, true, MirrorThread()});
         mirror_count.store(mirrors.size(), std::memory_order_release);
+        mirror_owned = true;
         ++mirror_pending;
         return guest;
     }
@@ -2269,11 +2422,17 @@ struct JniBridge::Impl {
     // newest bytes are Java's is copied: a mirror the guest was handed since the
     // last flush keeps what the guest wrote until it has been delivered.
     void RefreshDirectBuffers() {
-        if (mirror_count.load(std::memory_order_acquire) == 0) {
+        if (mirror_count.load(std::memory_order_acquire) == 0 || !mirror_owned) {
             return;
         }
+        const std::uintptr_t thread = MirrorThread();
         const std::lock_guard lock(mirrors_mutex);
         for (DirectMirror& mirror : mirrors) {
+            // Each mirror belongs to the thread whose guest code asked for it;
+            // refreshing another thread's copy only races with its owner.
+            if (mirror.owner != thread) {
+                continue;
+            }
             const std::size_t java_owned = JavaOwned(mirror);
             if (const ForeignCopy copied =
                     CopyForeign(arena.Ptr(mirror.guest), mirror.host, java_owned, true);
@@ -2593,25 +2752,12 @@ struct JniBridge::Impl {
             const std::uint32_t handle = call.Arg(1);
             const jstring text = static_cast<jstring>(Resolve(handle));
             if (text == nullptr) {
-                // The guest asked for the characters of a null string. JNI marks
-                // that as undefined, and on a device it takes the thread down:
-                // here it did exactly that, in the middle of a level load. Mono
-                // kept the dead thread in its list, the next collection stopped
-                // the world for a thread that could never answer, and the whole
-                // guest parked in futex with nothing left to restart it.
-                //
-                // A pointer is only null on failure, so the empty string is the
-                // honest answer to a caller that lost its reference: the copy it
-                // makes is empty, and it stays alive to finish its work.
+                // ART answers null and leaves isCopy alone. Unity relies on it:
+                // that is how a null string returned by Java stays null in C#.
                 ARMBAT_LOG_WARN("Armbat",
                                     "jni: GetStringUTFChars on a null string (handle=%u, at 0x%08x)",
                                     handle, current_env_lr);
-                const std::uint32_t empty = imports.AllocateData(1);
-                if (empty != 0) {
-                    *reinterpret_cast<char*>(arena.Ptr(empty)) = '\0';
-                }
-                WriteIsCopy(call);
-                call.Return(empty);
+                call.Return(0);
                 return;
             }
             const char* chars = env->GetStringUTFChars(text, nullptr);
@@ -2802,8 +2948,10 @@ struct JniBridge::Impl {
                 call.Return(0);
                 return;
             }
+            const jclass owner = ref->owner.load(std::memory_order_acquire);
+            const jclass target = owner != nullptr ? owner : type;
             jobject reflected =
-                env->ToReflectedMethod(type, ref->method, ref->is_static ? JNI_TRUE : JNI_FALSE);
+                env->ToReflectedMethod(target, ref->method, ref->is_static ? JNI_TRUE : JNI_FALSE);
             if (reflected == nullptr) {
                 env->ExceptionClear();
                 call.Return(0);
@@ -2888,13 +3036,17 @@ struct JniBridge::Impl {
             }
             const std::string name = ArgString(call, call.Arg(2));
             const std::string signature = ArgString(call, call.Arg(3));
-            jmethodID method = env->GetStaticMethodID(type, name.c_str(), signature.c_str());
-            if (method == nullptr) {
-                env->ExceptionClear();
-                call.Return(0);
-                return;
+            jclass owner = nullptr;
+            jmethodID method = nullptr;
+            if (!GuestActivityThreadMethod(type, name, signature, &owner, &method)) {
+                method = env->GetStaticMethodID(type, name.c_str(), signature.c_str());
+                if (method == nullptr) {
+                    env->ExceptionClear();
+                    call.Return(0);
+                    return;
+                }
             }
-            call.Return(AddMethod(env, method, name, signature, true));
+            call.Return(AddMethod(env, method, name, signature, true, owner));
         });
 
         add(JNI_IDX(GetFieldID), [this](HleCall& call) {
@@ -3251,12 +3403,22 @@ struct JniBridge::Impl {
     }
 
     std::uint32_t AddMethod(JNIEnv* env, jmethodID method, const std::string& name,
-                            const std::string& signature, bool is_static) {
+                            const std::string& signature, bool is_static,
+                            jclass owner = nullptr) {
         // The host method id is not usable from the guest, so the table position
         // is what the guest gets back.
         (void)env;
         const std::lock_guard lock(refs_mutex);
         if (const auto found = method_ids.find(method); found != method_ids.end()) {
+            if (owner != nullptr) {
+                MethodRef* existing =
+                    method_slots[found->second - 1].load(std::memory_order_acquire);
+                if (existing != nullptr) {
+                    jclass expected = nullptr;
+                    existing->owner.compare_exchange_strong(
+                        expected, owner, std::memory_order_acq_rel, std::memory_order_acquire);
+                }
+            }
             return found->second;
         }
         const std::uint32_t count = method_count.load(std::memory_order_relaxed);
@@ -3268,7 +3430,7 @@ struct JniBridge::Impl {
             }
             return 0;
         }
-        method_slots[count].store(new MethodRef{method, name, signature, is_static},
+        method_slots[count].store(new MethodRef{method, name, signature, is_static, owner},
                                   std::memory_order_relaxed);
         method_ids.emplace(method, count + 1);
         // The count is the publication: an id the guest already holds names a
@@ -3279,12 +3441,17 @@ struct JniBridge::Impl {
 
     std::uint32_t AddField(jfieldID field, const std::string& signature, bool is_static) {
         const std::lock_guard lock(refs_mutex);
+        const auto key = std::make_tuple(field, signature, is_static);
+        if (const auto found = field_ids.find(key); found != field_ids.end()) {
+            return found->second;
+        }
         const std::uint32_t count = field_count.load(std::memory_order_relaxed);
         if (count >= kMaxFields) {
             return 0;
         }
         field_slots[count].store(new FieldRef{field, signature, is_static},
                                  std::memory_order_relaxed);
+        field_ids.emplace(key, count + 1);
         field_count.store(count + 1, std::memory_order_release);
         return count + 1;
     }
@@ -3562,7 +3729,9 @@ struct JniBridge::Impl {
                 evicted = aliases.front().array;
                 aliases.erase(aliases.begin());
             }
-            aliases.push_back(ElementsAlias{global, block, length, bytes, &RefreshElements<T>});
+            aliases.push_back(
+                ElementsAlias{global, block, length, bytes, &RefreshElements<T>, MirrorThread()});
+            alias_count.store(aliases.size(), std::memory_order_release);
             // Freed under the same lock that RefreshAliases pins its copy with: a
             // reference dropped outside it could be released between that copy and
             // the copies back into the blocks.
@@ -3578,6 +3747,7 @@ struct JniBridge::Impl {
             if (it->block == block) {
                 jobject dropped = it->array;
                 aliases.erase(it);
+                alias_count.store(aliases.size(), std::memory_order_release);
                 HostEnv()->DeleteGlobalRef(dropped);
                 break;
             }
@@ -3589,6 +3759,9 @@ struct JniBridge::Impl {
     // lock so the JNI copies below run without it, and it is a fixed array because
     // this sits on the call path.
     void RefreshAliases() {
+        if (alias_count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
         std::array<ElementsAlias, kAliasCount> live{};
         std::size_t count = 0;
         JNIEnv* env = HostEnv();
@@ -3612,11 +3785,13 @@ struct JniBridge::Impl {
             }
         }
         if (count != 0) {
+            const std::uintptr_t thread = MirrorThread();
             std::uint64_t budget = kAliasBudget;
             for (std::size_t i = 0; i < count; ++i) {
                 const ElementsAlias& alias = live[i];
-                if (alias.array == nullptr || alias.refresh == nullptr ||
-                    alias.bytes > budget || !arena.IsMapped(alias.block, alias.bytes)) {
+                if (alias.owner != thread || alias.array == nullptr ||
+                    alias.refresh == nullptr || alias.bytes > budget ||
+                    !arena.IsMapped(alias.block, alias.bytes)) {
                     continue;
                 }
                 budget -= alias.bytes;
@@ -4024,8 +4199,12 @@ struct JniBridge::Impl {
                                               std::uint32_t id);
     std::uint64_t Dispatch(std::uint64_t* frame, std::uint64_t* stack_args, std::uint32_t id);
 
-    std::string SilenceLibraries(const std::vector<std::string>& libraries);
+    std::string SilenceLibraries(const std::vector<std::string>& libraries,
+                                 const std::vector<std::string>& calls);
     bool AnswersInstead(NativeMethod& method);
+    bool SilencedCallName(const std::string& name) const;
+    bool SilencedJavaCall(JNIEnv* env, const MethodRef& ref, int family, jobject object,
+                          jobject type);
 
     // ---- guest calls into the framework ------------------------------------
 
@@ -4079,8 +4258,36 @@ struct JniBridge::Impl {
         }
     };
 
+    struct ArgumentValues {
+        static constexpr std::size_t kInline = 8;
+        std::array<jvalue, kInline> inline_values{};
+        std::vector<jvalue> overflow;
+        std::size_t count = 0;
+
+        void push_back(const jvalue& value) {
+            if (count < kInline) {
+                inline_values[count] = value;
+            } else {
+                if (overflow.empty()) {
+                    overflow.assign(inline_values.begin(), inline_values.end());
+                }
+                overflow.push_back(value);
+            }
+            ++count;
+        }
+
+        std::size_t size() const { return count; }
+        bool empty() const { return count == 0; }
+        jvalue* data() { return overflow.empty() ? inline_values.data() : overflow.data(); }
+        const jvalue* data() const {
+            return overflow.empty() ? inline_values.data() : overflow.data();
+        }
+        jvalue& operator[](std::size_t index) { return data()[index]; }
+        const jvalue& operator[](std::size_t index) const { return data()[index]; }
+    };
+
     void ReadArguments(const std::string& signature, GuestArguments& in,
-                       std::vector<jvalue>& out) {
+                       ArgumentValues& out) {
         std::size_t at = signature.find('(');
         if (at == std::string::npos) {
             in.ok = false;
@@ -4153,7 +4360,7 @@ struct JniBridge::Impl {
     // question a silent catch block hides. Arguments are formatted by the
     // signature the guest resolved the method with: a string prints as text, an
     // object as a handle, a number as a number. Nothing here calls guest code.
-    void TraceCall(HleCall& call, const MethodRef& ref, const std::vector<jvalue>& values,
+    void TraceCall(HleCall& call, const MethodRef& ref, const ArgumentValues& values,
                    jobject object) {
         JNIEnv* env = HostEnv();
         std::string text = ClassNameOf(env, object);
@@ -4276,12 +4483,15 @@ struct JniBridge::Impl {
         // Java may have written into an array whose block the guest is still
         // reading; see ElementsAlias. A call that threw leaves the array in an
         // unknown state, and JNI reads are not allowed with it pending anyway.
-        if (!HostEnv()->ExceptionCheck()) {
-            RefreshAliases();
-            // The only moment a stream track accepts a start threshold is between
-            // the call that built it and the call that starts it, so every guest
-            // to Java call gets checked while the helper is present.
-            if (!is_static && object != nullptr && g_audio_helper != nullptr) {
+        const bool aliases_active = alias_count.load(std::memory_order_acquire) != 0;
+        // Stream tracks accept a start threshold only before start, so every
+        // guest to Java call must be checked while the helper is present.
+        const bool audio_fix = !is_static && object != nullptr && g_audio_helper != nullptr;
+        if ((aliases_active || audio_fix) && !HostEnv()->ExceptionCheck()) {
+            if (aliases_active) {
+                RefreshAliases();
+            }
+            if (audio_fix) {
                 ApplyAudioTrackFix(HostEnv(), object);
             }
         }
@@ -4473,7 +4683,7 @@ struct JniBridge::Impl {
             arguments.jvalue = form == 2;
             arguments.address = call.Arg(static_cast<std::size_t>(first_word));
         }
-        std::vector<jvalue> values;
+        ArgumentValues values;
         ReadArguments(ref.signature, arguments, values);
         if (!arguments.ok) {
             call.Return(0);
@@ -4482,10 +4692,19 @@ struct JniBridge::Impl {
         const std::size_t close = ref.signature.find(')');
         const bool has_result = close != std::string::npos && close + 1 < ref.signature.size();
         const char returns = has_result ? ref.signature[close + 1] : 'V';
+        if (answering_calls.load(std::memory_order_relaxed) &&
+            SilencedJavaCall(env, ref, family, object, type)) {
+            if (returns == 'J' || returns == 'D') {
+                call.ReturnPair(0, 0);
+            } else {
+                call.Return(0);
+            }
+            return;
+        }
         const char* result_descriptor =
             has_result ? ref.signature.c_str() + close + 1 : nullptr;
-        // The null-object diagnostic names the method it came from, and says
-        // whether the framework threw something the guest then had to deal with.
+        // The null-object diagnostic names the method it came from and whether
+        // the framework threw something the guest then had to deal with.
         // A null answer from the guest's own file reader is silent to the
         // caller, so name the file that was asked for.
         if (ref.name == "getFileDataBytes") {
@@ -4506,9 +4725,17 @@ struct JniBridge::Impl {
         if (armbat::DebugTraceMatches(ref.name.c_str(), ref.signature.c_str())) {
             TraceCall(call, ref, values, object);
         }
-        const std::string previous = current_call;
-        current_call = ref.name + ref.signature;
-        InvokeCall(call, returns, family == 2, family == 1, object, type, ref.method,
+        const MethodRef* const previous = current_call;
+        current_call = &ref;
+        jobject call_type = type;
+        jmethodID method = ref.method;
+        if (family == 2) {
+            const jclass owner = ref.owner.load(std::memory_order_acquire);
+            if (owner != nullptr) {
+                call_type = owner;
+            }
+        }
+        InvokeCall(call, returns, family == 2, family == 1, object, call_type, method,
                    values.empty() ? nullptr : values.data(), result_descriptor);
         current_call = previous;
     }
@@ -4599,8 +4826,7 @@ struct JniBridge::Impl {
     // descriptor that opens the guest's own saves sees nothing through
     // `new File(<guest path>)`. The translation happens once, where the object
     // is born, and everything derived from it carries the real path.
-    jstring TranslatedFilePath(jclass type, const MethodRef& ref,
-                               std::vector<jvalue>& values) {
+    jstring TranslatedFilePath(jclass type, const MethodRef& ref, ArgumentValues& values) {
         if (ref.signature != "(Ljava/lang/String;)V" || values.empty() ||
             values[0].l == nullptr) {
             return nullptr;
@@ -4630,6 +4856,55 @@ struct JniBridge::Impl {
                             mapped.c_str());
         }
         return translated;
+    }
+
+    // Native callers reach ActivityThread through JNI, bypassing the DEX rewrite that
+    // points currentApplication at the guest Application.
+    bool GuestActivityThreadMethod(jclass type, const std::string& name,
+                                   const std::string& signature, jclass* owner,
+                                   jmethodID* method) {
+        static constexpr char kSignature[] = "()Landroid/app/Application;";
+        if (name != "currentApplication" || signature != kSignature) {
+            return false;
+        }
+        JNIEnv* env = HostEnv();
+        struct Redirect {
+            jclass platform = nullptr;
+            jclass guest = nullptr;
+            jmethodID method = nullptr;
+        };
+        static const Redirect redirect = [this, env] {
+            Redirect found;
+            jclass platform = env->FindClass("android/app/ActivityThread");
+            if (platform == nullptr) {
+                env->ExceptionClear();
+            }
+            jclass guest = GuestClass("dev/armbat/GuestActivityThread");
+            if (platform != nullptr && guest != nullptr) {
+                found.method = env->GetStaticMethodID(guest, "currentApplication", kSignature);
+                if (found.method == nullptr) {
+                    env->ExceptionClear();
+                }
+            }
+            if (found.method != nullptr) {
+                found.platform = static_cast<jclass>(env->NewGlobalRef(platform));
+                found.guest = static_cast<jclass>(env->NewGlobalRef(guest));
+            }
+            if (platform != nullptr) {
+                env->DeleteLocalRef(platform);
+            }
+            if (guest != nullptr) {
+                env->DeleteLocalRef(guest);
+            }
+            return found;
+        }();
+        if (redirect.guest == nullptr || type == nullptr ||
+            env->IsSameObject(type, redirect.platform) != JNI_TRUE) {
+            return false;
+        }
+        *owner = redirect.guest;
+        *method = redirect.method;
+        return true;
     }
 
     // The constructor to run when the guest constructs a platform DexClassLoader
@@ -4695,6 +4970,11 @@ struct JniBridge::Impl {
             call.Return(0);
             return;
         }
+        if (answering_calls.load(std::memory_order_relaxed) &&
+            SilencedJavaCall(env, ref, 2, nullptr, type)) {
+            call.Return(0);
+            return;
+        }
         GuestArguments arguments{call};
         arguments.word = 3;
         if (form != 0) {
@@ -4702,14 +4982,14 @@ struct JniBridge::Impl {
             arguments.jvalue = form == 2;
             arguments.address = call.Arg(3);
         }
-        std::vector<jvalue> values;
+        ArgumentValues values;
         ReadArguments(ref.signature, arguments, values);
         if (!arguments.ok) {
             call.Return(0);
             return;
         }
-        const std::string previous = current_call;
-        current_call = ref.name + ref.signature;
+        const MethodRef* const previous = current_call;
+        current_call = &ref;
         jstring translated = TranslatedFilePath(type, ref, values);
         if (translated != nullptr) {
             values[0].l = translated;
@@ -4950,7 +5230,8 @@ struct JniBridge::Impl {
             TrimLocalRefs();
         }
         HleCall call(machine_ref, arena);
-        if (index < jni_calls.size() && !seen[index].exchange(true, std::memory_order_relaxed)) {
+        if (index < jni_calls.size() && !seen[index].load(std::memory_order_relaxed) &&
+            !seen[index].exchange(true, std::memory_order_relaxed)) {
             ARMBAT_LOG_INFO("Armbat",
                                 "env call #%zu tid=%d r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x", index,
                                 ::gettid(), machine_ref.Reg(0), machine_ref.Reg(1),
@@ -5302,8 +5583,11 @@ std::uint64_t JniBridge::Impl::ArmBatNativeDispatch(std::uint64_t* frame,
 // list never changes once the guest runs.
 bool JniBridge::Impl::AnswersInstead(NativeMethod& method) {
     if (method.answered < 0) {
-        const std::string where = DescribeGuestAddress(method.entry);
+        std::string where;
         bool match = false;
+        if (!silenced_libraries.empty()) {
+            where = DescribeGuestAddress(method.entry);
+        }
         for (const std::string& library : silenced_libraries) {
             if (library.empty()) {
                 continue;
@@ -5323,9 +5607,64 @@ bool JniBridge::Impl::AnswersInstead(NativeMethod& method) {
     return method.answered == 1;
 }
 
-std::string JniBridge::Impl::SilenceLibraries(const std::vector<std::string>& libraries) {
+bool JniBridge::Impl::SilencedCallName(const std::string& name) const {
+    for (const std::string& entry : silenced_calls) {
+        const std::size_t hash = entry.find('#');
+        if (hash != std::string::npos &&
+            entry.compare(hash + 1, std::string::npos, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool JniBridge::Impl::SilencedJavaCall(JNIEnv* env, const MethodRef& ref, int family,
+                                       jobject object, jobject type) {
+    if (silenced_calls.empty() || !SilencedCallName(ref.name)) {
+        return false;
+    }
+    jclass target = nullptr;
+    bool local = false;
+    if (family == 2 || family == 1) {
+        target = static_cast<jclass>(type);
+    }
+    if (target == nullptr && object != nullptr) {
+        target = env->GetObjectClass(object);
+        local = true;
+    }
+    if (target == nullptr) {
+        return false;
+    }
+    std::set<std::string> names;
+    CollectTypeNames(env, target, names, 0);
+    if (local) {
+        env->DeleteLocalRef(target);
+    }
+    for (const std::string& entry : silenced_calls) {
+        const std::size_t hash = entry.find('#');
+        if (hash == std::string::npos ||
+            entry.compare(hash + 1, std::string::npos, ref.name) != 0) {
+            continue;
+        }
+        const std::string wanted = entry.substr(0, hash);
+        if (names.find(wanted) == names.end()) {
+            continue;
+        }
+        if (LogAllowed("jni-answer-call", 8)) {
+            ARMBAT_LOG_INFO("Armbat", "jni: %s.%s answered, not run", wanted.c_str(),
+                            ref.name.c_str());
+        }
+        return true;
+    }
+    return false;
+}
+
+std::string JniBridge::Impl::SilenceLibraries(const std::vector<std::string>& libraries,
+                                              const std::vector<std::string>& calls) {
     silenced_libraries = libraries;
+    silenced_calls = calls;
     silencing.store(!libraries.empty(), std::memory_order_relaxed);
+    answering_calls.store(!calls.empty(), std::memory_order_relaxed);
     // A method registered before this call may carry a decision made against the
     // old list -- an archive library's initializer runs before the launcher gets
     // here -- so every entry is reconsidered on its next call.
@@ -5336,6 +5675,11 @@ std::string JniBridge::Impl::SilenceLibraries(const std::vector<std::string>& li
     for (const std::string& library : libraries) {
         if (!library.empty()) {
             report += "silenced: " + library + "\n";
+        }
+    }
+    for (const std::string& call : calls) {
+        if (!call.empty()) {
+            report += "silenced call: " + call + "\n";
         }
     }
     return report;
@@ -5489,8 +5833,16 @@ std::uint64_t JniBridge::Impl::Dispatch(std::uint64_t* frame, std::uint64_t* sta
             // ART's own reference from the native method's frame: not ours to
             // delete. A plain object is interned: a device answers the same
             // value for it on the next call, and guests compare values.
-            args.push_back(Handle(env, reinterpret_cast<jobject>(next_pointer()), 0, false,
-                                  array_kind, /*intern=*/array_kind == 0));
+            const auto object = reinterpret_cast<jobject>(next_pointer());
+            if (env->IsSameObject(object, reinterpret_cast<jobject>(frame[1]))) {
+                // The receiver passed to itself is the one reference it already
+                // has. Before Android 4.0 the two were the same value and stayed
+                // good after the call, so old engines keep the argument.
+                args.push_back(args[1]);
+                break;
+            }
+            args.push_back(Handle(env, object, 0, false, array_kind,
+                                  /*intern=*/array_kind == 0));
             break;
         }
         case 'F':
@@ -5724,8 +6076,9 @@ std::string JniBridge::BindSharedExports(JNIEnv* env, const std::string& library
            impl_->RegisterExports(env, impl_->loader, &shared);
 }
 
-std::string JniBridge::SilenceLibraries(const std::vector<std::string>& libraries) {
-    return impl_->SilenceLibraries(libraries);
+std::string JniBridge::SilenceLibraries(const std::vector<std::string>& libraries,
+                                        const std::vector<std::string>& calls) {
+    return impl_->SilenceLibraries(libraries, calls);
 }
 
 std::uint32_t JniBridge::GuestEnv() const { return impl_->env_pointer; }

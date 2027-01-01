@@ -9,6 +9,7 @@
 
 #include <dirent.h>
 #include <dlfcn.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "armbat/frame_diagnostics.h"
 #include "armbat/a32_machine.h"
 #include "armbat/guest_arena.h"
 #include "armbat/guest_container.h"
@@ -36,6 +38,7 @@
 #include "armbat/hle.h"
 #include "armbat/image_enhance.h"
 #include "armbat/jni_bridge.h"
+#include "armbat/perf_stats.h"
 
 namespace {
 
@@ -98,8 +101,8 @@ std::string StringOf(JNIEnv* env, jstring value) {
 // second copy and run its initializers again.
 std::string EnsureLoaded(const std::string& apk, const std::string& cache,
                          std::uint32_t target_sdk, const std::string& data_root,
-                         const std::string& obb_root, const std::string& package_name,
-                         const std::string& shared_root) {
+                         const std::string& external_root, const std::string& obb_root,
+                         const std::string& package_name, const std::string& shared_root) {
     if (g_container && apk == g_loaded) {
         return g_last_report;
     }
@@ -108,7 +111,7 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
     }
     // Before Start: the kernel's path mapper and the native activity's paths are
     // built from these, and neither is rebuilt once the guest is up.
-    g_container->SetGuestStorage(data_root, obb_root, package_name, shared_root);
+    g_container->SetGuestStorage(data_root, external_root, obb_root, package_name, shared_root);
     std::string error;
     std::string text;
     try {
@@ -131,8 +134,8 @@ std::string EnsureLoaded(const std::string& apk, const std::string& cache,
 extern "C" JNIEXPORT jstring JNICALL
 Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring apk_path,
                                          jstring cache_dir, jint target_sdk, jstring data_root,
-                                         jstring obb_root, jstring package_name,
-                                         jstring shared_root) {
+                                         jstring external_root, jstring obb_root,
+                                         jstring package_name, jstring shared_root) {
     const std::string apk = StringOf(env, apk_path);
     const std::string cache = StringOf(env, cache_dir);
     if (apk.empty()) {
@@ -140,8 +143,10 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
     }
 
     InstallLogSink();
-    // Before the libraries are mapped: an initializer may find the VM through
-    // JNI_GetCreatedJavaVMs and make env calls while its library is loaded.
+    // Before any guest library is mapped: an initializer may find the VM
+    // through JNI_GetCreatedJavaVMs and make env calls while its library is
+    // loaded (loadArchive maps some platform libraries, application ones are
+    // mapped later on System.loadLibrary).
     armbat::UseHostVm(env);
 
     const std::lock_guard lock(g_mutex);
@@ -149,40 +154,44 @@ Java_dev_armbat_GuestNatives_loadArchive(JNIEnv* env, jobject /*self*/, jstring 
     g_cache = cache;
     const std::string text = EnsureLoaded(
         apk, cache, static_cast<std::uint32_t>(target_sdk < 0 ? 0 : target_sdk),
-        StringOf(env, data_root), StringOf(env, obb_root), StringOf(env, package_name),
-        StringOf(env, shared_root));
-    // Mapping the libraries runs their initializers, which are guest code: a
-    // throwable they left pending would abort CheckJNI on the call below.
+        StringOf(env, data_root), StringOf(env, external_root), StringOf(env, obb_root),
+        StringOf(env, package_name), StringOf(env, shared_root));
+    // Guest initializers run as guest code and may leave a throwable pending;
+    // it would abort CheckJNI on the call below.
     if (g_container) {
         g_container->Jni().DropGuestException("before the native entry point returned");
     }
     return env->NewStringUTF(text.c_str());
 }
 
-// Services an archive asks the container not to run: one library name (a
-// substring of the image's path, e.g. "libguard") per line. See
-// JniBridge::SilenceLibraries for why a container would take such a request.
+// Services an archive asks the container not to run: library names and
+// `class#method` calls, one per line. See JniBridge::SilenceLibraries.
 extern "C" JNIEXPORT jstring JNICALL
-Java_dev_armbat_GuestNatives_silence(JNIEnv* env, jobject /*self*/, jstring libraries) {
+Java_dev_armbat_GuestNatives_silence(JNIEnv* env, jobject /*self*/, jstring libraries,
+                                     jstring calls) {
     if (g_container == nullptr) {
         return env->NewStringUTF("silence: nothing loaded\n");
     }
-    std::vector<std::string> names;
-    const std::string text = StringOf(env, libraries);
-    std::size_t start = 0;
-    while (start < text.size()) {
-        std::size_t end = text.find('\n', start);
-        if (end == std::string::npos) {
-            end = text.size();
+    const auto lines = [](const std::string& text) {
+        std::vector<std::string> entries;
+        std::size_t start = 0;
+        while (start < text.size()) {
+            std::size_t end = text.find('\n', start);
+            if (end == std::string::npos) {
+                end = text.size();
+            }
+            std::size_t first = text.find_first_not_of(" \t\r", start);
+            if (first != std::string::npos && first < end) {
+                const std::size_t last = text.find_last_not_of(" \t\r", end - 1);
+                entries.push_back(text.substr(first, last - first + 1));
+            }
+            start = end + 1;
         }
-        std::size_t first = text.find_first_not_of(" \t\r", start);
-        if (first != std::string::npos && first < end) {
-            const std::size_t last = text.find_last_not_of(" \t\r", end - 1);
-            names.push_back(text.substr(first, last - first + 1));
-        }
-        start = end + 1;
-    }
-    const std::string report = g_container->Jni().SilenceLibraries(names);
+        return entries;
+    };
+    const std::vector<std::string> names = lines(StringOf(env, libraries));
+    const std::vector<std::string> silenced_calls = lines(StringOf(env, calls));
+    const std::string report = g_container->Jni().SilenceLibraries(names, silenced_calls);
     g_container->Jni().DropGuestException("before the native entry point returned");
     return env->NewStringUTF(report.c_str());
 }
@@ -227,11 +236,11 @@ Java_dev_armbat_GuestNatives_registerNatives(JNIEnv* env, jobject /*self*/, jobj
     return env->NewStringUTF(text.c_str());
 }
 
-// The archive's Java side has just called System.loadLibrary, which is where
-// the platform runs the library's JNI_OnLoad: the entry reads Java state that
-// the caller has set up by then (Unity's proxy asks UnityPlayer.currentActivity
-// for the archive's own path). The images are already mapped by the container,
-// so only the entry is left to run.
+// The archive's Java side has just called System.loadLibrary. On a device that
+// maps the image (running its ELF initializers and those of its dependencies)
+// and then calls JNI_OnLoad: both see the Java state the caller has set up by
+// then. The container therefore maps the library from the APK catalog here,
+// not while preparing the archive, and only then binds and runs its entry.
 //
 // This method is reached from inside a guest Java call that may already hold
 // g_mutex (an Activity constructor runs under the lifecycle entry), so it must
@@ -248,12 +257,27 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
         return -1;
     }
     const std::string name = StringOf(env, library);
+    std::string load_error;
+    if (!container->LoadArchiveLibrary(name, &load_error) && !load_error.empty()) {
+        ARMBAT_LOG_WARN("Armbat", "dlopen %s failed: %s", name.c_str(), load_error.c_str());
+        jclass error = env->FindClass("java/lang/UnsatisfiedLinkError");
+        if (error != nullptr) {
+            const std::string message = name + ": " + load_error;
+            env->ThrowNew(error, message.c_str());
+            env->DeleteLocalRef(error);
+        }
+        return 0;
+    }
     // The launch bound every library's Java_* entry points, so of two that
     // export one name the later one has it; ART looks it up only from the
     // libraries loaded this way.
     LogLines(container->Jni().BindSharedExports(env, name));
     std::uint32_t version = 0;
     if (!container->CallOnLoad(name, &version)) {
+        if (g_bound_loader != nullptr) {
+            LogLines(container->Jni().RegisterExports(env, g_bound_loader));
+        }
+        container->Jni().DropGuestException("after a library the archive loaded on demand");
         return -1;
     }
     ARMBAT_LOG_INFO("Armbat", "JNI_OnLoad: %s=0x%08x", name.c_str(), version);
@@ -268,6 +292,12 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
         }
         return 0;
     }
+    // The image's Java_* entry points are in the container's list now; bind
+    // them to the classes of the loader in use, as System.load from a path does.
+    if (g_bound_loader != nullptr) {
+        LogLines(container->Jni().RegisterExports(env, g_bound_loader));
+    }
+    container->Jni().DropGuestException("after a library the archive loaded on demand");
     return static_cast<jint>(version);
 }
 
@@ -279,6 +309,46 @@ Java_dev_armbat_GuestNatives_libraryLoaded(JNIEnv* env, jobject /*self*/, jstrin
 // entry), so it must not take that mutex, exactly like libraryLoaded; it runs
 // under java.lang.Runtime's monitor (GuestNatives.load, like Runtime.load0).
 //
+// Reads the process's own memory. /proc/self/mem cannot be opened by an app
+// (SELinux denies it), while a process may always read itself through this
+// call, which is what makes a protector's run-time decrypted image reachable.
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_dev_armbat_GuestNatives_readMemory(JNIEnv* env, jobject /*self*/, jlong address, jint size) {
+    if (address == 0 || size <= 0) {
+        return nullptr;
+    }
+    jbyteArray array = env->NewByteArray(size);
+    if (array == nullptr) {
+        return nullptr;
+    }
+    void* buffer = env->GetPrimitiveArrayCritical(array, nullptr);
+    if (buffer == nullptr) {
+        env->DeleteLocalRef(array);
+        return nullptr;
+    }
+    struct iovec local{};
+    struct iovec remote{};
+    local.iov_base = buffer;
+    local.iov_len = static_cast<size_t>(size);
+    remote.iov_base = reinterpret_cast<void*>(static_cast<uintptr_t>(address));
+    remote.iov_len = static_cast<size_t>(size);
+    const ssize_t got = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
+    env->ReleasePrimitiveArrayCritical(array, buffer, 0);
+    if (got != size) {
+        env->DeleteLocalRef(array);
+        return nullptr;
+    }
+    return array;
+}
+
+extern "C" JNIEXPORT jstring JNICALL
+Java_dev_armbat_GuestNatives_hostPath(JNIEnv* env, jclass /*type*/, jstring path) {
+    armbat::GuestContainer* container = g_container.get();
+    return container == nullptr
+               ? path
+               : env->NewStringUTF(container->MapPath(StringOf(env, path)).c_str());
+}
+
 // Answers null when the guest's linker took the file, an empty string when the
 // file is not an ARMv7 image and the platform should answer instead, and the
 // linker's reason otherwise.
@@ -833,6 +903,23 @@ Java_dev_armbat_GuestNatives_windowResized(JNIEnv*, jobject /*self*/) {
     LogLines(g_container->ResizeNativeWindow());
 }
 
+// The activity asks for a redraw without a size change.
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_windowRedrawNeeded(JNIEnv*, jobject /*self*/) {
+    const std::lock_guard lock(g_mutex);
+    if (!g_host.library.empty()) {
+        if (g_host.activity != nullptr && g_host.callbacks != nullptr &&
+            g_host.callbacks->onNativeWindowRedrawNeeded != nullptr) {
+            g_host.callbacks->onNativeWindowRedrawNeeded(g_host.activity, g_host.window);
+        }
+        return;
+    }
+    if (g_container == nullptr || !g_container->Started()) {
+        return;
+    }
+    LogLines(g_container->RedrawNativeWindow());
+}
+
 // A native activity reads its touches from the window's input queue, and the
 // platform hands that queue over when the window becomes active -- whatever
 // view the archive chose to put in it. The stand-in for android.app.NativeActivity
@@ -1087,17 +1174,18 @@ Java_dev_armbat_GuestNatives_lifecycle(JNIEnv* env, jobject /*self*/, jint event
 
 namespace {
 
-// Writes a reference field the platform would normally have set on an Activity.
+// Applies a field operation the platform would normally perform on an Activity.
 //
 // The platform denies reflection on these fields to a caller that targets a
-// current SDK (max-target-o). The write is therefore made from a thread
-// attached to the VM: ART builds a JNI access context from the first Java frame
-// on the stack and treats a thread without one as trusted, which the non-SDK
-// policy lets through. Called from a class of this application the same lookup
-// and write are denied.
-bool WriteTrustedField(JNIEnv* env, jobject target, const char* name, const char* signature,
-                       jobject value) {
-    if (target == nullptr || value == nullptr) {
+// current SDK (max-target-o). The lookup and access are therefore made from a
+// thread attached to the VM: ART builds a JNI access context from the first
+// Java frame on the stack and treats a thread without one as trusted, which
+// the non-SDK policy lets through. Called from a class of this application the
+// same lookup and access are denied.
+template <typename Access>
+bool WithTrustedField(JNIEnv* env, jobject target, const char* name,
+                      const char* signature, Access access) {
+    if (target == nullptr) {
         return false;
     }
     JavaVM* vm = nullptr;
@@ -1110,9 +1198,17 @@ bool WriteTrustedField(JNIEnv* env, jobject target, const char* name, const char
     }
     auto target_class_ref = static_cast<jclass>(env->NewGlobalRef(target_class));
     jobject target_ref = env->NewGlobalRef(target);
-    jobject value_ref = env->NewGlobalRef(value);
     env->DeleteLocalRef(target_class);
-    std::atomic<bool> written{false};
+    if (target_class_ref == nullptr || target_ref == nullptr) {
+        if (target_class_ref != nullptr) {
+            env->DeleteGlobalRef(target_class_ref);
+        }
+        if (target_ref != nullptr) {
+            env->DeleteGlobalRef(target_ref);
+        }
+        return false;
+    }
+    std::atomic<bool> ok{false};
     std::thread worker([&] {
         JNIEnv* worker_env = nullptr;
         if (vm->AttachCurrentThreadAsDaemon(&worker_env, nullptr) != JNI_OK) {
@@ -1120,8 +1216,8 @@ bool WriteTrustedField(JNIEnv* env, jobject target, const char* name, const char
         }
         jfieldID field = worker_env->GetFieldID(target_class_ref, name, signature);
         if (field != nullptr) {
-            worker_env->SetObjectField(target_ref, field, value_ref);
-            written = worker_env->ExceptionCheck() == JNI_FALSE;
+            access(worker_env, target_ref, field);
+            ok = worker_env->ExceptionCheck() == JNI_FALSE;
         }
         if (worker_env->ExceptionCheck()) {
             worker_env->ExceptionDescribe();
@@ -1130,10 +1226,77 @@ bool WriteTrustedField(JNIEnv* env, jobject target, const char* name, const char
         vm->DetachCurrentThread();
     });
     worker.join();
-    env->DeleteGlobalRef(value_ref);
     env->DeleteGlobalRef(target_ref);
     env->DeleteGlobalRef(target_class_ref);
+    return ok;
+}
+
+bool WriteTrustedField(JNIEnv* env, jobject target, const char* name, const char* signature,
+                       jobject value) {
+    if (target == nullptr || value == nullptr) {
+        return false;
+    }
+    jobject value_ref = env->NewGlobalRef(value);
+    if (value_ref == nullptr) {
+        return false;
+    }
+    bool written = WithTrustedField(env, target, name, signature,
+                                    [value_ref](JNIEnv* worker_env, jobject target_ref,
+                                                jfieldID field) {
+                                        worker_env->SetObjectField(target_ref, field, value_ref);
+                                    });
+    env->DeleteGlobalRef(value_ref);
     return written;
+}
+
+bool ReadTrustedIntField(JNIEnv* env, jobject target, const char* name, jint* value) {
+    jint found = 0;
+    bool read = WithTrustedField(env, target, name, "I",
+                                 [&found](JNIEnv* worker_env, jobject target_ref,
+                                          jfieldID field) {
+                                     found = worker_env->GetIntField(target_ref, field);
+                                 });
+    if (!read) {
+        return false;
+    }
+    if (value != nullptr) {
+        *value = found;
+    }
+    return true;
+}
+
+bool ReadTrustedObjectField(JNIEnv* env, jobject target, const char* name, const char* signature,
+                            jobject* value) {
+    jobject found = nullptr;
+    bool read = WithTrustedField(env, target, name, signature,
+                                 [&found](JNIEnv* worker_env, jobject target_ref,
+                                          jfieldID field) {
+                                     jobject local = worker_env->GetObjectField(target_ref, field);
+                                     if (local != nullptr) {
+                                         found = worker_env->NewGlobalRef(local);
+                                         worker_env->DeleteLocalRef(local);
+                                     }
+                                 });
+    if (!read) {
+        if (found != nullptr) {
+            env->DeleteGlobalRef(found);
+        }
+        return false;
+    }
+    if (value != nullptr) {
+        *value = found != nullptr ? env->NewLocalRef(found) : nullptr;
+    }
+    if (found != nullptr) {
+        env->DeleteGlobalRef(found);
+    }
+    return true;
+}
+
+bool WriteTrustedBooleanField(JNIEnv* env, jobject target, const char* name, jboolean value) {
+    return WithTrustedField(env, target, name, "Z",
+                            [value](JNIEnv* worker_env, jobject target_ref, jfieldID field) {
+                                worker_env->SetBooleanField(target_ref, field, value);
+                            });
 }
 
 // Resolves a method the non-SDK policy denies to this application.
@@ -1169,6 +1332,46 @@ jmethodID FindTrustedMethod(JNIEnv* env, jclass target, const char* name,
     worker.join();
     env->DeleteGlobalRef(target_ref);
     return found;
+}
+
+// Invokes a hidden method that returns an object. The lookup runs on a thread
+// without Java frames (see FindTrustedMethod); once the id is resolved the
+// caller's thread invokes it, where the non-SDK policy is no longer consulted.
+bool CallTrustedObjectMethod(JNIEnv* env, jobject target, const char* name,
+                             const char* signature, jobject* value) {
+    if (target == nullptr) {
+        return false;
+    }
+    jclass target_class = env->GetObjectClass(target);
+    if (target_class == nullptr) {
+        return false;
+    }
+    jmethodID method = FindTrustedMethod(env, target_class, name, signature);
+    env->DeleteLocalRef(target_class);
+    if (method == nullptr) {
+        return false;
+    }
+    jobject result = env->CallObjectMethod(target, method);
+    if (env->ExceptionCheck()) {
+        env->ExceptionDescribe();
+        env->ExceptionClear();
+        if (result != nullptr) {
+            env->DeleteLocalRef(result);
+        }
+        return false;
+    }
+    if (result == nullptr) {
+        if (value != nullptr) {
+            *value = nullptr;
+        }
+        return true;
+    }
+    if (value != nullptr) {
+        *value = result;
+    } else {
+        env->DeleteLocalRef(result);
+    }
+    return true;
 }
 
 // Reads the range the kernel reports as this process's argv strings. Fields 48
@@ -1271,6 +1474,102 @@ Java_dev_armbat_GuestNatives_setActivityParent(JNIEnv* env, jclass /*self*/, job
                : JNI_FALSE;
 }
 
+// Copies the result an archive set on its finishing activity. Activity's
+// mResultCode, mResultData and mFinished are hidden from this application by
+// the non-SDK policy, so the container reads and writes them through the
+// trusted native accessors instead of reflection.
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_activityResultCode(JNIEnv* env, jclass /*self*/,
+                                                 jobject activity) {
+    jint code = 0;
+    if (!ReadTrustedIntField(env, activity, "mResultCode", &code)) {
+        return 0;
+    }
+    return code;
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_dev_armbat_GuestNatives_activityResultData(JNIEnv* env, jclass /*self*/,
+                                                 jobject activity) {
+    jobject data = nullptr;
+    if (!ReadTrustedObjectField(env, activity, "mResultData", "Landroid/content/Intent;",
+                                &data)) {
+        return nullptr;
+    }
+    return data;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_armbat_GuestNatives_setActivityFinished(JNIEnv* env, jclass /*self*/,
+                                                  jobject activity) {
+    return WriteTrustedBooleanField(env, activity, "mFinished", JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_dev_armbat_GuestNatives_activityToken(JNIEnv* env, jclass /*self*/, jobject activity) {
+    jobject token = nullptr;
+    if (!CallTrustedObjectMethod(env, activity, "getActivityToken", "()Landroid/os/IBinder;",
+                                 &token)) {
+        return nullptr;
+    }
+    return token;
+}
+
+// The platform's package manager handle: a static field of ActivityThread that
+// the whole process shares. An archive built for the pre-API-33 platform
+// replaces it with a proxy of its own (signature spoofing), and the container
+// adapts that proxy to the ABI the archive was built against (GuestPackageHook),
+// which needs both directions here. The field is hidden from this application's
+// classes, but JNI reaches it without the non-SDK policy in the way.
+namespace {
+
+jfieldID PackageManagerField(JNIEnv* env) {
+    jclass activity_thread = env->FindClass("android/app/ActivityThread");
+    if (activity_thread == nullptr) {
+        return nullptr;
+    }
+    jfieldID field = env->GetStaticFieldID(activity_thread, "sPackageManager",
+        "Landroid/content/pm/IPackageManager;");
+    env->DeleteLocalRef(activity_thread);
+    return field;
+}
+
+}  // namespace
+
+extern "C" JNIEXPORT jobject JNICALL
+Java_dev_armbat_GuestNatives_activityThreadPackageManager(JNIEnv* env, jclass /*self*/) {
+    jfieldID field = PackageManagerField(env);
+    if (field == nullptr) {
+        return nullptr;
+    }
+    jclass activity_thread = env->FindClass("android/app/ActivityThread");
+    if (activity_thread == nullptr) {
+        return nullptr;
+    }
+    jobject manager = env->GetStaticObjectField(activity_thread, field);
+    env->DeleteLocalRef(activity_thread);
+    return manager;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_dev_armbat_GuestNatives_setActivityThreadPackageManager(JNIEnv* env, jclass /*self*/,
+                                                             jobject manager) {
+    if (manager == nullptr) {
+        return JNI_FALSE;
+    }
+    jfieldID field = PackageManagerField(env);
+    if (field == nullptr) {
+        return JNI_FALSE;
+    }
+    jclass activity_thread = env->FindClass("android/app/ActivityThread");
+    if (activity_thread == nullptr) {
+        return JNI_FALSE;
+    }
+    env->SetStaticObjectField(activity_thread, field, manager);
+    env->DeleteLocalRef(activity_thread);
+    return JNI_TRUE;
+}
+
 // Delivers a result the framework would have dispatched itself.
 //
 // A guest activity is attached by hand and has no ActivityClientRecord, so
@@ -1335,6 +1634,17 @@ Java_dev_armbat_GuestNatives_network(JNIEnv* /*env*/, jclass /*self*/, jboolean 
     armbat::SetGuestNetworkEnabled(enabled == JNI_TRUE);
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_s3tcTextures(JNIEnv* /*env*/, jclass /*self*/, jboolean declared) {
+    armbat::SetGuestS3tcTextures(declared == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_frameDiagnostics(JNIEnv* /*env*/, jclass /*self*/,
+                                              jboolean enabled) {
+    armbat::frame::Configure(enabled == JNI_TRUE);
+}
+
 // Per-game JIT speed-up, chosen by the archive's profile (GameTweaks). Read
 // when the guest's machines are built, so it is set before the archive loads.
 extern "C" JNIEXPORT void JNICALL
@@ -1354,6 +1664,17 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
     armbat::image::ProbeFile(StringOf(env, probe_path).c_str());
 }
 
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_imageDownscaled(JNIEnv* /*env*/, jclass /*self*/,
+                                             jboolean downscaled) {
+    armbat::image::SetDownscaled(downscaled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_imageMode(JNIEnv* /*env*/, jclass /*self*/, jint mode) {
+    armbat::image::SetMode(mode);
+}
+
 // Called from GuestPresent, which the archive's own EGL code reaches through a
 // call injected into its dex. An application that presents from Java has no
 // window this process ever saw, so the finished frame is sharpened here, on the
@@ -1361,6 +1682,41 @@ Java_dev_armbat_GuestNatives_imageEnhance(JNIEnv* env, jclass /*self*/, jint mod
 extern "C" JNIEXPORT void JNICALL
 Java_dev_armbat_GuestPresent_nativePresent(JNIEnv* /*env*/, jobject /*self*/) {
     armbat::image::PresentNow();
+    armbat::frame::ProbeFrame("java");
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestPresent_nativeContextCreated(JNIEnv* /*env*/, jobject /*self*/) {
+    armbat::image::JavaContextCreated();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestPresent_nativeContextChanged(JNIEnv* /*env*/, jobject /*self*/) {
+    armbat::image::JavaContextChanged();
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_dev_armbat_GuestNatives_perfOverlay(JNIEnv* /*env*/, jclass /*self*/, jboolean enabled) {
+    armbat::perf::Configure(enabled == JNI_TRUE);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_dev_armbat_GuestNatives_perfFrames(JNIEnv* env, jclass /*self*/, jlongArray out) {
+    if (out == nullptr) {
+        return 0;
+    }
+    const jsize capacity = env->GetArrayLength(out);
+    if (capacity <= 0) {
+        return 0;
+    }
+    jlong* elements = env->GetLongArrayElements(out, nullptr);
+    if (elements == nullptr) {
+        return 0;
+    }
+    const int count =
+        armbat::perf::Snapshot(reinterpret_cast<int64_t*>(elements), capacity);
+    env->ReleaseLongArrayElements(out, elements, 0);
+    return count;
 }
 
 // Guest dex that asks for a direct buffer gets its bytes from the guest arena.

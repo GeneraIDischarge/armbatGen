@@ -1,6 +1,7 @@
 package dev.armbat
 
 import android.app.Activity
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -17,12 +18,19 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -47,6 +55,7 @@ import java.io.File
 class GuestActivity : ComponentActivity() {
 
     private lateinit var guest: GuestLauncher
+    private var overlay: PerfOverlay.Launch? = null
 
     /** The stage the boot screen shows while the archive is prepared. */
     private var stage by mutableStateOf(LaunchStage.PREPARE)
@@ -85,7 +94,8 @@ class GuestActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        guest = GuestLauncher(this)
+        overlay = readOverlay(intent)
+        guest = GuestLauncher(this) { overlay }
         // The archive has no activity left, so the task is over. A world that
         // was built never gets here: destroying it ends the process (see
         // GuestLauncher.destroy).
@@ -153,18 +163,36 @@ class GuestActivity : ComponentActivity() {
         archive = intent.getStringExtra(EXTRA_ARCHIVE) ?: return
         label = intent.getStringExtra(EXTRA_LABEL)
         iconPath = intent.getStringExtra(EXTRA_ICON)
+        overlay = readOverlay(intent)
         describeArchive()
         begin()
     }
 
     @Composable
     private fun Boot() {
-        LaunchScreen(
-            label = label,
-            iconPath = iconPath,
-            stage = stage,
-            modifier = Modifier.fillMaxSize(),
-        )
+        CompositionLocalProvider(
+            LocalTextStyle provides TextStyle(
+                fontFamily = KitKatFont,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+            ),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .background(androidx.compose.ui.graphics.Color.Black),
+            ) {
+                KitKatStatusBar()
+                Box(Modifier.weight(1f)) {
+                    LaunchScreen(
+                        label = label,
+                        iconPath = iconPath,
+                        stage = stage,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -252,8 +280,8 @@ class GuestActivity : ComponentActivity() {
         val inset = (24 * resources.displayMetrics.density).toInt()
         val view = TextView(this).apply {
             setBackgroundColor(Color.BLACK)
-            setTextColor(Color.rgb(0xD8, 0xA6, 0x57))
-            typeface = Typeface.MONOSPACE
+            setTextColor(Color.rgb(0x33, 0xB5, 0xE5))
+            typeface = Typeface.DEFAULT
             textSize = 14f
             gravity = Gravity.CENTER
             setPadding(inset, inset, inset, inset)
@@ -326,6 +354,14 @@ class GuestActivity : ComponentActivity() {
         super.onActivityResult(requestCode, resultCode, data)
     }
 
+    /** A guest activity's moveTaskToBack; see [GuestLauncher.moveGuestTaskToBack]. */
+    internal fun moveGuestTaskToBack(activity: Activity, nonRoot: Boolean): Boolean =
+        guest.moveGuestTaskToBack(activity, nonRoot)
+
+    /** A guest activity's finishAffinity; see [GuestLauncher.finishGuestAffinity]. */
+    internal fun finishGuestAffinity(activity: Activity): Boolean =
+        guest.finishGuestAffinity(activity)
+
     @Suppress("DEPRECATION")
     override fun finishFromChild(child: Activity) {
         if (guest.finishGuestActivity(child)) {
@@ -368,22 +404,68 @@ class GuestActivity : ComponentActivity() {
         private const val EXTRA_ARCHIVE = "archive"
         private const val EXTRA_LABEL = "label"
         private const val EXTRA_ICON = "icon"
+        private const val EXTRA_OVERLAY_PARTS = "overlay_parts"
+
+        private fun readOverlay(intent: Intent?): PerfOverlay.Launch? {
+            if (intent == null || !intent.hasExtra(EXTRA_OVERLAY_PARTS)) return null
+            val keys = intent.getStringArrayListExtra(EXTRA_OVERLAY_PARTS).orEmpty()
+            val parts = keys.mapNotNull { key ->
+                PerfOverlay.Part.entries.firstOrNull { it.key == key }
+            }.toSet()
+            return PerfOverlay.Launch(parts)
+        }
 
         /**
          * Opens the archive in an activity of its own.
+         *
+         * @param overlay settings resolved by the calling process; null reads them here.
          *
          * A separate task is the whole point: the guest has to survive leaving
          * the library and has to be reachable from recents and from the home
          * screen. The task does not keep the library in it, so the back key
          * leaves the game rather than returning to a library that is not there.
          */
-        fun start(context: Context, apkPath: String, label: String?, iconPath: String?) {
+        @Suppress("DEPRECATION")
+        fun start(
+            context: Context,
+            apkPath: String,
+            label: String?,
+            iconPath: String?,
+            overlay: PerfOverlay.Launch? = null,
+        ) {
+            // A standalone world owns the :guest process and can only end it
+            // from its own main thread (see GuestLauncher.endWorld). A guest
+            // whose onPause never returns wedges that thread, so its process
+            // outlives the task and singleTask routes the next archive back
+            // into the dead world, leaving only the splash screen. Every
+            // standalone launch starts from a fresh process.
+            val previous = previousGuestPid(context)
+            if (previous != null) {
+                ArmbatLog.i(TAG, "reaping stale guest process pid=$previous")
+                android.os.Process.killProcess(previous)
+            }
             val intent = Intent(context, GuestActivity::class.java)
                 .putExtra(EXTRA_ARCHIVE, apkPath)
                 .putExtra(EXTRA_LABEL, label)
                 .putExtra(EXTRA_ICON, iconPath)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+            if (overlay != null) {
+                intent.putStringArrayListExtra(
+                    EXTRA_OVERLAY_PARTS,
+                    ArrayList(overlay.parts.map { it.key }),
+                )
+            }
             context.startActivity(intent)
+        }
+
+        /** The process a previous standalone world left behind, if it still runs. */
+        @Suppress("DEPRECATION")
+        private fun previousGuestPid(context: Context): Int? {
+            val name = context.packageName + ":guest"
+            val manager = context.getSystemService(ActivityManager::class.java) ?: return null
+            return manager.runningAppProcesses
+                ?.firstOrNull { it.processName == name }?.pid
+                ?.takeIf { it != android.os.Process.myPid() }
         }
     }
 }

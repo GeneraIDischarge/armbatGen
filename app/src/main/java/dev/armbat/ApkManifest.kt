@@ -38,6 +38,9 @@ internal object ApkManifest {
     private const val CATEGORY_LAUNCHER = "android.intent.category.LAUNCHER"
     private const val CATEGORY_LEANBACK = "android.intent.category.LEANBACK_LAUNCHER"
 
+    private val COMPONENTS =
+        setOf("activity", "activity-alias", "receiver", "service", "provider")
+
     /** The compiled manifest, at the archive's root. */
     const val FILE = "AndroidManifest.xml"
 
@@ -96,6 +99,24 @@ internal object ApkManifest {
             }
         }.getOrDefault(emptyMap())
 
+    /**
+     * The texture compression formats the archive at [path] is built for, as
+     * its <supports-gl-texture> elements name them. A store offered each edition
+     * of a game to the devices with that extension.
+     */
+    fun glTextures(path: String): Set<String> =
+        runCatching {
+            ZipFile(path).use { zip ->
+                val entry = zip.getEntry(FILE) ?: return@runCatching emptySet<String>()
+                glTextures(zip.getInputStream(entry).use { it.readBytes() })
+            }
+        }.getOrDefault(emptySet())
+
+    internal fun glTextures(manifest: ByteArray): Set<String> =
+        LinkedHashSet<String>().also { found ->
+            runCatching { components(Bin(manifest), null, false, found) }
+        }
+
     /** The filters of each component [manifest] declares, by kind and expanded class name. */
     internal fun filters(
         manifest: ByteArray,
@@ -107,7 +128,12 @@ internal object ApkManifest {
                 .mapValues { (_, declared) -> declared.associate { it.name to it.filters } }
         }.getOrDefault(emptyMap())
 
-    private fun components(bin: Bin, values: Values?, useRoundIcon: Boolean): List<Candidate>? {
+    private fun components(
+        bin: Bin,
+        values: Values?,
+        useRoundIcon: Boolean,
+        glTextures: MutableSet<String>? = null,
+    ): List<Candidate>? {
         require(bin.u16(0) == CHUNK_XML)
         val end = minOf(bin.size, bin.u32(4))
         var strings: List<String>? = null
@@ -116,6 +142,9 @@ internal object ApkManifest {
         val candidates = ArrayList<Candidate>()
         var current: Candidate? = null
         var filter: Filter? = null
+        // Depth inside a component declared within another one, which the
+        // platform's parser skips with everything in it.
+        var skipped = 0
 
         while (offset + 8 <= end) {
             val type = bin.u16(offset)
@@ -129,10 +158,15 @@ internal object ApkManifest {
                     val pool = strings ?: return null
                     val name = pool[bin.u32(offset + header + 4)]
                     val attributes = readAttributes(bin, offset, header, pool)
-                    when (name) {
+                    if (skipped > 0 || current != null && name in COMPONENTS) {
+                        skipped++
+                    } else when (name) {
                         "manifest" -> packageName = attributes["package"]?.text
 
-                        "activity", "activity-alias" -> if (current == null) {
+                        "supports-gl-texture" ->
+                            attributes["name"]?.text?.let { glTextures?.add(it) }
+
+                        "activity", "activity-alias" -> {
                             current = Candidate(
                                 name = resolve(
                                     attributes["name"]?.text ?: return null,
@@ -149,7 +183,7 @@ internal object ApkManifest {
 
                         // Another component that cannot be named is skipped; it
                         // must not cost the archive its entry point.
-                        "receiver", "service", "provider" -> if (current == null) {
+                        "receiver", "service", "provider" -> {
                             current = attributes["name"]?.text?.let {
                                 Candidate(
                                     name = resolve(it, packageName),
@@ -197,9 +231,12 @@ internal object ApkManifest {
 
                 CHUNK_END_ELEMENT -> {
                     val pool = strings ?: return null
-                    when (pool[bin.u32(offset + header + 4)]) {
+                    val name = pool[bin.u32(offset + header + 4)]
+                    if (skipped > 0) {
+                        skipped--
+                    } else when (name) {
                         "intent-filter" -> filter = null
-                        "activity", "activity-alias", "receiver", "service", "provider" -> {
+                        in COMPONENTS -> {
                             current?.let(candidates::add)
                             current = null
                         }

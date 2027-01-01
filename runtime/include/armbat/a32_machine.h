@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "armbat/guest_arena.h"
+#include "armbat/guest_signal.h"
 
 namespace Dynarmic {
 class ExclusiveMonitor;
@@ -88,6 +89,12 @@ public:
     std::uint32_t CallNestedPreservingRegisters(std::uint32_t entry,
                                                 const std::vector<std::uint32_t>& args);
 
+    // True when the last CallNestedPreservingRegisters run ended in a JIT
+    // error (the handler itself faulted or was stopped) instead of returning.
+    // A handler that died did not repair the context it was given, so the run
+    // that invoked it must not take that context as a successful recovery.
+    bool NestedHandlerFailed() const;
+
     // Called from the JIT's memory callbacks when the arena cannot serve an
     // access. The run then stops at the faulting instruction, and the fault is
     // what the guest's own signal handler is allowed to answer first.
@@ -103,15 +110,23 @@ public:
 
     // Queues a guest signal on this machine's thread. Safe to call from another
     // thread: the pending set is atomic and the JIT is halted through its own
-    // halt flag, which RunJit sees at the next slice boundary.
-    void RequestSignal(std::uint32_t signal);
+    // halt flag, which RunJit sees at the next slice boundary. A signal that is
+    // still queued from the same sender is not queued twice: a timer's counts an
+    // overrun instead, as in the kernel.
+    void RequestSignal(const GuestSignalInfo& signal);
 
-    // Clears and returns the lowest queued signal the thread does not block, or
-    // 0 when none of them is deliverable.
-    std::uint32_t TakePendingSignal();
+    // Takes the lowest queued signal of `set` off the queue; signal 0 when none
+    // of them is queued.
+    GuestSignalInfo TakePendingSignal(std::uint64_t set);
 
     // True while at least one deliverable guest signal is queued on this machine.
     bool HasPendingSignal() const;
+
+    // Signal delivery is outgoing from the machine: a handler is running and
+    // must finish before another thread starts using the same borrowed context.
+    void BeginSignalDelivery();
+    void EndSignalDelivery();
+    bool SignalDeliveryActive() const;
 
     // The blocked set of this thread, one bit per signal (bit 0 is signal 1), as
     // rt_sigprocmask and rt_sigsuspend maintain it. A blocked signal stays
@@ -128,8 +143,9 @@ public:
     // Monotonic counter that RequestSignal bumps. A thread that suspends on a
     // signal reads it first and then sleeps on it: a signal queued between the
     // two cannot be missed, which is what a collector's resume protocol needs.
+    // False when `timeout_nanoseconds`, forever if negative, ran out first.
     std::uint32_t SignalTicket() const;
-    void WaitForSignal(std::uint32_t ticket);
+    bool WaitForSignal(std::uint32_t ticket, std::int64_t timeout_nanoseconds = -1);
 
     // The function RunJit and the SVC entry call when a signal is pending. It
     // runs on the owning thread at a point where the register file is complete.
@@ -215,6 +231,8 @@ public:
     void CopySvcHandlersFrom(const A32Machine& other);
 
     std::uint32_t Reg(std::size_t index) const;
+    // Direct register file of the running Jit, or null without guest code.
+    std::uint32_t* CurrentRegs();
 
     // Flushes the running code cache so the next fetch reports the guest pc
     // (see RequestGuestSample). Diagnostic only.

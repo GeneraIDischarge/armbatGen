@@ -1,6 +1,7 @@
 #include "armbat/guest_kernel.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -55,10 +56,13 @@
 #include "armbat/a32_machine.h"
 #include "armbat/guest_abi.h"
 #include "armbat/guest_arena.h"
+#include "armbat/guest_container.h"
 #include "armbat/guest_modules.h"
 #include "armbat/guest_properties.h"
 #include "armbat/guest_pthread.h"
 #include "armbat/guest_signal.h"
+#include "armbat/guest_timer.h"
+#include "armbat/fuse_names.h"
 #include "armbat/guest_stdio.h"
 #include "armbat/trace.h"
 
@@ -137,7 +141,6 @@ std::int32_t SliceWait(A32Machine& machine, std::int64_t timeout_nanoseconds,
 // the one blocking call whose only wakeup is the container's own host signal,
 // so it re-wakes itself instead of trusting that signal to arrive.
 constexpr long kSleepSliceNanoseconds = 20 * 1000 * 1000;
-constexpr std::uint32_t kOLargeFile = 0x8000;  // 32-bit-only flag
 constexpr std::uint32_t kAtEmptyPath = 0x1000;
 
 // Whether a peer is outside the machine. A guest that was told to stay offline
@@ -179,6 +182,8 @@ constexpr std::uint32_t kArmbatResolve = kArmNrBase + 0x101;
 // container does not map, so the guest's libarmbat_props.so carries the name out
 // and receives the answer for the device the container presents.
 constexpr std::uint32_t kArmbatProperty = kArmNrBase + 0x102;
+// Property enumeration by index for bionic's legacy __system_property_find_nth().
+constexpr std::uint32_t kArmbatPropertyNth = kArmNrBase + 0x103;
 
 // ARM uses the asm-generic syscall table, so these numbers are stable.
 enum SyscallNumber : std::uint32_t {
@@ -245,6 +250,7 @@ enum SyscallNumber : std::uint32_t {
     kSysRtSigreturn = 173,
     kSysRtSigaction = 174,
     kSysRtSigprocmask = 175,
+    kSysRtSigtimedwait = 177,
     kSysRtSigsuspend = 179,
     kSysPread64 = 180,
     kSysPwrite64 = 181,
@@ -264,6 +270,11 @@ enum SyscallNumber : std::uint32_t {
     kSysEpollCtl = 251,
     kSysEpollWait = 252,
     kSysSetTidAddress = 256,
+    kSysTimerCreate = 257,
+    kSysTimerSettime = 258,
+    kSysTimerGettime = 259,
+    kSysTimerGetoverrun = 260,
+    kSysTimerDelete = 261,
     kSysClockGettime = 263,
     kSysClockGetres = 264,
     kSysTgkill = 268,
@@ -440,6 +451,7 @@ const char* SyscallLabel(std::uint32_t number) {
         case kSysRtSigprocmask: return "rt_sigprocmask";
         case kSysSigprocmask: return "sigprocmask";
         case kSysRtSigaction: return "rt_sigaction";
+        case kSysRtSigtimedwait: return "rt_sigtimedwait";
         case kSysGetrandom: return "getrandom";
         case kSysStat64: return "stat64";
         case kSysFstat64: return "fstat64";
@@ -504,11 +516,6 @@ GuestStat64 ToGuestStat64(const struct stat& host) {
 
 std::uint64_t Split64(std::uint32_t low, std::uint32_t high) {
     return static_cast<std::uint64_t>(low) | (static_cast<std::uint64_t>(high) << 32);
-}
-
-bool IsRegularFile(int fd) {
-    struct stat host {};
-    return ::fstat(fd, &host) == 0 && S_ISREG(host.st_mode);
 }
 
 // signal(7): which signals end the process when nothing has been installed for
@@ -886,6 +893,10 @@ std::int32_t RunHostProgram(const std::string& path, const std::vector<std::stri
     args.push_back(nullptr);
     std::vector<char*> environment;
     for (const std::string& item : envp) {
+        // Guest LD_* paths point at 32-bit libraries and break the host child's linker.
+        if (item.rfind("LD_", 0) == 0) {
+            continue;
+        }
         environment.push_back(const_cast<char*>(item.c_str()));
     }
     environment.push_back(nullptr);
@@ -1172,9 +1183,20 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
         ~CallerRestore() { t_calling_machine = previous; }
     } restore{previous_caller};
 
-    const std::uint32_t args[6] = {machine.Reg(0), machine.Reg(1), machine.Reg(2),
-                                   machine.Reg(3), machine.Reg(4), machine.Reg(5)};
-    const std::uint32_t number = machine.Reg(7);
+    std::uint32_t* const regs = machine.CurrentRegs();
+    std::uint32_t args[6] = {};
+    std::uint32_t number = 0;
+    if (regs != nullptr) {
+        for (std::size_t i = 0; i < 6; ++i) {
+            args[i] = regs[i];
+        }
+        number = regs[7];
+    } else {
+        for (std::size_t i = 0; i < 6; ++i) {
+            args[i] = machine.Reg(i);
+        }
+        number = machine.Reg(7);
+    }
 
     ++calls_;
     last_number_ = number;
@@ -1189,11 +1211,11 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
     const bool traced_number = number == 3 || number == 4 || number == 5 || number == 45 ||
                                number == 54 || number == 91 || number == 120 || number == 125 ||
                                number == 192 || number == 197 || number == 240 || number == 322;
-    char trace_label[24];
-    const int trace_length =
-        std::snprintf(trace_label, sizeof(trace_label), "syscall %u", number);
     ARMBAT_ZONE_IF("syscall", traced_number);
     if (traced_number) {
+        char trace_label[24];
+        const int trace_length =
+            std::snprintf(trace_label, sizeof(trace_label), "syscall %u", number);
         ARMBAT_ZONE_RENAME_IF(armbat_zone, trace_label, static_cast<std::size_t>(trace_length));
     }
 #endif
@@ -1203,7 +1225,11 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
     const std::int32_t result = number >= kArmNrBase ? DispatchPrivate(number, args)
                                                      : Dispatch(number, args);
     machine.SetHleCall(nullptr);
-    machine.SetReg(0, static_cast<std::uint32_t>(result));
+    if (regs != nullptr) {
+        regs[0] = static_cast<std::uint32_t>(result);
+    } else {
+        machine.SetReg(0, static_cast<std::uint32_t>(result));
+    }
 
     // The first use of each syscall, once: a startup that stops making progress
     // is nearly always a call that got an answer the guest did not expect, and
@@ -1214,6 +1240,7 @@ bool GuestKernel::Handle(std::uint32_t svc, A32Machine& machine) {
             : (number - kArmNrBase < kTracePrivate ? kTraceNumbers + (number - kArmNrBase)
                                                    : kTraceNumbers + kTracePrivate);
     if (trace_slot < kTraceNumbers + kTracePrivate &&
+        !traced_syscalls_[trace_slot].load(std::memory_order_relaxed) &&
         !traced_syscalls_[trace_slot].exchange(true, std::memory_order_relaxed)) {
         ARMBAT_LOG_INFO("Armbat",
                             "syscall %u first: r0=0x%08x r1=0x%08x r2=0x%08x r3=0x%08x -> %d",
@@ -1244,19 +1271,23 @@ bool GuestKernel::ReadString(std::uint32_t address, std::string& out) const {
 }
 
 bool GuestKernel::WriteGuest(std::uint32_t address, const void* data, std::size_t size) {
-    if (size != 0 && !arena_.IsMapped(address, size)) {
-        return false;
+    if (size != 0) {
+        // IsMapped() accepts read-only pages too: the host store below would
+        // fault the whole container instead of the syscall returning EFAULT.
+        const std::uint64_t limit =
+            static_cast<std::uint64_t>(address) + static_cast<std::uint64_t>(size);
+        if (!arena_.IsMapped(address, size) || arena_.AccessibleEnd(address, limit) < limit) {
+            return false;
+        }
     }
     std::memcpy(arena_.Ptr(address), data, size);
     return true;
 }
 
-std::string GuestKernel::MapPath(const std::string& guest_path) const {
+std::string GuestKernel::MapPath(const std::string& guest_path, int directory) const {
     const std::string translated = TranslateProcThreadPath(guest_path);
-    if (path_mapper_) {
-        return path_mapper_(translated);
-    }
-    return translated;
+    const std::string mapped = path_mapper_ ? path_mapper_(translated, directory) : translated;
+    return fuse_names::EncodePath(mapped);
 }
 
 int GuestKernel::ServeMaps() {
@@ -1274,6 +1305,12 @@ int GuestKernel::ServeMaps() {
         char line[512];
         std::snprintf(line, sizeof(line), "%08x-%08x r-xp 00000000 00:00 0 %s\n", image.base,
                       image.end, image.path.c_str());
+        text += line;
+    }
+    if (!apk_mapping_path_.empty() && apk_mapping_end_ > apk_mapping_begin_) {
+        char line[512];
+        std::snprintf(line, sizeof(line), "%08x-%08x r--p 00000000 00:00 0 %s\n",
+                      apk_mapping_begin_, apk_mapping_end_, apk_mapping_path_.c_str());
         text += line;
     }
     memory_.Describe(text, images);
@@ -1450,6 +1487,11 @@ void GuestKernel::NetTraceConnect(int fd, const std::string& peer, std::int64_t 
         trace.opened_ms.store(opened_ms, std::memory_order_relaxed);
         trace.first_tx.store(false, std::memory_order_relaxed);
         trace.first_rx.store(false, std::memory_order_relaxed);
+        trace.recv_calls.store(0, std::memory_order_relaxed);
+        trace.recv_empty.store(0, std::memory_order_relaxed);
+        trace.recv_eof.store(0, std::memory_order_relaxed);
+        trace.send_calls.store(0, std::memory_order_relaxed);
+        trace.send_empty.store(0, std::memory_order_relaxed);
         trace.active.store(true, std::memory_order_release);
         net_summary_ms_[fd].store(0, std::memory_order_relaxed);
     }
@@ -1516,6 +1558,32 @@ void GuestKernel::NetTraceFirstBytes(int fd, bool sending, const void* data,
                     peer, kind);
 }
 
+void GuestKernel::NetTraceCall(int fd, bool sending, std::int64_t result, int error) {
+    if (fd < 0 || fd >= kNetTraceSlots) {
+        return;
+    }
+    NetTrace& trace = net_trace_[fd];
+    const std::lock_guard lock(net_trace_mutex_);
+    if (!trace.active.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (sending) {
+        trace.send_calls.fetch_add(1, std::memory_order_relaxed);
+        if (result <= 0) {
+            trace.send_empty.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+    }
+    trace.recv_calls.fetch_add(1, std::memory_order_relaxed);
+    // A read of zero bytes is the peer closing, not an empty read: it belongs in
+    // its own column because it ends the conversation where EAGAIN only pauses it.
+    if (result == 0) {
+        trace.recv_eof.fetch_add(1, std::memory_order_relaxed);
+    } else if (result < 0 && (error == EAGAIN || error == EWOULDBLOCK)) {
+        trace.recv_empty.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void GuestKernel::NetTraceClose(int fd) {
     if (fd < 0 || fd >= kNetTraceSlots) {
         return;
@@ -1525,6 +1593,11 @@ void GuestKernel::NetTraceClose(int fd) {
     int owner_tid = 0;
     std::uint64_t tx = 0;
     std::uint64_t rx = 0;
+    std::uint64_t recv_calls = 0;
+    std::uint64_t recv_empty = 0;
+    std::uint64_t recv_eof = 0;
+    std::uint64_t send_calls = 0;
+    std::uint64_t send_empty = 0;
     std::int64_t life = 0;
     {
         // The whole slot is copied under the lock a connect resets it under: a
@@ -1538,13 +1611,25 @@ void GuestKernel::NetTraceClose(int fd) {
         owner_tid = trace.owner_tid;
         tx = trace.tx.load(std::memory_order_relaxed);
         rx = trace.rx.load(std::memory_order_relaxed);
+        recv_calls = trace.recv_calls.load(std::memory_order_relaxed);
+        recv_empty = trace.recv_empty.load(std::memory_order_relaxed);
+        recv_eof = trace.recv_eof.load(std::memory_order_relaxed);
+        send_calls = trace.send_calls.load(std::memory_order_relaxed);
+        send_empty = trace.send_empty.load(std::memory_order_relaxed);
         life = MonotonicMillis() - trace.opened_ms.load(std::memory_order_relaxed);
         net_summary_ms_[fd].store(0, std::memory_order_relaxed);
     }
-    ARMBAT_LOG_INFO("Armbat", "net fd=%d peer=%s owner=%d live=%lldms tx=%llu rx=%llu", fd,
-                    peer, owner_tid, static_cast<long long>(life),
+    ARMBAT_LOG_INFO("Armbat",
+                    "net fd=%d peer=%s owner=%d live=%lldms tx=%llu rx=%llu recv=%llu(%llu,%llu) "
+                    "send=%llu(%llu)",
+                    fd, peer, owner_tid, static_cast<long long>(life),
                     static_cast<unsigned long long>(tx),
-                    static_cast<unsigned long long>(rx));
+                    static_cast<unsigned long long>(rx),
+                    static_cast<unsigned long long>(recv_calls),
+                    static_cast<unsigned long long>(recv_empty),
+                    static_cast<unsigned long long>(recv_eof),
+                    static_cast<unsigned long long>(send_calls),
+                    static_cast<unsigned long long>(send_empty));
 }
 
 void GuestKernel::NetTraceSummary() {
@@ -1554,6 +1639,11 @@ void GuestKernel::NetTraceSummary() {
         char peer[48] = {};
         std::uint64_t tx = 0;
         std::uint64_t rx = 0;
+        std::uint64_t recv_calls = 0;
+        std::uint64_t recv_empty = 0;
+        std::uint64_t recv_eof = 0;
+        std::uint64_t send_calls = 0;
+        std::uint64_t send_empty = 0;
         std::int64_t age = 0;
         {
             // Everything this line reports is copied under the slot's lock, so
@@ -1564,6 +1654,11 @@ void GuestKernel::NetTraceSummary() {
             }
             tx = trace.tx.load(std::memory_order_relaxed);
             rx = trace.rx.load(std::memory_order_relaxed);
+            recv_calls = trace.recv_calls.load(std::memory_order_relaxed);
+            recv_empty = trace.recv_empty.load(std::memory_order_relaxed);
+            recv_eof = trace.recv_eof.load(std::memory_order_relaxed);
+            send_calls = trace.send_calls.load(std::memory_order_relaxed);
+            send_empty = trace.send_empty.load(std::memory_order_relaxed);
             age = now - trace.opened_ms.load(std::memory_order_relaxed);
             std::memcpy(peer, trace.peer, sizeof(peer));
             // A socket that just connected is normal; one that has lived through
@@ -1579,10 +1674,17 @@ void GuestKernel::NetTraceSummary() {
             }
             net_summary_ms_[fd].store(now, std::memory_order_relaxed);
         }
-        ARMBAT_LOG_INFO("Armbat", "net live fd=%d peer=%s age=%lldms tx=%llu rx=%llu", fd,
-                        peer, static_cast<long long>(age),
+        ARMBAT_LOG_INFO("Armbat",
+                        "net live fd=%d peer=%s age=%lldms tx=%llu rx=%llu recv=%llu(%llu,%llu) "
+                        "send=%llu(%llu)",
+                        fd, peer, static_cast<long long>(age),
                         static_cast<unsigned long long>(tx),
-                        static_cast<unsigned long long>(rx));
+                        static_cast<unsigned long long>(rx),
+                        static_cast<unsigned long long>(recv_calls),
+                        static_cast<unsigned long long>(recv_empty),
+                        static_cast<unsigned long long>(recv_eof),
+                        static_cast<unsigned long long>(send_calls),
+                        static_cast<unsigned long long>(send_empty));
     }
 }
 
@@ -1756,6 +1858,72 @@ void GuestKernel::EndProcess(int code, int signal) {
     }
 }
 
+void GuestKernel::EndOnSignal(A32Machine& caller, int signal, std::uint32_t target) {
+    ARMBAT_LOG_WARN("Armbat",
+                        "signal: guest raised %d at %s (tid=%u, process ends)", signal,
+                        armbat::DescribeGuestAddress(caller.Reg(15)).c_str(),
+                        static_cast<unsigned>(::gettid()));
+    // Which threads were involved: the platform keeps the names the guest set,
+    // and a runtime that kills itself is usually one named for its job (a
+    // collector, a message pump) talking to another.
+    char sender_name[16] = {};
+    ::prctl(PR_GET_NAME, sender_name, 0, 0, 0);
+    char target_name[32] = {};
+    char comm_path[64];
+    std::snprintf(comm_path, sizeof(comm_path), "/proc/self/task/%u/comm", target);
+    if (const int comm = ::open(comm_path, O_RDONLY); comm >= 0) {
+        const ssize_t got = ::read(comm, target_name, sizeof(target_name) - 1);
+        if (got > 0) {
+            target_name[got - 1] = '\0';  // the file ends with a newline
+        }
+        ::close(comm);
+    }
+    ARMBAT_LOG_WARN("Armbat", "signal: from \"%s\" to \"%s\"", sender_name, target_name);
+    // The frames of an aborting thread are the only record of where it gave up:
+    // nothing else is logged between the fault and the exit.
+    const std::uint32_t sp = caller.Reg(13);
+    std::string frames;
+    for (std::uint32_t address : caller.GuestReturnAddresses(sp, 0x800)) {
+        frames += " " + armbat::DescribeGuestAddress(address);
+    }
+    ARMBAT_LOG_WARN("Armbat", "signal: frames:%s", frames.c_str());
+    // The walking above follows only words that look like calls, and Thumb code
+    // without frame pointers leaves several candidates. The raw words name
+    // every module the aborting thread walked through, which is what says who
+    // raised the signal.
+    std::string walked;
+    for (std::uint32_t offset = 0; offset < 0xC0; offset += 4) {
+        std::uint32_t word = 0;
+        if (!caller.ReadGuestWord(sp + offset, &word)) {
+            break;
+        }
+        const std::string where = armbat::DescribeGuestAddress(word & ~1u);
+        if (where.empty() || where[0] == '0') {
+            continue;
+        }
+        walked += " " + where;
+    }
+    ARMBAT_LOG_WARN("Armbat", "signal: words:%s", walked.c_str());
+    // The frame that failed its check is just above the abort frames, so dump
+    // enough of it to see what was written over the guard.
+    for (int row = 0; row < 24; ++row) {
+        std::uint32_t words[8];
+        bool ok = true;
+        for (int word = 0; word < 8 && ok; ++word) {
+            ok = caller.ReadGuestWord(sp + static_cast<std::uint32_t>(row * 32 + word * 4),
+                                      &words[word]);
+        }
+        if (!ok) {
+            break;
+        }
+        ARMBAT_LOG_WARN("Armbat",
+                            "signal stack +%03x: %08x %08x %08x %08x %08x %08x %08x %08x",
+                            row * 32, words[0], words[1], words[2], words[3], words[4],
+                            words[5], words[6], words[7]);
+    }
+    EndProcess(0, signal);
+}
+
 std::string GuestKernel::RecentPaths() const {
     std::string text;
     const std::lock_guard lock(paths_mutex_);
@@ -1767,15 +1935,36 @@ std::string GuestKernel::RecentPaths() const {
 }
 
 void GuestKernel::TracePath(const std::string& guest_path, const std::string& host_path,
-                            int result) {
+                            int result, const char* operation) {
     const std::string trace =
         guest_path + " -> " + host_path + " = " + std::to_string(result);
+    bool log_failure = false;
+    int failure_code = 0;
     {
         const std::lock_guard lock(paths_mutex_);
-        if (path_traces_.size() >= 32) {
+        if (path_traces_.size() >= 64) {
             path_traces_.erase(path_traces_.begin());
         }
         path_traces_.push_back(trace);
+        if (result < 0) {
+            failure_code = -result;
+            std::string key = operation != nullptr ? operation : "fs";
+            key.push_back('\n');
+            key += guest_path;
+            key.push_back('\n');
+            key += host_path;
+            key.push_back('\n');
+            key += std::to_string(failure_code);
+            if (logged_path_failures_.size() < 256 &&
+                logged_path_failures_.insert(std::move(key)).second) {
+                log_failure = true;
+            }
+        }
+    }
+    if (log_failure) {
+        ARMBAT_LOG_WARN("Armbat", "fs %s: %s -> %s = -%d (%s)",
+                        operation != nullptr ? operation : "path", guest_path.c_str(),
+                        host_path.c_str(), failure_code, std::strerror(failure_code));
     }
 }
 
@@ -2094,6 +2283,28 @@ std::int32_t GuestKernel::DispatchPrivate(std::uint32_t number, const std::uint3
         }
         return static_cast<std::int32_t>(value.size());
     }
+    case kArmbatPropertyNth: {
+        constexpr std::uint32_t kPropNameMax = 32;
+        constexpr std::uint32_t kPropertyValueMax = 92;
+        if (!arena_.IsMapped(args[1], kPropNameMax) ||
+            !arena_.IsMapped(args[2], kPropertyValueMax)) {
+            return -EFAULT;
+        }
+        std::string name;
+        std::string value;
+        if (!ResolveGuestPropertyAt(args[0], &name, &value)) {
+            return -ENOENT;
+        }
+        if (name.size() >= kPropNameMax) {
+            return -EINVAL;
+        }
+        if (value.size() >= kPropertyValueMax) {
+            value.resize(kPropertyValueMax - 1);
+        }
+        std::memcpy(arena_.Ptr(args[1]), name.c_str(), name.size() + 1);
+        std::memcpy(arena_.Ptr(args[2]), value.c_str(), value.size() + 1);
+        return static_cast<std::int32_t>(value.size());
+    }
     default:
         last_unimplemented_ = number;
         return -ENOSYS;
@@ -2275,8 +2486,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
 
-        int flags = static_cast<int>(args[with_directory ? 2 : 1]);
-        flags &= ~static_cast<int>(kOLargeFile);
+        const int flags = static_cast<int>(args[with_directory ? 2 : 1]);
         const int mode = static_cast<int>(args[with_directory ? 3 : 2]);
         const int directory = with_directory ? static_cast<int>(args[0]) : AT_FDCWD;
         // A relative name is relative to the guest's working directory; an
@@ -2301,18 +2511,20 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             TrackGuestFd(maps);
             return maps;
         }
-        const std::string host_path = MapPath(path);
+        const std::string host_path = MapPath(path, directory);
 
         const int fd = with_directory
                            ? ::openat(static_cast<int>(args[0]), host_path.c_str(), flags, mode)
                            : ::open(host_path.c_str(), flags, mode);
-        TracePath(path, host_path, fd < 0 ? -errno : 0);
+        const int code = fd < 0 ? errno : 0;
+        TracePath(path, host_path, code == 0 ? 0 : -code,
+                  with_directory ? "openat" : "open");
         if (fd >= 0) {
             // A descriptor the guest may only read is served from a window: the
             // position then lives in the description, not in the host descriptor.
             TrackGuestFd(fd, nullptr, (flags & O_ACCMODE) == O_RDONLY);
         }
-        return fd < 0 ? -errno : fd;
+        return fd < 0 ? -code : fd;
     }
 
     case kSysClose: {
@@ -2442,8 +2654,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const int result = follow ? ::stat(host_path.c_str(), &host)
                                   : ::lstat(host_path.c_str(), &host);
         if (result != 0) {
-            TracePath(guest_path, host_path, -errno);
-            return -errno;
+            const int code = errno;
+            TracePath(guest_path, host_path, -code, follow ? "stat" : "lstat");
+            return -code;
         }
         const GuestStat64 guest = ToGuestStat64(host);
         std::memcpy(arena_.Ptr(buffer), &guest, sizeof(guest));
@@ -2461,12 +2674,18 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (!arena_.IsMapped(buffer, sizeof(GuestStat64))) {
             return -EFAULT;
         }
-        const std::string host_path = (path.empty() && (flags & kAtEmptyPath) != 0)
-                                          ? std::string()
-                                          : MapPath(ResolveAtPath(std::move(path), directory));
+        const bool empty_path = path.empty() && (flags & kAtEmptyPath) != 0;
+        std::string guest_path;
+        std::string host_path;
+        if (!empty_path) {
+            guest_path = ResolveAtPath(std::move(path), directory);
+            host_path = MapPath(guest_path, directory);
+        }
         struct stat host {};
         if (::fstatat(directory, host_path.c_str(), &host, flags) != 0) {
-            return -errno;
+            const int code = errno;
+            TracePath(guest_path, host_path, -code, "fstatat");
+            return -code;
         }
         const GuestStat64 guest = ToGuestStat64(host);
         std::memcpy(arena_.Ptr(buffer), &guest, sizeof(guest));
@@ -2483,8 +2702,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         }
         const int mode = static_cast<int>(args[at ? 2 : 1]);
         const int flags = at ? static_cast<int>(args[3]) : 0;
-        const std::string host_path = MapPath(ResolveAtPath(std::move(path), directory));
-        return ::faccessat(directory, host_path.c_str(), mode, flags) == 0 ? 0 : -errno;
+        const std::string guest_path = ResolveAtPath(std::move(path), directory);
+        const std::string host_path = MapPath(guest_path, directory);
+        if (::faccessat(directory, host_path.c_str(), mode, flags) == 0) {
+            return 0;
+        }
+        const int code = errno;
+        TracePath(guest_path, host_path, -code, at ? "faccessat" : "access");
+        return -code;
     }
 
     // A game builds its own data tree -- directories, world saves, options --
@@ -2505,8 +2730,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const std::string host_path = MapPath(guest_path);
         const int result = at ? ::mkdirat(directory, host_path.c_str(), mode)
                               : ::mkdir(host_path.c_str(), mode);
-        TracePath(guest_path, host_path, result == 0 ? 0 : -errno);
-        return result == 0 ? 0 : -errno;
+        const int code = result == 0 ? 0 : errno;
+        TracePath(guest_path, host_path, code == 0 ? 0 : -code,
+                  at ? "mkdirat" : "mkdir");
+        return code == 0 ? 0 : -code;
     }
 
     case kSysRmdir: {
@@ -2531,8 +2758,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const std::string host_path = MapPath(guest_path);
         const int result = at ? ::unlinkat(directory, host_path.c_str(), flags)
                               : ::unlink(host_path.c_str());
-        TracePath(guest_path, host_path, result == 0 ? 0 : -errno);
-        return result == 0 ? 0 : -errno;
+        const int code = result == 0 ? 0 : errno;
+        TracePath(guest_path, host_path, code == 0 ? 0 : -code,
+                  at ? "unlinkat" : "unlink");
+        return code == 0 ? 0 : -code;
     }
 
     case kSysRename:
@@ -2563,7 +2792,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             ARMBAT_LOG_WARN("Armbat", "rename: %s -> %s: %s", host_from.c_str(),
                             host_to.c_str(), std::strerror(code));
         }
-        TracePath(from, host_from, code == 0 ? 0 : -code);
+        TracePath(from, host_from, code == 0 ? 0 : -code, "rename");
         return code == 0 ? 0 : -code;
     }
 
@@ -2731,8 +2960,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                                                  reinterpret_cast<char*>(arena_.Ptr(buffer)), size)
                                   : ::readlink(host_path.c_str(),
                                                reinterpret_cast<char*>(arena_.Ptr(buffer)), size);
-        TracePath(guest_path, host_path, result < 0 ? -errno : static_cast<int>(result));
-        return result < 0 ? -errno : ClampSize(result);
+        const int code = result < 0 ? errno : 0;
+        TracePath(guest_path, host_path, code == 0 ? static_cast<int>(result) : -code,
+                  "readlink");
+        return result < 0 ? -code : ClampSize(result);
     }
 
     case kSysChdir: {
@@ -2752,8 +2983,9 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const std::string host_path = MapPath(guest_path);
         struct stat host {};
         if (::stat(host_path.c_str(), &host) != 0) {
-            TracePath(guest_path, host_path, -errno);
-            return -errno;
+            const int code = errno;
+            TracePath(guest_path, host_path, -code, "chdir");
+            return -code;
         }
         if (!S_ISDIR(host.st_mode)) {
             return -ENOTDIR;
@@ -2845,7 +3077,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             ForgetPendingModules(args[0], args[1]);
             armbat::UnregisterGuestMappings(args[0], args[1]);
             return 0;
-        }        return -EINVAL;
+        }
+        return -EINVAL;
 
     case kSysMsync:
         return memory_.Sync(args[0], args[1], static_cast<int>(args[2]));
@@ -3353,24 +3586,23 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // handler, the SA_* bits and sa_mask, which is what the delivery path
         // needs; alternate stacks are not emulated.
         //
-        // The old action is answered with the one field a caller reads back --
-        // the handler -- and nothing else. bionic's struct is a union of
-        // function pointers followed by a mask, flags and restorer whose sizes
-        // differ between the bionic versions these guests were built against,
-        // and signal() puts its stack canary immediately after its local copy:
-        // a write sized for one bionic quietly zeroes the canary of another and
-        // the guest dies of "stack corruption detected" before it draws a frame.
+        // Both the old and the new action use the layout the calling syscall
+        // expects: the raw rt_sigaction struct follows the kernel (handler,
+        // flags, restorer, then the sigset whose size the caller passes last),
+        // while the old ARM struct puts a 32-bit mask second and the flags
+        // third. The whole struct is written back, not just the handler: a
+        // runtime that chains signal handlers reads sa_flags from oldact to
+        // know whether the saved handler takes siginfo, and SA_SIGINFO set over
+        // a zero handler is a jump to address 0 the next time a fault happens.
+        // sa_mask matters too: a stop-the-world collector installs its suspend
+        // handler with every signal in it.
         const std::uint32_t signal = args[0];
         const std::uint32_t new_action = args[1];
         const bool rt = number == kSysRtSigaction;
-        // The raw rt_sigaction struct follows the kernel: handler, flags,
-        // restorer, then the sigset whose size the caller passes last. The old
-        // ARM struct puts a 32-bit mask second and the flags third. sa_mask
-        // matters: a stop-the-world collector installs its suspend handler with
-        // every signal in it.
         const std::uint32_t set_size =
             rt ? std::min<std::uint32_t>(args[3], sizeof(std::uint64_t)) : 4;
         const std::uint32_t action_size = rt ? 12 + set_size : 4 * sizeof(std::uint32_t);
+        const GuestSignalAction previous = GetGuestSignalAction(static_cast<int>(signal));
         if (new_action != 0 && arena_.IsMapped(new_action, action_size)) {
             const std::uint32_t* words =
                 reinterpret_cast<const std::uint32_t*>(arena_.Ptr(new_action));
@@ -3384,8 +3616,19 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                                  rt ? words[2] : words[3], mask);
         }
         const std::uint32_t old_action = args[2];
-        if (old_action != 0 && arena_.IsMapped(old_action, sizeof(std::uint32_t))) {
-            std::memset(arena_.Ptr(old_action), 0, sizeof(std::uint32_t));
+        if (old_action != 0 && arena_.IsMapped(old_action, action_size)) {
+            std::uint32_t* const out = reinterpret_cast<std::uint32_t*>(arena_.Ptr(old_action));
+            if (rt) {
+                out[0] = previous.handler;
+                out[1] = previous.flags;
+                out[2] = previous.restorer;
+                std::memcpy(arena_.Ptr(old_action + 12), &previous.mask, set_size);
+            } else {
+                out[0] = previous.handler;
+                out[1] = static_cast<std::uint32_t>(previous.mask);
+                out[2] = previous.flags;
+                out[3] = previous.restorer;
+            }
         }
         return 0;
     }
@@ -3470,8 +3713,94 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return -EINTR;
     }
 
-    case kSysRtSigreturn:
-        return 0;
+    case kSysRtSigtimedwait: {
+        // Takes a signal of the set off the queue, blocked or not, without
+        // running its handler. The guest's C library runs the thread of a
+        // SIGEV_THREAD timer on it, and sigwait().
+        const std::uint32_t set = args[0];
+        const std::uint32_t info_out = args[1];
+        const std::uint32_t timeout = args[2];
+        const std::uint32_t size = std::min<std::uint32_t>(args[3], sizeof(std::uint64_t));
+        if (!arena_.IsMapped(set, size)) {
+            return -EFAULT;
+        }
+        std::uint64_t wanted = 0;
+        std::memcpy(&wanted, arena_.Ptr(set), size);
+        std::int64_t nanoseconds = -1;
+        if (timeout != 0) {
+            if (!arena_.IsMapped(timeout, sizeof(GuestTimespec))) {
+                return -EFAULT;
+            }
+            GuestTimespec guest{};
+            std::memcpy(&guest, arena_.Ptr(timeout), sizeof(guest));
+            if (guest.seconds < 0 || guest.nanoseconds < 0 || guest.nanoseconds >= 1000000000) {
+                return -EINVAL;
+            }
+            nanoseconds = guest.seconds * 1000000000LL + guest.nanoseconds;
+        }
+        A32Machine& waiter = CallingMachine(machine_);
+        const auto started = std::chrono::steady_clock::now();
+        for (;;) {
+            // The ticket first: a signal queued after the look at the queue
+            // moves it, and the wait below returns.
+            const std::uint32_t ticket = waiter.SignalTicket();
+            if (const GuestSignalInfo taken = waiter.TakePendingSignal(wanted);
+                taken.signal != 0) {
+                NoteGuestTimerSignal(taken);
+                const auto info = GuestSiginfo(taken);
+                if (info_out != 0 && !WriteGuest(info_out, info.data(), sizeof(info))) {
+                    return -EFAULT;
+                }
+                return static_cast<std::int32_t>(taken.signal);
+            }
+            if (waiter.HasPendingSignal()) {
+                waiter.RunSafePoint();
+                return -EINTR;
+            }
+            std::int64_t left = nanoseconds;
+            if (nanoseconds >= 0) {
+                left -= std::chrono::nanoseconds(std::chrono::steady_clock::now() - started)
+                            .count();
+            }
+            if ((nanoseconds >= 0 && left <= 0) || !waiter.WaitForSignal(ticket, left)) {
+                return -EAGAIN;
+            }
+        }
+    }
+
+    case kSysTimerCreate: {
+        const std::uint32_t event = args[1];
+        const std::uint32_t id_out = args[2];
+        if (!arena_.IsMapped(id_out, sizeof(std::uint32_t)) ||
+            (event != 0 && !arena_.IsMapped(event, sizeof(GuestSigevent)))) {
+            return -EFAULT;
+        }
+        GuestSigevent guest{};
+        if (event != 0) {
+            std::memcpy(&guest, arena_.Ptr(event), sizeof(guest));
+        }
+        std::uint32_t id = 0;
+        const std::int32_t result = CreateGuestTimer(static_cast<clockid_t>(args[0]),
+                                                     event != 0 ? &guest : nullptr, &id);
+        if (result == 0) {
+            std::memcpy(arena_.Ptr(id_out), &id, sizeof(id));
+        }
+        return result;
+    }
+
+    case kSysTimerGetoverrun:
+        return GetGuestTimerOverrun(args[0]);
+
+    case kSysTimerDelete:
+        return DeleteGuestTimer(args[0]);
+
+    case kSysRtSigreturn: {
+        std::uint32_t restored_r0 = 0;
+        if (!RestoreGuestSynchronousSignal(CallingMachine(machine_), &restored_r0)) {
+            return -EFAULT;
+        }
+        return static_cast<std::int32_t>(restored_r0);
+    }
 
     case kSysSigaltstack: {
         const std::uint32_t old_stack = args[1];
@@ -3721,12 +4050,14 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         const ssize_t result = number == kSysSend
                                    ? ::send(fd, arena_.Ptr(buffer), length, flags)
                                    : ::recv(fd, arena_.Ptr(buffer), length, flags);
+        const int error = result < 0 ? errno : 0;
+        NetTraceCall(fd, number == kSysSend, result, error);
         if (result > 0) {
             NetTraceBytes(fd, number == kSysSend, result);
             NetTraceFirstBytes(fd, number == kSysSend, arena_.Ptr(buffer),
                                static_cast<std::size_t>(result));
         }
-        return result < 0 ? -errno : static_cast<std::int32_t>(result);
+        return result < 0 ? -error : static_cast<std::int32_t>(result);
     }
 
     case kSysSendto:
@@ -3762,10 +4093,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             }
             const ssize_t result = ::sendto(fd, arena_.Ptr(buffer), length, flags,
                                             reinterpret_cast<const sockaddr*>(&peer), peer_length);
+            const int error = result < 0 ? errno : 0;
+            NetTraceCall(fd, true, result, error);
             if (result > 0) {
                 NetTraceBytes(fd, true, result);
             }
-            return result < 0 ? -errno : static_cast<std::int32_t>(result);
+            return result < 0 ? -error : static_cast<std::int32_t>(result);
         }
         const std::uint32_t length_address = args[5];
         socklen_t peer_capacity = 0;
@@ -3786,8 +4119,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             ::recvfrom(fd, arena_.Ptr(buffer), length, flags,
                        length_address != 0 ? reinterpret_cast<sockaddr*>(&peer) : nullptr,
                        length_address != 0 ? &peer_length : nullptr);
+        const int error = result < 0 ? errno : 0;
+        NetTraceCall(fd, false, result, error);
         if (result < 0) {
-            return -errno;
+            return -error;
         }
         if (result > 0) {
             NetTraceBytes(fd, false, result);
@@ -3859,8 +4194,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         host.msg_flags = 0;
 
         const ssize_t result = sending ? ::sendmsg(fd, &host, flags) : ::recvmsg(fd, &host, flags);
+        const int error = result < 0 ? errno : 0;
+        NetTraceCall(fd, sending, result, error);
         if (result < 0) {
-            return -errno;
+            return -error;
         }
         if (result > 0) {
             NetTraceBytes(fd, sending, result);
@@ -3942,10 +4279,13 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (signal < 0 || signal >= 65) {
             return -EINVAL;
         }
-        if (HasGuestSignalHandler(signal)) {
+        const bool handled = HasGuestSignalHandler(signal);
+        if (handled || GuestSignalBlocked(target, signal)) {
             // A conservative collector stops threads with exactly this call, so
             // a dropped signal is not a missing feature: it is a hang.
-            return SendGuestSignal(target, signal) ? 0 : -ESRCH;
+            GuestSignalInfo info{static_cast<std::uint32_t>(signal), SI_TKILL};
+            info.ends_process = !handled && DefaultActionEndsProcess(signal);
+            return SendGuestSignal(target, info) ? 0 : -ESRCH;
         }
         // No handler installed, so the default action decides. Linux ends the
         // process for every signal whose default is "terminate", and a guest
@@ -3959,72 +4299,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         if (!DefaultActionEndsProcess(signal)) {
             return 0;
         }
-        {
-            A32Machine& caller = CallingMachine(machine_);
-            ARMBAT_LOG_WARN("Armbat",
-                                "signal: guest raised %d at %s (tid=%u, process ends)", signal,
-                                armbat::DescribeGuestAddress(caller.Reg(15)).c_str(),
-                                static_cast<unsigned>(::gettid()));
-            // Which threads were involved: the platform keeps the names the
-            // guest set, and a runtime that kills itself is usually one named
-            // for its job (a collector, a message pump) talking to another.
-            char sender_name[16] = {};
-            ::prctl(PR_GET_NAME, sender_name, 0, 0, 0);
-            char target_name[32] = {};
-            char comm_path[64];
-            std::snprintf(comm_path, sizeof(comm_path), "/proc/self/task/%u/comm", target);
-            if (const int comm = ::open(comm_path, O_RDONLY); comm >= 0) {
-                const ssize_t got = ::read(comm, target_name, sizeof(target_name) - 1);
-                if (got > 0) {
-                    target_name[got - 1] = '\0';  // the file ends with a newline
-                }
-                ::close(comm);
-            }
-            ARMBAT_LOG_WARN("Armbat", "signal: from \"%s\" to \"%s\"", sender_name, target_name);
-            // The frames of an aborting thread are the only record of where it
-            // gave up: nothing else is logged between the fault and the exit.
-            const std::uint32_t sp = caller.Reg(13);
-            std::string frames;
-            for (std::uint32_t address : caller.GuestReturnAddresses(sp, 0x800)) {
-                frames += " " + armbat::DescribeGuestAddress(address);
-            }
-            ARMBAT_LOG_WARN("Armbat", "signal: frames:%s", frames.c_str());
-            // The walking above follows only words that look like calls, and
-            // Thumb code without frame pointers leaves several candidates. The
-            // raw words name every module the aborting thread walked through,
-            // which is what says who raised the signal.
-            std::string walked;
-            for (std::uint32_t offset = 0; offset < 0xC0; offset += 4) {
-                std::uint32_t word = 0;
-                if (!caller.ReadGuestWord(sp + offset, &word)) {
-                    break;
-                }
-                const std::string where = armbat::DescribeGuestAddress(word & ~1u);
-                if (where.empty() || where[0] == '0') {
-                    continue;
-                }
-                walked += " " + where;
-            }
-            ARMBAT_LOG_WARN("Armbat", "signal: words:%s", walked.c_str());
-            // The frame that failed its check is just above the abort frames, so
-            // dump enough of it to see what was written over the guard.
-            for (int row = 0; row < 24; ++row) {
-                std::uint32_t words[8];
-                bool ok = true;
-                for (int word = 0; word < 8 && ok; ++word) {
-                    ok = caller.ReadGuestWord(sp + static_cast<std::uint32_t>(row * 32 + word * 4),
-                                              &words[word]);
-                }
-                if (!ok) {
-                    break;
-                }
-                ARMBAT_LOG_WARN("Armbat",
-                                    "signal stack +%03x: %08x %08x %08x %08x %08x %08x %08x %08x",
-                                    row * 32, words[0], words[1], words[2], words[3], words[4],
-                                    words[5], words[6], words[7]);
-            }
-        }
-        EndProcess(0, signal);
+        EndOnSignal(CallingMachine(machine_), signal, target);
         t_halt_requested = true;
         return 0;
     }
@@ -4288,6 +4563,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // 40 -- the name comes first and the union starts at 16 on both.
         constexpr std::uint32_t kFionread = 0x541B;
         constexpr std::uint32_t kFionbio = 0x5421;
+        constexpr std::uint32_t kSiocgifconf = 0x8912;
         constexpr std::uint32_t kSiocgifaddr = 0x8915;
         constexpr std::uint32_t kSiocgifbrdaddr = 0x8919;
         constexpr std::uint32_t kSiocgifnetmask = 0x891B;
@@ -4324,6 +4600,37 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
                 return -errno;
             }
             std::memcpy(arena_.Ptr(argument), &value, sizeof(value));
+            return 0;
+        }
+        case kSiocgifconf: {
+            // struct ifconf: the size of the list in bytes, then the list. A
+            // caller without a list asks for the size it needs.
+            std::uint32_t conf[2] = {};
+            if (!arena_.IsMapped(argument, sizeof(conf))) {
+                return -EFAULT;
+            }
+            std::memcpy(conf, arena_.Ptr(argument), sizeof(conf));
+            std::array<ifreq, 64> interfaces{};
+            ifconf host{};
+            host.ifc_len = sizeof(interfaces);
+            host.ifc_req = interfaces.data();
+            if (::ioctl(fd, SIOCGIFCONF, &host) != 0) {
+                return -errno;
+            }
+            std::uint32_t count = static_cast<std::uint32_t>(host.ifc_len) / sizeof(ifreq);
+            if (const std::uint32_t list = conf[1]; list != 0) {
+                const int offered = std::max(static_cast<int>(conf[0]), 0);
+                count = std::min(count, static_cast<std::uint32_t>(offered) / kGuestIfreqSize);
+                if (count != 0 && !arena_.IsMapped(list, count * kGuestIfreqSize)) {
+                    return -EFAULT;
+                }
+                for (std::uint32_t index = 0; index < count; ++index) {
+                    std::memcpy(arena_.Ptr(list + index * kGuestIfreqSize), &interfaces[index],
+                                kGuestIfreqSize);
+                }
+            }
+            conf[0] = count * kGuestIfreqSize;
+            std::memcpy(arena_.Ptr(argument), conf, sizeof(conf[0]));
             return 0;
         }
         case kSiocgifaddr:
@@ -4826,6 +5133,34 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             // them on the next call. Answer with what it packed.
             NoteClampedRead("getdents64", fd, requested, length);
         }
+        // Host storage (emulated FUSE) rejects some characters that guest code
+        // legitimately uses in private data filenames. MapPath encodes those
+        // names; present the original names back when the guest lists the
+        // directory.
+        char* const entries = reinterpret_cast<char*>(arena_.Ptr(buffer));
+        const std::size_t total = static_cast<std::size_t>(result);
+        std::size_t offset = 0;
+        while (offset + 19 <= total) {
+            std::uint16_t reclen = 0;
+            std::memcpy(&reclen, entries + offset + 16, sizeof(reclen));
+            if (reclen < 20 || offset + reclen > total) {
+                break;
+            }
+            const std::size_t max_name = static_cast<std::size_t>(reclen) - 19;
+            const char* const raw_name = entries + offset + 19;
+            const void* const nul = std::memchr(raw_name, '\0', max_name);
+            const std::size_t raw_len =
+                nul != nullptr
+                    ? static_cast<std::size_t>(static_cast<const char*>(nul) - raw_name)
+                    : max_name;
+            const std::string decoded =
+                fuse_names::DecodeName(std::string_view(raw_name, raw_len));
+            if (decoded.size() + 1 <= max_name) {
+                std::memcpy(entries + offset + 19, decoded.data(), decoded.size());
+                entries[offset + 19 + decoded.size()] = '\0';
+            }
+            offset += reclen;
+        }
         return ClampSize(result);
     }
 
@@ -4882,6 +5217,8 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return fd < 0 ? -errno : fd;
     }
 
+    // The two take the same arguments, but for what the first one names.
+    case kSysTimerSettime:
     case kSysTimerfdSettime: {
         const int fd = static_cast<int>(args[0]);
         const int flags = static_cast<int>(args[1]);
@@ -4899,7 +5236,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         host.it_interval = ToHostTimespec(guest.interval);
         host.it_value = ToHostTimespec(guest.value);
         struct itimerspec previous{};
-        if (::timerfd_settime(fd, flags, &host, &previous) != 0) {
+        if (number == kSysTimerSettime) {
+            const std::int32_t result = SetGuestTimer(args[0], flags, host, &previous);
+            if (result != 0) {
+                return result;
+            }
+        } else if (::timerfd_settime(fd, flags, &host, &previous) != 0) {
             return -errno;
         }
         if (old_value != 0) {
@@ -4910,6 +5252,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         return 0;
     }
 
+    case kSysTimerGettime:
     case kSysTimerfdGettime: {
         const int fd = static_cast<int>(args[0]);
         const std::uint32_t buffer = args[1];
@@ -4917,7 +5260,12 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
             return -EFAULT;
         }
         struct itimerspec host{};
-        if (::timerfd_gettime(fd, &host) != 0) {
+        if (number == kSysTimerGettime) {
+            const std::int32_t result = GetGuestTimer(args[0], &host);
+            if (result != 0) {
+                return result;
+            }
+        } else if (::timerfd_gettime(fd, &host) != 0) {
             return -errno;
         }
         const GuestItimerspec guest{FromHostTimespec(host.it_interval),
@@ -4966,6 +5314,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         start.regs[0] = 0;  // the child of clone() sees a return value of zero
         start.regs[13] = child_stack;
         start.clear_tid = (flags & kCloneChildCleartid) != 0 ? child_tid : 0;
+        start.blocked_signals = CallingMachine(machine_).BlockedSignals();
         start.thumb = CallingMachine(machine_).Thumb();
         const std::uint32_t tid = thread_spawner_(start);
         if (tid == 0) {
@@ -4999,6 +5348,7 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         start.entry = caller.Reg(15);
         start.sp = caller.Reg(13);
         start.tls = caller.TlsBase();
+        start.blocked_signals = caller.BlockedSignals();
         start.thumb = caller.Thumb();
         start.regs[0] = 0;
         start.token = state;
@@ -5128,6 +5478,10 @@ std::int32_t GuestKernel::Dispatch(std::uint32_t number, const std::uint32_t* ar
         // the container, not by the kernel.
         ARMBAT_LOG_INFO("Armbat", "exit group: tid=%u code=%u frames:%s",
                             static_cast<unsigned>(::gettid()), args[0], frames.c_str());
+        const std::string paths = RecentPaths();
+        if (!paths.empty()) {
+            ARMBAT_LOG_INFO("Armbat", "exit group paths:%s", paths.c_str());
+        }
         EndProcess(static_cast<int>(args[0]), 0);
         t_halt_requested = true;
         return 0;

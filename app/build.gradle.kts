@@ -20,7 +20,7 @@ val fdroidBuild = (project.findProperty("armbatFdroid") as String?) == "true"
 
 android {
     namespace = "dev.armbat"
-    compileSdk = 36
+    compileSdk = 37
     buildToolsVersion = "36.0.0"
     ndkVersion = "29.0.13113456"
 
@@ -33,8 +33,8 @@ android {
         applicationId = "dev.armbat"
         minSdk = 31
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.2.1"
+        versionCode = 10
+        versionName = "0.3.0"
         ndk {
             abiFilters += "arm64-v8a"
         }
@@ -54,7 +54,6 @@ android {
                 arguments += listOf(
                     "-DANDROID_STL=c++_static",
                     "-DANDROID_ARM_NEON=ON",
-                    "-DARMBAT_GUEST_RUNTIME_BIONIC=ON",
                     // The runtime reports the APK version in its log; Gradle owns
                     // the number so there is no second copy to drift.
                     "-DARMBAT_VERSION_NAME=$versionName",
@@ -90,6 +89,11 @@ android {
         // The update channel and the commit a nightly was built from reach the
         // application through BuildConfig.
         buildConfig = true
+    }
+
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+        unitTests.isIncludeAndroidResources = true
     }
 
     // The container's android.app.NativeActivity is compiled and dexed on its own
@@ -151,10 +155,10 @@ androidComponents {
     }
 }
 
-// The guest's window manager inherits from the platform's WindowManagerImpl so
-// that the framework can still cast it in Window.setWindowManager. That class is
-// public at runtime but hidden from android.jar, so its declaration is compiled
-// here for the compiler only and never packaged into the APK.
+// Hidden platform classes used through reflection or type references are
+// compiled here for the compiler only and never packaged into the APK. The
+// guest's window manager is a real platform WindowManagerImpl created through
+// reflection, so no stub of it is needed here.
 val compileHiddenPlatformStubs = tasks.register<JavaCompile>("compileHiddenPlatformStubs") {
     source = fileTree("stubs") { include("**/*.java") }
     classpath = files(androidComponents.sdkComponents.bootClasspath)
@@ -181,7 +185,16 @@ dependencies {
     // see GuestDex for why a byte patch is not enough.
     implementation("com.android.tools.smali:smali-dexlib2:3.0.3")
     implementation("com.google.guava:guava:32.0.1-android")
+    // The container reads non-SDK framework members on the guest's behalf and
+    // hosts guest dex that reflects on them too. A release process is not
+    // debuggable (anti-cheat kills debuggable processes), so the hidden API
+    // policy has to be lifted from inside the process instead.
+    implementation("org.lsposed.hiddenapibypass:hiddenapibypass:6.2")
+    implementation("androidx.work:work-runtime-ktx:2.12.0")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.18.1")
+    testImplementation("androidx.test.ext:junit:1.3.0")
 }
 
 // platform/src is compiled against android.jar and dexed separately: the guest

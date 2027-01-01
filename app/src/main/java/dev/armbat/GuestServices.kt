@@ -42,9 +42,13 @@ class GuestServices(
     private val packageName: String,
     private val application: () -> Application?,
 ) {
-    private class Instance(val name: String, val service: Service, val binder: IBinder?) {
+    private class Instance(val name: String, val service: Service) {
         /** Started once and not stopped yet: a bind alone does not keep it alive. */
         var started = false
+
+        var binder: IBinder? = null
+
+        var bindCalled = false
 
         val connections: MutableSet<ServiceConnection> = LinkedHashSet()
     }
@@ -63,11 +67,14 @@ class GuestServices(
      * class to instantiate, and the platform would have resolved it through the
      * package manager, which does not list an archive.
      */
-    fun handles(intent: Intent): Boolean = intent.component?.packageName == packageName
+    private fun componentOf(intent: Intent): ComponentName? =
+        ArchiveComponents.matched(intent).component
+
+    fun handles(intent: Intent): Boolean = componentOf(intent)?.packageName == packageName
 
     /** Answers a bind, or false when the guest has no such service. */
     fun bind(intent: Intent, connection: ServiceConnection, flags: Int): Boolean {
-        val name = intent.component?.className ?: return false
+        val name = componentOf(intent)?.className ?: return false
         if (!isService(name)) {
             return false
         }
@@ -81,7 +88,7 @@ class GuestServices(
             if (!added) {
                 return@post
             }
-            val binder = instance.binder ?: return@post
+            val binder = ensureBinder(instance) ?: return@post
             runCatching {
                 connection.onServiceConnected(ComponentName(packageName, name), binder)
             }.onFailure {
@@ -93,7 +100,8 @@ class GuestServices(
 
     /** Answers a start, or null when the guest has no such service. */
     fun start(intent: Intent): ComponentName? {
-        val name = intent.component?.className ?: return null
+        val component = componentOf(intent) ?: return null
+        val name = component.className
         if (!isService(name)) {
             return null
         }
@@ -101,7 +109,8 @@ class GuestServices(
         main.post {
             val instance = obtain(name) ?: return@post
             instance.started = true
-            runCatching { instance.service.onStartCommand(Intent(intent), 0, startId) }
+            val delivered = Intent(intent).setComponent(component)
+            runCatching { instance.service.onStartCommand(delivered, 0, startId) }
                 .onFailure {
                     ArmbatLog.e(TAG, "guest service $name did not start", it)
                     end(instance)
@@ -111,7 +120,7 @@ class GuestServices(
     }
 
     fun stop(intent: Intent): Boolean {
-        val name = intent.component?.className ?: return false
+        val name = componentOf(intent)?.className ?: return false
         val instance = synchronized(lock) { instances[name] } ?: return false
         main.post { end(instance) }
         return true
@@ -128,15 +137,19 @@ class GuestServices(
         val name = synchronized(lock) { bindings.remove(connection) } ?: return false
         main.post {
             val instance = synchronized(lock) { instances[name] } ?: return@post
-            synchronized(lock) { instance.connections.remove(connection) }
+            val remaining = synchronized(lock) {
+                instance.connections.remove(connection)
+                instance.connections.size
+            }
+            if (remaining != 0) {
+                return@post
+            }
             runCatching {
                 instance.service.onUnbind(Intent().setClassName(packageName, name))
             }.onFailure {
                 ArmbatLog.e(TAG, "guest service $name not unbound", it)
             }
-            val idle = synchronized(lock) {
-                instance.connections.isEmpty() && !instance.started
-            }
+            val idle = synchronized(lock) { !instance.started }
             if (idle) {
                 end(instance)
             }
@@ -152,14 +165,7 @@ class GuestServices(
         }
     }
 
-    /**
-     * The hosted instance, created on first use.
-     *
-     * onBind is answered here rather than per bind: a platform service answers
-     * it once per connection but returns the same binder, and the caller has
-     * to receive the binder in the same main-loop turn the connection is
-     * published in.
-     */
+    /** The hosted instance, created on first use. */
     private fun obtain(name: String): Instance? {
         synchronized(lock) { instances[name] }?.let { return it }
         if (!isService(name)) {
@@ -175,20 +181,44 @@ class GuestServices(
             remember(name, false)
             return null
         }
-        val binder = runCatching {
+        runCatching {
             attach(service, name)
             service.onCreate()
-            service.onBind(Intent().setClassName(packageName, name))
-        }.getOrElse {
+        }.onFailure {
             ArmbatLog.e(TAG, "guest service $name failed", it)
             remember(name, false)
             runCatching { service.onDestroy() }
             return null
         }
         ArmbatLog.i(TAG, "guest service: $packageName/$name")
-        val instance = Instance(name, service, binder)
+        val instance = Instance(name, service)
         synchronized(lock) { instances[name] = instance }
         return instance
+    }
+
+    /** A started service never binds; onBind runs only when a caller binds it. */
+    private fun ensureBinder(instance: Instance): IBinder? {
+        val already = synchronized(lock) {
+            if (instance.bindCalled) {
+                true
+            } else {
+                instance.bindCalled = true
+                false
+            }
+        }
+        if (already) {
+            return instance.binder
+        }
+        return runCatching {
+            instance.service.onBind(Intent().setClassName(packageName, instance.name))
+        }.onSuccess { binder ->
+            synchronized(lock) { instance.binder = binder }
+        }.getOrElse {
+            ArmbatLog.e(TAG, "guest service ${instance.name} failed", it)
+            remember(instance.name, false)
+            end(instance)
+            null
+        }
     }
 
     private fun end(instance: Instance) {

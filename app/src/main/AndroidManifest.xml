@@ -17,6 +17,7 @@
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.HIGH_SAMPLING_RATE_SENSORS" />
     <uses-permission android:name="android.permission.BLUETOOTH" />
@@ -66,6 +67,7 @@
     -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!--
         The container updates itself from its own releases. The platform still
@@ -80,6 +82,7 @@
 
     <application
         android:name=".ArmbatApp"
+        android:appCategory="game"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
@@ -88,6 +91,10 @@
         android:supportsRtl="true"
         android:networkSecurityConfig="@xml/network_security_config"
         android:theme="@style/Theme.Armbat">
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
         <!--
             android:debuggable is deliberately absent: the platform sets it for
             the debug build type, and a release build must not carry it. The
@@ -102,6 +109,12 @@
             letting old guests die on ClassNotFoundException.
         -->
         <uses-library android:name="org.apache.http.legacy" android:required="false" />
+
+        <!--
+            The platform adds this one to every application that targets API 29
+            or lower. It holds junit.framework, which the Burstly ad SDK uses.
+        -->
+        <uses-library android:name="android.test.base" android:required="false" />
 
         <!--
             A guest reads its manifest meta-data through the container's
@@ -131,7 +144,7 @@
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTop"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|grammaticalGender|fontScale|fontWeightAdjustment|assetsPaths"
             android:theme="@style/Theme.Armbat">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -141,8 +154,10 @@
             <!--
                 An archive tapped in a file manager opens here instead of a
                 package installer: the container cannot install a 32-bit APK,
-                it adds it to its own library. The sender grants read access to
-                the content URI for the duration of this activity.
+                it adds it to its own library. A ZIP opens the cache placement
+                panel directly, the same one the dock's data import uses. The
+                sender grants read access to the content URI for the duration
+                of this activity.
 
                 Two actions arrive here in practice: VIEW from "Open" and the
                 deprecated INSTALL_PACKAGE, which file managers still send for
@@ -153,6 +168,13 @@
                 <action android:name="android.intent.action.INSTALL_PACKAGE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/vnd.android.package-archive" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="application/zip" />
+                <data android:mimeType="application/x-zip-compressed" />
+                <data android:mimeType="application/x-zip" />
             </intent-filter>
         </activity>
 
@@ -181,7 +203,7 @@
             android:launchMode="singleTask"
             android:taskAffinity="${applicationId}.guest"
             android:process=":guest"
-            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|orientation|screenLayout|uiMode|screenSize|smallestScreenSize|density|layoutDirection|colorMode|grammaticalGender|fontScale|fontWeightAdjustment|assetsPaths"
             android:theme="@style/Theme.Armbat.Guest" />
 
         <!--

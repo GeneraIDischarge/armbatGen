@@ -14,8 +14,10 @@
 #include "armbat/log.h"
 
 #include "guest_boot.h"
+#include "guest_compat.h"
 #include "guest_net.h"
 #include "guest_props.h"
+#include "guest_stdio.h"
 #include "shim_libandroid.h"
 #include "shim_libart.h"
 #include "shim_libdvm.h"
@@ -27,12 +29,16 @@
 #include "shim_liblog.h"
 #include "shim_libopensles.h"
 #include "shim_libtsec_wrapper.h"
+#include "shim_libutils.h"
 #include "sysroot_libc.h"
+#include "sysroot_libcrypto.h"
 #include "sysroot_libcxx.h"
 #include "sysroot_libcutils.h"
 #include "sysroot_libdl.h"
 #include "sysroot_libm.h"
 #include "sysroot_linker.h"
+#include "sysroot_libssl.h"
+#include "sysroot_libsonivox.h"
 #include "sysroot_libstdcpp.h"
 #include "sysroot_libz.h"
 
@@ -67,6 +73,15 @@ const Image kImages[] = {
      sysroot_libcxx::kLibcxxSize},
     {"libcutils.so", "/system/lib/libcutils.so", sysroot_libcutils::kLibcutilsImage,
      sysroot_libcutils::kLibcutilsSize},
+    {"libsonivox.so", "/system/lib/libsonivox.so", sysroot_libsonivox::kLibsonivoxImage,
+     sysroot_libsonivox::kLibsonivoxSize},
+    // Never part of the NDK, but older games link against the platform's copy
+    // (ZombieSmash, E. Warriors 2). Android 5.1's OpenSSL: the BoringSSL of
+    // later releases lacks functions they import.
+    {"libcrypto.so", "/system/lib/libcrypto.so", sysroot_libcrypto::kLibcryptoImage,
+     sysroot_libcrypto::kLibcryptoSize},
+    {"libssl.so", "/system/lib/libssl.so", sysroot_libssl::kLibsslImage,
+     sysroot_libssl::kLibsslSize},
     {"libEGL.so", "/system/lib/libEGL.so", shims::kEglImage, shims::kEglSize},
     {"libGLESv1_CM.so", "/system/lib/libGLESv1_CM.so", shims::kGlesv1Image, shims::kGlesv1Size},
     {"libGLESv2.so", "/system/lib/libGLESv2.so", shims::kGlesv2Image, shims::kGlesv2Size},
@@ -89,6 +104,7 @@ const Image kImages[] = {
     // never loads and every Java_* export it carries stays unregistered.
     {"libtsec_wrapper.so", "/system/lib/libtsec_wrapper.so", shims::kTsecImage,
      shims::kTsecSize},
+    {"libutils.so", "/system/lib/libutils.so", shims::kUtilsImage, shims::kUtilsSize},
     // Not part of the platform image: the container's answer to a name lookup,
     // mapped before the application so its getaddrinfo() is the one that wins.
     {"libarmbat_net.so", "/system/lib/libarmbat_net.so", guest_net::kNetImage,
@@ -97,6 +113,13 @@ const Image kImages[] = {
     // container, so __system_property_get() answers from the guest profile.
     {"libarmbat_props.so", "/system/lib/libarmbat_props.so", guest_props::kPropsImage,
      guest_props::kPropsSize},
+    // Old bionic stdio statically linked into an application looks for its
+    // 32-bit seek callback in __sFILE+0x28, which current libc's fopen leaves
+    // empty. The shim wraps stream creation and fills that legacy slot.
+    {"libarmbat_stdio.so", "/system/lib/libarmbat_stdio.so", guest_stdio::kStdioImage,
+     guest_stdio::kStdioSize},
+    {"libarmbat_compat.so", "/system/lib/libarmbat_compat.so", guest_compat::kCompatImage,
+     guest_compat::kCompatSize},
 };
 
 bool FileSize(const std::string& path, std::uint32_t* size) {

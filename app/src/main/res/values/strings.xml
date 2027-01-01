@@ -8,14 +8,37 @@
 
     <string name="settings">Settings</string>
     <string name="section_general">GENERAL</string>
+    <string name="section_personalization">PERSONALIZATION</string>
     <string name="section_display">DISPLAY</string>
+    <string name="section_services">SERVICES</string>
+    <string name="section_experimental">EXPERIMENTAL</string>
+    <string name="section_debug">DEBUG</string>
     <string name="section_app">THIS APP</string>
+    <string name="section_launch">LAUNCH</string>
     <string name="section_updates">UPDATES</string>
     <string name="section_about">ABOUT</string>
     <string name="language">Language</string>
     <string name="language_system">System default</string>
     <string name="apps">Apps</string>
     <string name="about">About</string>
+    <string name="theme">Theme</string>
+    <string name="wallpaper">Wallpaper</string>
+    <string name="theme_original">Armbat Original</string>
+    <string name="theme_original_summary">The original Armbat look</string>
+    <string name="theme_kitkat">Android 4.4 KitKat</string>
+    <string name="theme_kitkat_summary">Stock Holo on Android 4.4</string>
+    <string name="wallpaper_picker_title">Wallpapers</string>
+    <string name="wallpaper_armbat">Armbat</string>
+    <string name="wallpaper_kitkat">KitKat</string>
+    <string name="wallpaper_custom">Custom image</string>
+    <string name="wallpaper_set">SET WALLPAPER</string>
+    <string name="wallpaper_pick_image">Pick image</string>
+    <string name="touch_sound">Touch sound</string>
+    <string name="touch_sound_off">Off</string>
+    <string name="touch_sound_kitkat" translatable="false">Android 4.4</string>
+    <string name="touch_sound_bubble">Bubble</string>
+    <string name="touch_sound_custom">Your own file</string>
+    <string name="touch_sound_unusable">This file can\'t be used. Choose a short sound of up to 1 MB.</string>
     <string name="version_label">Version</string>
     <string name="about_description">Runs 32-bit ARM applications on 64-bit Android.</string>
     <string name="section_links">LINKS</string>
@@ -23,8 +46,10 @@
     <string name="link_website">Website</string>
     <string name="link_github">GitHub</string>
     <string name="link_discord">Discord</string>
-    <string name="link_sponsor">Sponsor</string>
-    <string name="about_license">Open source · Apache-2.0</string>
+    <string name="link_monthly">Monthly subscription</string>
+    <string name="link_donation">One-time donation</string>
+    <string name="link_crypto">Crypto</string>
+    <string name="about_license">Open source · GPL-3.0</string>
     <string name="cancel">CANCEL</string>
 
     <string name="launch">LAUNCH</string>
@@ -80,6 +105,9 @@
     <string name="log_level_debug">Detailed</string>
     <string name="log_level_trace">Everything</string>
 
+    <string name="gl_frame">glFrame diagnostics</string>
+    <string name="gl_frame_summary">Debug only. May affect performance.</string>
+
     <string name="widescreen">Widescreen</string>
     <string name="widescreen_on">On - fills the whole screen</string>
     <string name="widescreen_off">Off - keeps the screen the app was made for</string>
@@ -88,6 +116,8 @@
     <string name="own_window_on">On - the app runs in its own task; closing it returns to the library</string>
     <string name="own_window_off">Off - apps open inside the launcher</string>
     <string name="error_app_running">An app is already running. Close it first.</string>
+    <string name="error_microg_install">Install microG in Armbat settings to run this app.</string>
+    <string name="error_microg_enable">Enable microG in Armbat settings to run this app.</string>
     <string name="tap_to_close">Tap to close</string>
 
     <string name="screen_size">Screen size</string>
@@ -99,6 +129,24 @@
     <string name="image_effect_sharpen">Sharpen</string>
     <string name="image_effect_off">Off</string>
     <string name="image_effect_smaa">SMAA</string>
+    <string name="image_effect_xbrz">xBRZ</string>
+    <string name="overlay_sections">Overlay sections</string>
+    <string name="overlay_sections_count">%1$d of %2$d shown</string>
+    <string name="overlay_section_label">VISIBLE SECTIONS</string>
+    <string name="overlay_fps">FPS and averages</string>
+    <string name="overlay_fps_summary">FPS, average FPS and 1% low</string>
+    <string name="overlay_frame_time">Frame time and graph</string>
+    <string name="overlay_frame_time_summary">Frame time, target and frametime graph</string>
+    <string name="overlay_cpu">CPU usage</string>
+    <string name="overlay_cpu_summary">Process and system CPU load</string>
+    <string name="overlay_ram">Memory</string>
+    <string name="overlay_ram_summary">Process memory and available RAM</string>
+    <string name="overlay_gpu">GPU</string>
+    <string name="overlay_gpu_summary">Load and frequency where available</string>
+    <string name="overlay_battery">Battery</string>
+    <string name="overlay_battery_summary">Charge and temperature</string>
+    <string name="overlay_display">Display</string>
+    <string name="overlay_display_summary">Resolution and refresh rate</string>
     <string name="gl_api_unknown">unknown</string>
     <string name="gl_api_es1">1.x</string>
     <string name="gl_api_es2">2.0</string>
@@ -106,6 +154,8 @@
     <string name="gl_api_mixed">1.x and 2.0</string>
     <string name="gl_api_archive">%1$s (from the APK)</string>
     <string name="display_inherit">Global - %1$s</string>
+    <string name="reset_overrides">Reset overrides</string>
+    <string name="reset_overrides_summary">Return screen and window changes to the global settings</string>
 
     <string name="updates">Updates</string>
     <string name="update_check_now">Check for updates</string>
@@ -131,9 +181,6 @@
     <string name="network">Network</string>
     <string name="network_on">Internet</string>
     <string name="network_off">Offline</string>
-    <string name="services_framework" translatable="false">Google Services Framework</string>
-    <string name="services_framework_hidden">Hidden</string>
-    <string name="services_framework_shown">Shown</string>
     <string name="silence_hint">One entry per line. Empty means off.</string>
     <string name="silence_save">SAVE</string>
     <string name="silence_reset">RESET</string>
@@ -164,4 +211,42 @@
     <string name="delete_confirm_detail">%1$s is removed from the library. Its data and saves stay on the device.</string>
     <string name="shortcut_title">Home screen shortcut</string>
     <string name="shortcut_unsupported">The system launcher does not support pinned shortcuts.</string>
+
+    <string name="microg_row_title" translatable="false">microG</string>
+    <string name="microg_row_installed">Installed · optional</string>
+    <string name="microg_row_disabled">Installed · disabled</string>
+    <string name="microg_row_absent">Not downloaded</string>
+    <string name="microg_row_mismatch">Version %1$s · recommended %2$s</string>
+    <string name="microg_title">Google Play services (microG)</string>
+    <string name="microg_summary">Optional real microG GmsCore and FakeStore, downloaded only when you ask. Games can then see Google Play services and the Play Store, including the Play Games service.</string>
+    <string name="microg_source_label">Source</string>
+    <string name="microg_source_private">Private container storage</string>
+    <string name="microg_source_device">Installed on this Android device</string>
+    <string name="microg_version_label">Version</string>
+    <string name="microg_size_label">Size</string>
+    <string name="microg_size_value">about %1$s (GmsCore + FakeStore)</string>
+    <string name="microg_installed_date_label">Installed on</string>
+    <string name="microg_installation_label">Installation</string>
+    <string name="microg_components_label">Components</string>
+    <string name="microg_component_present">Installed</string>
+    <string name="microg_component_absent">Not present</string>
+    <string name="microg_gmscore_role">Core microG implementation of Google Play services, including Play Games.</string>
+    <string name="microg_fakestore_role">Play Store replacement that apps recognize as the store.</string>
+    <string name="microg_warning">The GmsCore and FakeStore APKs come from the official microG GitHub release. Armbat verifies their pinned SHA-256 hashes before using them.</string>
+    <string name="microg_footer">microG is an open-source alternative implementation of Android services. GmsCore and FakeStore are separate applications under the Apache License 2.0; Armbat downloads and hosts them only after you confirm.</string>
+    <string name="microg_recommended_ok">Matches the recommended release.</string>
+    <string name="microg_recommended_diff">Installed version differs from the recommended %1$s.</string>
+    <string name="microg_install">Install</string>
+    <string name="microg_install_recommended">Install recommended</string>
+    <string name="microg_downloading">Downloading… %1$d%%</string>
+    <string name="microg_failed">Download failed: %1$s</string>
+    <string name="microg_download">Download</string>
+    <string name="microg_retry">Retry download</string>
+    <string name="microg_delete">Delete microG</string>
+    <string name="microg_deleting">Deleting…</string>
+    <string name="microg_delete_title">Delete microG?</string>
+    <string name="microg_delete_text">The downloaded GmsCore and FakeStore APKs and their container data will be removed. Guest apps will stop seeing Google Play services and the Play Store.</string>
+    <string name="microg_consent_title">Download microG?</string>
+    <string name="microg_consent_text">Armbat will download about %1$s of GmsCore and FakeStore (release %2$s) from github.com/microg/GmsCore over HTTPS, verify their pinned SHA-256 hashes, and store them privately in the container. Both are open-source under Apache License 2.0.</string>
+    <string name="download_channel_name">Downloads</string>
 </resources>

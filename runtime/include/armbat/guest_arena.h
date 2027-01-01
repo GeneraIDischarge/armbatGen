@@ -4,12 +4,29 @@
 #include <cstdint>
 #include <memory>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
 #include <utility>
 #include <vector>
 
 namespace armbat {
+
+// Reader-writer lock with a single atomic fast path for the common reader.
+class ArenaRwLock {
+public:
+    void lock();
+    void unlock();
+    void lock_shared();
+    void unlock_shared();
+
+private:
+    static constexpr std::uint64_t kWriter = 1ull << 63;
+    std::atomic<std::uint64_t> state_{0};
+    std::mutex writer_mutex_;
+    std::mutex wait_mutex_;
+    std::condition_variable idle_;
+};
 
 // Flat guest address space: guest address is a 32-bit offset into the arena, so
 // host_pointer = Base() + guest_address and no pointer translation is needed.
@@ -21,6 +38,9 @@ namespace armbat {
 class GuestArena {
 public:
     static constexpr std::uint64_t kDefaultSize = 4ull << 30;
+    // Direct-buffer mirrors use this range; other mappings cannot take it.
+    static constexpr std::uint32_t kMirrorBase = 0xD0000000;
+    static constexpr std::uint32_t kMirrorEnd = 0xFFF00000;
 
     explicit GuestArena(std::uint64_t size = kDefaultSize);
     ~GuestArena();
@@ -31,11 +51,44 @@ public:
     bool Ok() const { return base_ != nullptr; }
     const char* Error() const { return error_; }
 
+    // Keeps the range tables locked while a host call reads or writes guest memory.
+    class ReadLease {
+    public:
+        ReadLease() = default;
+        ~ReadLease();
+        ReadLease(ReadLease&& other) noexcept;
+        ReadLease& operator=(ReadLease&& other) noexcept;
+        ReadLease(const ReadLease&) = delete;
+        ReadLease& operator=(const ReadLease&) = delete;
+
+        bool ok() const { return ok_; }
+        std::byte* data() const { return data_; }
+
+    private:
+        friend class GuestArena;
+        void Release();
+        GuestArena* arena_ = nullptr;
+        std::byte* data_ = nullptr;
+        bool ok_ = false;
+        bool active_ = false;
+    };
+
+    // Locks the arena and validates [address, address+length) before use.
+    ReadLease Lease(std::uint32_t address, std::uint64_t length);
+    // Locks the arena and validates a NUL-terminated string in guest memory.
+    ReadLease LeaseString(std::uint32_t address, std::uint64_t max_length = 64ull << 20);
+    // Locks the arena without validating a range, for callers that check several ranges.
+    ReadLease LockForRead();
+
     std::byte* Base() const { return base_; }
     std::uint64_t Size() const { return size_; }
 
     // Commits [addr, addr+len) as readable and writable.
     bool Map(std::uint32_t addr, std::uint64_t len);
+
+    // Reserves a range no other mapping may use; only MapReserved commits it.
+    bool Reserve(std::uint32_t addr, std::uint64_t len);
+    bool MapReserved(std::uint32_t addr, std::uint64_t len);
 
     // Applies the protection the guest asked for to a range it has mapped.
     //
@@ -58,6 +111,27 @@ public:
     // walk: the run of writable pages a heap buffer sits in can be megabytes
     // long, and a request for a few kilobytes must not pay for all of it.
     std::uint64_t AccessibleEnd(std::uint32_t addr, std::uint64_t limit = 0) const;
+
+    // Whether the guest may store to the range. IsMapped() answers "does this
+    // address belong to the guest", not "may it be written": a page the guest
+    // protected read-only is mapped, but the host has it PROT_READ, so a store
+    // through the JIT's slow path would raise SIGSEGV in the host instead of a
+    // guest fault.
+    bool IsWritable(std::uint32_t addr, std::uint64_t len = 1) const {
+        const std::uint64_t start = addr;
+        const std::uint64_t end = static_cast<std::uint64_t>(addr) + len;
+        if (len == 0 || end > size_ || pages_ == nullptr) {
+            return false;
+        }
+        const std::uint64_t first = start >> page_shift_;
+        const std::uint64_t last = (end - 1) >> page_shift_;
+        for (std::uint64_t index = first; index <= last; ++index) {
+            if (pages_[index].load(std::memory_order_acquire) != kPageReadWrite) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     // Whether the guest has mapped the range, whatever protection it put on it.
     // mprotect validates against this: a page the guest itself made inaccessible
@@ -91,27 +165,8 @@ public:
         return true;
     }
 
-    // True when any page of the range is mapped. Asking IsMapped() once per
-    // page cost a call and a bounds check per 4 KiB, which a guest's large
-    // mmap pays for every time it probes a range before taking it.
-    bool AnyMapped(std::uint32_t addr, std::uint64_t len) const {
-        const std::uint64_t start = addr;
-        const std::uint64_t end = static_cast<std::uint64_t>(addr) + len;
-        if (len == 0 || end > size_ || pages_ == nullptr) {
-            return false;
-        }
-        const std::uint64_t first = start >> page_shift_;
-        const std::uint64_t last = (end - 1) >> page_shift_;
-        for (std::uint64_t index = first; index <= last; ++index) {
-            const std::uint8_t state = pages_[index].load(std::memory_order_acquire);
-            // Same answer IsMapped() gives for one page: a guard page is
-            // refused to the guest, so it is not a mapping either.
-            if (state != kPageFree && state != kPageGuard) {
-                return true;
-            }
-        }
-        return false;
-    }
+    // True when any page of the range is mapped or reserved by the container.
+    bool AnyMapped(std::uint32_t addr, std::uint64_t len) const;
 
     // End of the contiguous mapped range that contains `addr`, or 0 when the
     // address is not mapped. String scans use this to validate a whole run of
@@ -122,7 +177,14 @@ public:
     const std::byte* Ptr(std::uint32_t addr) const { return base_ + addr; }
 
 private:
+    friend class ReadLease;
+    void AcquireReadLock() const;
+    void ReleaseReadLock() const;
     void Normalize();
+    static void NormalizeRanges(
+        std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
+    bool ReservedOverlapLocked(std::uint64_t start, std::uint64_t end) const;
+    bool MapRange(std::uint32_t addr, std::uint64_t len, bool reserved);
 
     // `pages_` is one byte per guest page, and the value is the answer a guest
     // access gets. A page the guest protected still belongs to it (mprotect has
@@ -146,8 +208,9 @@ private:
     std::unique_ptr<std::atomic<std::uint8_t>[]> pages_;
     // Guest threads map and query ranges concurrently: mmap from one thread while
     // another faults into the callbacks. Readers are the common case.
-    mutable std::shared_mutex ranges_mutex_;
+    mutable ArenaRwLock ranges_mutex_;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> mapped_;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reserved_;
 };
 
 }  // namespace armbat

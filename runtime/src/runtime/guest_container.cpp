@@ -1,5 +1,6 @@
 #include "armbat/guest_container.h"
 
+#include <charconv>
 #include <chrono>
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,7 @@
 #include "armbat/kernel_helpers.h"
 #include <dynarmic/interface/exclusive_monitor.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <array>
@@ -44,11 +46,10 @@
 #include "armbat/guest_sysroot.h"
 #include "armbat/handles.h"
 #include "armbat/guest_kernel.h"
-#include "armbat/guest_libc.h"
 #include "armbat/guest_modules.h"
+#include "armbat/guest_paths.h"
 #include "armbat/guest_pthread.h"
 #include "armbat/guest_signal.h"
-#include "armbat/guest_stdio.h"
 #include "armbat/crash_handler.h"
 #include "armbat/debug_server.h"
 #include "armbat/hle.h"
@@ -72,6 +73,10 @@ constexpr std::uint32_t kStubAddr = 0x00e00000;
 constexpr std::uint32_t kDataAddr = 0x00500000;
 constexpr std::uint32_t kMainStackAddr = 0x00800000;
 constexpr std::uint32_t kMainStackSize = 0x00040000;
+// Native maps readers expect the APK in /proc/self/maps; one read-only page
+// keeps that entry truthful without copying the whole archive at boot.
+constexpr std::uint32_t kApkMapAddr = 0x00a00000;
+constexpr std::uint32_t kApkMapSize = 0x00001000;
 constexpr std::uint32_t kHeapBase = 0x02000000;
 constexpr std::uint32_t kHeapSize = 0x04000000;      // 64 MiB
 constexpr std::uint32_t kDlopenBase = 0x06000000;    // images grow upward
@@ -84,15 +89,9 @@ constexpr std::uint32_t kMmapBase = 0x20000000;
 constexpr std::uint32_t kMmapEnd = 0xC0000000;
 constexpr std::uint32_t kBrkBase = 0xC0000000;       // 256 MiB of brk
 constexpr std::uint32_t kBrkEnd = 0xD0000000;
-constexpr std::uint32_t kThreadStackBase = 0xD0000000;
-constexpr std::uint32_t kThreadStackSize = 1u << 20;  // bionic's default
-constexpr std::uint32_t kThreadStackCount = 64;
 
 constexpr std::uint32_t kHaltInstruction = 0xEFFFFFFFu;
 constexpr std::uint64_t kUnlimitedTicks = 1ull << 60;
-// Initializers run with a budget: a library that spins in its constructor must
-// return control instead of freezing the caller.
-constexpr std::uint64_t kInitializerTicks = 4'000'000'000ull;
 
 // The contexts the guest lends to platform threads. They live in guest memory
 // because the lenders write them, and the container reads them through the same
@@ -138,6 +137,13 @@ static_assert(sizeof(WorkerContext) == 20, "the guest lender stub expects this l
 // Sized for the limit, since growth adds slots up to it.
 std::atomic<std::uint32_t> g_lender_tid[kWorkerSlotLimit];
 std::atomic<std::uint32_t> g_borrower_tid[kWorkerSlotLimit];
+// How many nested guest calls the current borrower is running on the slot's
+// context. Zero while the platform thread is back in host/Java code.
+std::atomic<std::uint32_t> g_borrower_guest_depth[kWorkerSlotLimit];
+// Serializes signal routing with the borrower's entry/exit transitions, and
+// wakes a borrower waiting for the parked lender to finish a handler.
+std::mutex g_context_routing_mutex;
+std::condition_variable g_context_routing_cv;
 static_assert(kWorkerSlotLimit * sizeof(WorkerContext) <= 0x1000,
               "the contexts must fit one page");
 // The pthread_t outputs live in the same page, right after the contexts. They used
@@ -220,6 +226,50 @@ bool WriteTextFile(const std::string& path, const std::string& text) {
     return true;
 }
 
+// The per-CPU symlinks, the shared policy and a relative openat() all
+// name the same sysfs file. Use its identity even when the spelling differs.
+using CpuMaxFreqFiles = std::map<std::pair<dev_t, ino_t>, std::string>;
+
+// Some kernels report different hardware limits to different reader threads.
+// A guest sizing a worker pool should see the same cores before and after a
+// thread is named. Take the limits at boot, alongside the online CPU list.
+// If the set is incomplete, keep the host's behaviour for the entire set.
+CpuMaxFreqFiles SnapshotCpuMaxFreq(const std::string& cache_dir, int cores) {
+    CpuMaxFreqFiles files;
+    for (int cpu = 0; cpu < cores; ++cpu) {
+        const std::string name = "cpu" + std::to_string(cpu);
+        const std::string path = "/sys/devices/system/cpu/" + name + "/cpufreq/cpuinfo_max_freq";
+        struct stat info {};
+        if (::stat(path.c_str(), &info) != 0) {
+            return {};
+        }
+        const auto [entry, first] =
+            files.emplace(std::pair{info.st_dev, info.st_ino}, cache_dir + "/" + name + "-max-freq");
+        if (!first) {
+            continue;
+        }
+
+        const auto bytes = ReadWholeFile(path);
+        std::string value(bytes.begin(), bytes.end());
+        if (value.ends_with('\n')) {
+            value.pop_back();
+        }
+        unsigned khz = 0;
+        const char* end = value.data() + value.size();
+        const auto [ptr, error] = std::from_chars(value.data(), end, khz);
+        if (error != std::errc{} || ptr != end || khz == 0) {
+            return {};
+        }
+        // Replace the previous boot's read-only copy.
+        const std::string& file = entry->second;
+        if ((::unlink(file.c_str()) != 0 && errno != ENOENT) ||
+            !WriteTextFile(file, value + "\n") || ::chmod(file.c_str(), 0444) != 0) {
+            return {};
+        }
+    }
+    return files;
+}
+
 }  // namespace
 
 // The container whose contexts platform threads borrow. A thread-local context
@@ -244,6 +294,12 @@ struct GuestContainer::Impl {
         g_context_owner.store(this, std::memory_order_release);
         if (!arena.Ok()) {
             *error = arena.Error() != nullptr ? arena.Error() : "cannot reserve the arena";
+            return false;
+        }
+        if (!arena.Reserve(GuestArena::kMirrorBase,
+                           static_cast<std::uint64_t>(GuestArena::kMirrorEnd) -
+                               GuestArena::kMirrorBase)) {
+            *error = "cannot reserve the direct mirror range";
             return false;
         }
         if (!arena.Map(kTrapAddr, 0x1000) || !arena.Map(kMainStackAddr, kMainStackSize) ||
@@ -279,49 +335,28 @@ struct GuestContainer::Impl {
         }
 
         hle = std::make_unique<HleRegistry>(*machine, arena, kStubAddr);
-        RegisterStandardFunctions(*hle);
-        heap->RegisterFunctions(*hle);
-
-        stdio = std::make_unique<GuestStdio>(*hle);
-        std::string stdio_error;
-        if (!stdio->Install(&stdio_error)) {
-            *error = "stdio: " + stdio_error;
-            return false;
-        }
-
-        threads = std::make_unique<GuestPthread>(*hle);
-        std::uint32_t thread_pointer = 0;
-        std::string pthread_error;
-        GuestThreadConfig thread_config;
-        thread_config.stack_base = kThreadStackBase;
-        thread_config.stack_size = kThreadStackSize;
-        thread_config.stack_count = kThreadStackCount;
-        thread_config.main_machine = machine.get();
-        if (!threads->Install(thread_config, &thread_pointer, &pthread_error)) {
-            *error = "pthread: " + pthread_error;
-            return false;
-        }
-        machine->SetTlsBase(thread_pointer);
 
         // Signal delivery has to exist before the first guest thread does: the
         // guest's collectors and runtimes stop threads with pthread_kill from
         // the moment they initialize, and the main thread is one of the threads
         // they stop.
         InitGuestSignals(arena);
-        machine->SetSafePointHandler(&DeliverGuestSignals);
+        machine->SetSafePointHandler([this](A32Machine& taker) {
+            if (const int signal = DeliverGuestSignals(taker); signal != 0) {
+                kernel->EndOnSignal(taker, signal, static_cast<std::uint32_t>(::gettid()));
+                taker.Stop();
+            }
+        });
         RegisterLiveGuestThread(*machine);
-
-        libc = std::make_unique<GuestLibc>(*hle, *heap);
-        std::string libc_error;
-        if (!libc->Install(&libc_error)) {
-            *error = "libc: " + libc_error;
-            return false;
-        }
 
         loader = std::make_unique<Elf32Loader>(arena);
         AddSystemLibraries(*loader);
         dynamic = std::make_unique<DynamicLoader>(*machine, arena, *loader, kDlopenBase);
         dynamic->RegisterFunctions(*hle);
+        // The embedded unwind helper imports the bionic stdio/compat symbols
+        // (__sF among them) while it is mapped below, so they have to resolve
+        // before it is opened. The guest's own libc is not loaded yet.
+        RegisterExtraFunctions(*hle);
 
         loader->SetImportResolver([this](std::string_view name) {
             if (const std::uint32_t address = dynamic->Resolve(name); address != 0) {
@@ -403,6 +438,7 @@ struct GuestContainer::Impl {
             child->CopySvcHandlersFrom(*machine);
             child->CopySafePointHandlerFrom(*machine);
             child->SetReturnTrap(machine->ReturnTrap());
+            child->SetBlockedSignals(start.blocked_signals);
             {
                 const std::lock_guard lock(spawned_mutex);
                 spawned.push_back(child);
@@ -413,13 +449,14 @@ struct GuestContainer::Impl {
             std::future<std::uint32_t> tid = tid_ready->get_future();
             std::thread([this, child, start, tid_ready] {
                 const std::uint32_t self = static_cast<std::uint32_t>(::gettid());
+                // Before the parent learns the tid: it may signal it at once.
+                armbat::RegisterLiveGuestThread(*child);
                 tid_ready->set_value(self);
                 kernel->PrepareThread(start.clear_tid);
                 kernel->AttachCloneToken(start.token);
                 ARMBAT_LOG_INFO("Armbat",
                                     "clone: tid=%u entry=0x%08x sp=0x%08x tls=0x%08x thumb=%d",
                                     self, start.entry, start.sp, start.tls, start.thumb ? 1 : 0);
-                armbat::RegisterLiveGuestThread(*child);
                 child->EnterClonedThread(start.regs, start.entry, start.sp, start.tls,
                                          start.thumb);
                 armbat::UnregisterLiveGuestThread(*child);
@@ -545,8 +582,12 @@ struct GuestContainer::Impl {
                 }
                 const std::string graphics = GraphicsCallSummary();
                 if (!graphics.empty()) {
-                    ARMBAT_LOG_INFO("Armbat", "gfx counts: %s",
-                                        graphics.c_str());
+                    // The refused total rides on the same line: a draw the
+                    // container dropped is indistinguishable from a draw the
+                    // engine never issued once it reaches the counter.
+                    ARMBAT_LOG_INFO("Armbat", "gfx counts: %s rejected=%llu",
+                                        graphics.c_str(), static_cast<unsigned long long>(
+                                                              GraphicsRejectedBuffers()));
                 }
                 // Frames without a new texture are worth one line: an engine
                 // that draws and never uploads is usually waiting for content
@@ -578,10 +619,12 @@ struct GuestContainer::Impl {
                         reported_at = quiet_ticks;
                         ARMBAT_LOG_WARN(
                             "Armbat",
-                            "guest draws (draws=%u) with no new texture for %d s: "
+                            "guest draws (draws=%u rejected=%llu) with no new texture for %d s: "
                             "either it waits on content the platform never delivered "
                             "or it draws a scene it already has",
-                            draws, quiet_ticks * 5);
+                            draws,
+                            static_cast<unsigned long long>(GraphicsRejectedBuffers()),
+                            quiet_ticks * 5);
                     }
                 }
                 // A guest that opens sockets and never reads them is invisible
@@ -1101,6 +1144,7 @@ struct GuestContainer::Impl {
         const WorkerContext& context = contexts[index];
         // Published before the machine exists: from here on, this thread is the
         // one a signal addressed to the lender has to reach.
+        g_borrower_guest_depth[index].store(0, std::memory_order_release);
         g_borrower_tid[index].store(static_cast<std::uint32_t>(::gettid()),
                                     std::memory_order_release);
         A32Machine* attached_machine = AttachMachine(context.tls, context.sp);
@@ -1134,7 +1178,7 @@ struct GuestContainer::Impl {
 
     // The guest context the calling platform thread borrows (RunOnGuestThread).
     // Null when none is free.
-    A32Machine* BorrowedMachine();
+    A32Machine* BorrowedMachine(int* slot_out = nullptr);
 
     // The machine guest code started on the calling thread runs on: the one the
     // thread is inside now, else the context it borrows, where its JNI_OnLoad
@@ -1265,18 +1309,25 @@ struct GuestContainer::Impl {
             "/data/data/" + std::filesystem::path(app_dir).filename().string() + "/";
         const std::string guest_package = package_name;
         const std::string guest_obb_root = obb_root;
-        // The folder the guest's own /sdcard names, and the same path with the
-        // separator the prefix tests need.
+        // The guest's /sdcard/Android/data/<package> is the external tree, not
+        // its private /data/data/<package>: the platform keeps them apart and
+        // applications rely on it.
+        const std::string guest_external_root = external_root.empty() ? data_root : external_root;
+        // The folder the guest's own /sdcard names.
         const std::string guest_shared_root = shared_root;
-        const std::string host_shared_dir =
-            guest_shared_root.empty() ? std::string() : guest_shared_root + "/";
-        // <data dir>/lib in both spellings, built once: the mapper runs for
-        // every path the guest names.
-        const std::array<std::string, 2> lib_links{host_data_dir + "lib", data_alias + "lib"};
+        const SharedStorageMap shared_storage{guest_shared_root, guest_external_root,
+                                              guest_obb_root, guest_package};
+        // <data dir>/lib in every spelling, built once: the mapper runs for
+        // every path the guest names. The first two are the container's, the
+        // next two the archive's own, and the last is what GuestDex turns the
+        // archive's own into in its Java code.
+        const std::array<std::string, 5> lib_links{
+            host_data_dir + "lib", data_alias + "lib", "/data/data/" + guest_package + "/lib",
+            "/data/user/0/" + guest_package + "/lib", data_root + "/lib"};
         kernel->SetPathMapper([this, host_data_dir, data_alias, lib_links, cache_dir,
                                cpu_info_path, proc_stat_path, cpu_topology_path, guest_package,
-                               guest_obb_root, guest_shared_root,
-                               host_shared_dir](const std::string& path) -> std::string {
+                               shared_storage, cpu_max_freq = SnapshotCpuMaxFreq(cache_dir, cores)](
+                                   const std::string& path, int directory) -> std::string {
             // A library name resolved through the guest's class loader lands in
             // the container's stand-in directory, whose files are 64-bit: a
             // guest that resolves a name itself and hands the path to its own
@@ -1293,7 +1344,7 @@ struct GuestContainer::Impl {
             // libunity from ApplicationInfo.dataDir + "/lib". Every guest is a
             // 32-bit application, but the data directory it is handed is the
             // container's, which has no such link because the container is
-            // 64-bit. In either spelling, that lib is the archive's libraries.
+            // 64-bit. In any spelling, that lib is the archive's libraries.
             for (const std::string& link : lib_links) {
                 if (path.compare(0, link.size(), link) == 0 &&
                     (path.size() == link.size() || path[link.size()] == '/')) {
@@ -1324,6 +1375,18 @@ struct GuestContainer::Impl {
                                                     "/sys/devices/system/cpu/online"}) {
                 if (path == topology) {
                     return cpu_topology_path;
+                }
+            }
+            // Only look up a relative name when we have its actual directory.
+            // An unrelated file with the same basename keeps its host semantics.
+            if (!cpu_max_freq.empty() && (directory >= 0 || path.starts_with('/')) &&
+                (path == "cpuinfo_max_freq" || path.ends_with("/cpuinfo_max_freq"))) {
+                struct stat info {};
+                if (::fstatat(directory, path.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) {
+                    const auto limit = cpu_max_freq.find({info.st_dev, info.st_ino});
+                    if (limit != cpu_max_freq.end()) {
+                        return limit->second;
+                    }
                 }
             }
             if (const auto host = sysroot->HostPath(path)) {
@@ -1390,37 +1453,23 @@ struct GuestContainer::Impl {
             // A path that already points inside the tree is left alone: the
             // framework hands its Java half absolute host paths, and mapping
             // those again would nest the guest's tree inside itself.
-            if (!guest_shared_root.empty()) {
-                if (path == guest_shared_root ||
-                    path.compare(0, host_shared_dir.size(), host_shared_dir) == 0) {
-                    return path;
-                }
-                if (path == "/sdcard") {
-                    return guest_shared_root;
-                }
-                for (const std::string_view shared :
-                     {"/sdcard/", "/storage/emulated/0/", "/storage/self/primary/"}) {
-                    if (path.compare(0, shared.size(), shared) != 0) {
-                        continue;
-                    }
-                    const std::string rest = path.substr(shared.size());
-                    if (!guest_package.empty()) {
-                        for (const auto& [prefix, root] :
-                             {std::pair{"Android/data/" + guest_package, data_root},
-                              std::pair{"Android/obb/" + guest_package, guest_obb_root}}) {
-                            if (root.empty() || rest.compare(0, prefix.size(), prefix) != 0) {
-                                continue;
-                            }
-                            if (rest.size() == prefix.size() || rest[prefix.size()] == '/') {
-                                return root + rest.substr(prefix.size());
-                            }
-                        }
-                    }
-                    return guest_shared_root + "/" + rest;
-                }
-            }
-            return path;
+            return MapSharedStoragePath(path, shared_storage);
         });
+        if (apk != nullptr && !apk->Path().empty() && arena.Map(kApkMapAddr, kApkMapSize)) {
+            void* const page = arena.Ptr(kApkMapAddr);
+            std::memset(page, 0, kApkMapSize);
+            const int apk_fd = ::open(apk->Path().c_str(), O_RDONLY | O_CLOEXEC);
+            if (apk_fd >= 0) {
+                ssize_t count = 0;
+                do {
+                    count = ::pread(apk_fd, page, kApkMapSize, 0);
+                } while (count < 0 && errno == EINTR);
+                ::close(apk_fd);
+            }
+            if (arena.Protect(kApkMapAddr, kApkMapSize, PROT_READ)) {
+                kernel->SetApkMapping(kApkMapAddr, kApkMapAddr + kApkMapSize, apk->Path());
+            }
+        }
         bionic = std::make_unique<BionicBoot>(*machine, arena);
         kernel->SetExecutablePath("/system/bin/armbat_boot");
         kernel->SetBootReadyHandler([this](std::uint32_t api) { bionic->OnReady(api); });
@@ -1440,14 +1489,22 @@ struct GuestContainer::Impl {
         // assumes its own API level and switches off every legacy behaviour:
         // it rejects ARMv5-era libraries with text relocations, and it stops
         // repairing DT_NEEDED entries that name an absolute path instead of a
-        // soname. Both are the difference between "the archive's own library
-        // loads" and "has text relocations".
-        bionic->SetTargetSdk(target_sdk);
+        // soname.
+        //
+        // Stop at the newest pre-M level. From 23 on the linker refuses any
+        // image whose segments it has to relocate (a non-PIC ARMv5 build puts
+        // tens of thousands of R_ARM_RELATIVE entries into .text) because
+        // rewriting a page the CPU executes defeats W^X on a real device. The
+        // arena executes no guest bytes -- Dynarmic interprets them -- so that
+        // ban protects nothing here, it only makes archives that every pre-M
+        // device ran unloadable. Staying below 23 also keeps the legacy
+        // DT_NEEDED and DT_SONAME repairs that such archives depend on. The
+        // value must be final before the first guest dlopen: the linker reopens
+        // a library whose stored SDK differs from the current one.
+        bionic->SetTargetSdk(std::min<std::uint32_t>(target_sdk, 22));
         // The platform libraries are not the device's: they are trampolines into
         // this table. Register the API implementations before the linker starts
         // resolving the application's imports through them.
-        RegisterExtraFunctions(*hle);
-        stamp("extra");
         SetGuestHeap(heap.get());
         SetGuestMemory(&kernel->Memory());
 		SetGuestKernel(kernel.get());
@@ -1475,9 +1532,6 @@ struct GuestContainer::Impl {
     std::unique_ptr<A32Machine> machine;
     std::unique_ptr<GuestHeap> heap;
     std::unique_ptr<HleRegistry> hle;
-    std::unique_ptr<GuestStdio> stdio;
-    std::unique_ptr<GuestPthread> threads;
-    std::unique_ptr<GuestLibc> libc;
     std::unique_ptr<Elf32Loader> loader;
     std::unique_ptr<DynamicLoader> dynamic;
     std::unique_ptr<GuestApk> apk;
@@ -1614,6 +1668,33 @@ struct GuestContainer::Impl {
     // HLE loader is empty on this path, so anything that has to look a symbol up
     // afterwards - ANativeActivity_onCreate above all - asks the guest.
     std::vector<std::uint32_t> bionic_handles;
+    // The libraries the APK shipped, known before any of them is mapped. Their
+    // initializers read the platform state the Java activity sets up, so a
+    // library is opened on the guest's demand (System.loadLibrary or the
+    // native-activity entry), never while the APK is being prepared.
+    struct ArchiveLibrary {
+        enum class State {
+            Unloaded,
+            Loading,
+            Loaded,
+            Failed,
+        };
+        std::string path;
+        std::string file;
+        std::string soname;
+        std::vector<std::size_t> dependencies;
+        State state = State::Unloaded;
+        std::int32_t loading_thread = 0;
+        std::uint32_t handle = 0;
+        std::uint32_t on_load = 0;
+        std::string error;
+    };
+    std::vector<ArchiveLibrary> archive;
+    std::unordered_map<std::string, std::size_t> archive_by_name;
+    // Guards archive state. Never held while the guest linker or a guest
+    // constructor runs: those execute guest code and may load another library.
+    std::mutex archive_mutex;
+    std::condition_variable archive_cv;
     // The same libraries, with what a new launch needs to run their Java side
     // again: the file the archive loads, the name the image calls itself and
     // the address of its JNI_OnLoad. Includes an image the archive unpacked
@@ -1630,6 +1711,9 @@ struct GuestContainer::Impl {
     // guest can write anything. Set from the shell when the guest's tree lives
     // on the shared storage, otherwise derived from the cache directory.
     std::string data_root;
+    // Where /sdcard/Android/data/<package> lands. Kept separate from data_root
+    // because the platform keeps external files apart from private files.
+    std::string external_root;
     // Where /sdcard/Android/obb/<package> lands, and the package the archive
     // was built as: the two halves of the path mapping for expansion files.
     std::string obb_root;
@@ -1644,10 +1728,15 @@ GuestContainer::GuestContainer() : impl_(std::make_unique<Impl>()) {
     impl_->owner = this;
     // The audio engine calls back into the guest from a thread of its own, so
     // the container hands OpenSL ES a way to reach a guest context there.
-    SetGuestCallRunner([this](std::uint32_t entry, const std::vector<std::uint32_t>& args) {
+    SetGuestCallRunner([this](std::uint32_t entry, const std::vector<std::uint32_t>& args,
+                              std::uint32_t* result_out) {
         std::uint32_t result = 0;
         std::uint32_t high = 0;
-        return RunOnGuestThread(entry, args, &result, &high);
+        const bool ok = RunOnGuestThread(entry, args, &result, &high);
+        if (result_out != nullptr) {
+            *result_out = result;
+        }
+        return ok;
     });
 }
 
@@ -1656,6 +1745,10 @@ GuestContainer::~GuestContainer() {
     // arena is.
     StopGuestCallThread();
     SetGuestCallRunner(nullptr);
+    if (impl_->hle) {
+        impl_->hle->CloseDispatch();
+        ShutdownOpensles(*impl_->hle);
+    }
     // The sensor handles point into that same arena; stop the pump that feeds
     // them first.
     StopGuestSensors();
@@ -1674,10 +1767,12 @@ bool GuestContainer::Started() const {
     return impl_->ready;
 }
 
-void GuestContainer::SetGuestStorage(const std::string& data_root, const std::string& obb_root,
+void GuestContainer::SetGuestStorage(const std::string& data_root,
+                                     const std::string& external_root, const std::string& obb_root,
                                      const std::string& package_name,
                                      const std::string& shared_root) {
     impl_->data_root = data_root;
+    impl_->external_root = external_root;
     impl_->obb_root = obb_root;
     impl_->package_name = package_name;
     impl_->shared_root = shared_root;
@@ -1691,7 +1786,7 @@ DynamicLoader& GuestContainer::Modules() { return *impl_->dynamic; }
 Elf32Loader& GuestContainer::Loader() { return *impl_->loader; }
 JniBridge& GuestContainer::Jni() { return *impl_->jni; }
 
-A32Machine* GuestContainer::Impl::BorrowedMachine() {
+A32Machine* GuestContainer::Impl::BorrowedMachine(int* slot_out) {
     // One guest context per platform thread, taken on its first native call and
     // kept while the thread lives: the guest keeps errno and the allocator's
     // thread cache in the TLS block, so a thread that swapped contexts would
@@ -1725,17 +1820,66 @@ A32Machine* GuestContainer::Impl::BorrowedMachine() {
         }
         mine.slot = slot;
     }
+    if (slot_out != nullptr) {
+        *slot_out = mine.slot;
+    }
     return mine.machine;
 }
 
 bool GuestContainer::RunOnGuestThread(std::uint32_t entry, const std::vector<std::uint32_t>& args,
                                       std::uint32_t* result, std::uint32_t* result_high) {
-    A32Machine* const machine = impl_->BorrowedMachine();
+    int slot = -1;
+    A32Machine* const machine = impl_->BorrowedMachine(&slot);
     if (machine == nullptr) {
         return false;
     }
     A32Machine& target = *machine;
-    if (target.Executing()) {
+    // A stop-the-world collector addresses the lender's identity. While this
+    // platform thread is outside guest code the signal must go to the parked
+    // lender so its guest thread runs the handler and acks; entering the guest
+    // waits here until a signal the lender already received has finished.
+    if (slot >= 0 && slot < static_cast<int>(kWorkerSlotLimit)) {
+        {
+            std::unique_lock lock(g_context_routing_mutex);
+            const std::uint32_t lender_tid = g_lender_tid[slot].load(std::memory_order_acquire);
+            A32Machine* const lender =
+                lender_tid != 0 ? FindLiveGuestThread(lender_tid) : nullptr;
+            if (g_borrower_guest_depth[slot].load(std::memory_order_relaxed) == 0 &&
+                lender != nullptr) {
+                g_context_routing_cv.wait(lock, [lender] {
+                    return !lender->HasPendingSignal() && !lender->SignalDeliveryActive();
+                });
+            }
+            g_borrower_guest_depth[slot].fetch_add(1, std::memory_order_acq_rel);
+        }
+        if (target.Executing()) {
+            target.CallNested(entry, args);
+        } else {
+            target.CallFunction(entry, args);
+        }
+        for (;;) {
+            bool drain = false;
+            {
+                std::lock_guard lock(g_context_routing_mutex);
+                const std::uint32_t depth =
+                    g_borrower_guest_depth[slot].load(std::memory_order_acquire);
+                if (depth > 1) {
+                    g_borrower_guest_depth[slot].fetch_sub(1, std::memory_order_acq_rel);
+                    break;
+                }
+                if (target.HasPendingSignal()) {
+                    drain = true;
+                } else {
+                    g_borrower_guest_depth[slot].store(0, std::memory_order_release);
+                    g_context_routing_cv.notify_all();
+                    break;
+                }
+            }
+            if (drain) {
+                target.RunSafePoint();
+            }
+        }
+    } else if (target.Executing()) {
         target.CallNested(entry, args);
     } else {
         target.CallFunction(entry, args);
@@ -1904,6 +2048,13 @@ std::string GuestContainer::ResizeNativeWindow() {
     return report;
 }
 
+std::string GuestContainer::RedrawNativeWindow() {
+    if (impl_->native_window == 0) {
+        return std::string();
+    }
+    return NotifyNative(9, impl_->native_window, true);   // redraw needed
+}
+
 std::string GuestContainer::SetNativeInputQueue() {
     if (impl_->native_input_queue == 0) {
         return std::string();
@@ -1917,13 +2068,65 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path) {
     std::string report;
 
     std::uint32_t entry = 0;
-    // The archive's own libraries are loaded by the guest's linker on the
+    // The archive's own libraries are mapped by the guest's linker on the
     // bionic path, where the HLE loader never saw them, so the entry point comes
     // from the guest's dlsym first.
-    for (const std::uint32_t handle : impl_->bionic_handles) {
+    std::vector<std::uint32_t> handles;
+    {
+        const std::lock_guard lock(impl_->exports_mutex);
+        handles = impl_->bionic_handles;
+    }
+    for (const std::uint32_t handle : handles) {
         entry = impl_->bionic != nullptr ? impl_->bionic->Dlsym(handle, "ANativeActivity_onCreate") : 0;
         if (entry != 0) {
             break;
+        }
+    }
+    // The native-activity library is normally mapped lazily: on a device the
+    // platform loads the manifest's android.app.lib_name before it calls the
+    // activity's onCreate. Find which archive image exports the entry and map
+    // that image (and its dependencies) only now, after the paths are known.
+    if (entry == 0 && impl_->bionic != nullptr) {
+        std::vector<std::size_t> candidates;
+        {
+            const std::lock_guard lock(impl_->archive_mutex);
+            for (std::size_t index = 0; index < impl_->archive.size(); ++index) {
+                if (impl_->archive[index].state == Impl::ArchiveLibrary::State::Unloaded) {
+                    candidates.push_back(index);
+                }
+            }
+        }
+        for (const std::size_t index : candidates) {
+            const std::string candidate_path = impl_->archive[index].path;
+            const std::vector<unsigned char> image = ReadWholeFile(candidate_path);
+            const std::vector<std::string> functions =
+                ReadDynamicFunctionNames(image.data(), image.size());
+            bool has_entry = false;
+            for (const std::string& name : functions) {
+                if (name == "ANativeActivity_onCreate") {
+                    has_entry = true;
+                    break;
+                }
+            }
+            if (!has_entry) {
+                continue;
+            }
+            std::string load_error;
+            if (!LoadArchiveLibraryAt(index, &load_error)) {
+                report += "native activity: " + candidate_path + ": " + load_error + "\n";
+                continue;
+            }
+            std::uint32_t handle = 0;
+            {
+                const std::lock_guard lock(impl_->archive_mutex);
+                handle = impl_->archive[index].handle;
+            }
+            if (handle != 0) {
+                entry = impl_->bionic->Dlsym(handle, "ANativeActivity_onCreate");
+            }
+            if (entry != 0) {
+                break;
+            }
         }
     }
     for (const LoadedLibrary& library : impl_->dynamic->Libraries()) {
@@ -1936,7 +2139,7 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path) {
         }
     }
     if (entry == 0) {
-        return "native activity: the archive exports no ANativeActivity_onCreate\n";
+        return report + "native activity: the archive exports no ANativeActivity_onCreate\n";
     }
 
     const auto allocate = [this](std::uint32_t size) { return impl_->heap->Allocate(size); };
@@ -1975,8 +2178,10 @@ std::string GuestContainer::StartNativeActivity(const std::string& data_path) {
             ? impl_->data_root
             : std::string("/data/data/") +
                   (impl_->package_name.empty() ? "dev.armbat" : impl_->package_name);
+    const std::string external_root =
+        !impl_->external_root.empty() ? impl_->external_root : root;
     const std::uint32_t internal_path = write_string(root + "/files");
-    const std::uint32_t external_path = write_string(root + "/files");
+    const std::uint32_t external_path = write_string(external_root + "/files");
     // The platform never leaves obbPath null: it points at the app's expansion
     // directory, empty or not. A guest that wraps every one of these fields in a
     // std::string throws on a null.
@@ -2157,9 +2362,160 @@ bool GuestContainer::CallOnLoad(const std::string& library, std::uint32_t* versi
     return true;
 }
 
+bool GuestContainer::LoadArchiveLibraryAt(std::size_t index, std::string* error) {
+    const auto fail = [&](const std::string& reason) {
+        if (error != nullptr) {
+            *error = reason;
+        }
+        return false;
+    };
+
+    {
+        std::unique_lock lock(impl_->archive_mutex);
+        if (index >= impl_->archive.size()) {
+            return fail("archive library index is out of range");
+        }
+        Impl::ArchiveLibrary& library = impl_->archive[index];
+        if (library.state == Impl::ArchiveLibrary::State::Loaded) {
+            return true;
+        }
+        if (library.state == Impl::ArchiveLibrary::State::Failed) {
+            return fail(library.error);
+        }
+        if (library.state == Impl::ArchiveLibrary::State::Loading) {
+            if (library.loading_thread == ::gettid()) {
+                // A dependency cycle through guest constructors: the image is
+                // already being mapped on this thread, so there is nothing left
+                // for the inner request to do.
+                return true;
+            }
+            impl_->archive_cv.wait(lock, [this, index] {
+                const Impl::ArchiveLibrary::State state = impl_->archive[index].state;
+                return state != Impl::ArchiveLibrary::State::Loading;
+            });
+            Impl::ArchiveLibrary& settled = impl_->archive[index];
+            if (settled.state == Impl::ArchiveLibrary::State::Loaded) {
+                return true;
+            }
+            if (settled.state == Impl::ArchiveLibrary::State::Failed) {
+                return fail(settled.error);
+            }
+            // Failed before this thread could help; a fresh caller may retry.
+            // Fall through only by recursing outside the lock.
+            return LoadArchiveLibraryAt(index, error);
+        }
+        library.state = Impl::ArchiveLibrary::State::Loading;
+        library.loading_thread = ::gettid();
+    }
+
+    const std::string path = impl_->archive[index].path;
+    const std::vector<std::size_t> dependencies = impl_->archive[index].dependencies;
+    const auto remember_failure = [&](const std::string& reason) {
+        {
+            const std::lock_guard lock(impl_->archive_mutex);
+            Impl::ArchiveLibrary& library = impl_->archive[index];
+            library.state = Impl::ArchiveLibrary::State::Failed;
+            library.error = reason;
+            library.loading_thread = 0;
+        }
+        impl_->archive_cv.notify_all();
+        if (error != nullptr) {
+            *error = reason;
+        }
+        return false;
+    };
+
+    for (const std::size_t dependency : dependencies) {
+        std::string dependency_error;
+        if (!LoadArchiveLibraryAt(dependency, &dependency_error)) {
+            const std::string name = impl_->archive[dependency].file;
+            return remember_failure(name + ": " + dependency_error);
+        }
+    }
+
+    // The linker runs on the loading thread, as dlopen does on a device. Its
+    // own lock orders this thread against every other, and the Java callback
+    // that asked for the library already has a guest context on this machine.
+    A32Machine* const here = impl_->MachineHere();
+    if (here == nullptr) {
+        return remember_failure("no guest context for this thread");
+    }
+    const std::uint32_t handle = impl_->bionic->Dlopen(*here, path, 2 /*RTLD_NOW*/);
+    if (handle == 0) {
+        std::string reason = impl_->bionic->LastError(*here);
+        if (reason.empty()) {
+            reason = "the guest's linker refused " + path;
+        }
+        return remember_failure(reason);
+    }
+    const std::uint32_t on_load = impl_->bionic->Dlsym(*here, handle, "JNI_OnLoad");
+    const std::string file = impl_->archive[index].file;
+    const std::string soname = impl_->archive[index].soname;
+    // Entry points the archive's Java side can call after this library is
+    // loaded. Their names come from the image, their addresses from the guest's
+    // linker on the machine that just mapped it.
+    const std::vector<unsigned char> image = ReadWholeFile(path);
+    std::vector<GuestExport> java_exports;
+    for (const std::string& name : ReadDynamicFunctionNames(image.data(), image.size())) {
+        if (name.rfind("Java_", 0) != 0) {
+            continue;
+        }
+        const std::uint32_t address = impl_->bionic->Dlsym(*here, handle, name);
+        if (address != 0) {
+            java_exports.push_back(GuestExport{name, address});
+        }
+    }
+    {
+        const std::lock_guard lock(impl_->exports_mutex);
+        impl_->bionic_handles.push_back(handle);
+        impl_->loaded_libraries.push_back(
+            Impl::LoadedLibrary{handle, path, file, soname, on_load});
+        impl_->bionic_exports.insert(impl_->bionic_exports.end(), java_exports.begin(),
+                                     java_exports.end());
+        if (on_load != 0) {
+            impl_->on_load.push_back(PendingOnLoad{path, file, soname, on_load});
+        }
+    }
+    {
+        const std::lock_guard lock(impl_->archive_mutex);
+        Impl::ArchiveLibrary& library = impl_->archive[index];
+        library.handle = handle;
+        library.on_load = on_load;
+        library.state = Impl::ArchiveLibrary::State::Loaded;
+        library.loading_thread = 0;
+    }
+    impl_->archive_cv.notify_all();
+    const std::string label =
+        soname == file ? file : file + " (" + soname + ")";
+    ARMBAT_LOG_INFO("Armbat", "startup: %s loaded on demand (natives=%zu)", label.c_str(),
+                    java_exports.size());
+    return true;
+}
+
+bool GuestContainer::LoadArchiveLibrary(const std::string& name, std::string* error) {
+    if (error != nullptr) {
+        error->clear();
+    }
+    std::size_t index = 0;
+    {
+        const std::lock_guard lock(impl_->archive_mutex);
+        auto found = impl_->archive_by_name.find(name);
+        if (found == impl_->archive_by_name.end()) {
+            const std::string file = LibraryFile(name);
+            if (file != name) {
+                found = impl_->archive_by_name.find(file);
+            }
+        }
+        if (found == impl_->archive_by_name.end()) {
+            return false;
+        }
+        index = found->second;
+    }
+    return LoadArchiveLibraryAt(index, error);
+}
+
 GuestContainer::LoadResult GuestContainer::LoadGuestLibrary(const std::string& path,
                                                             std::string* error) {
-#if ARMBAT_GUEST_RUNTIME_BIONIC
     // The archive hands over a host path: its Java half runs in this process
     // and built the name from the context's own directory. Only an ELF32 ARM
     // image belongs to the guest; a 64-bit image, or a file the unpacker wrote
@@ -2174,6 +2530,24 @@ GuestContainer::LoadResult GuestContainer::LoadGuestLibrary(const std::string& p
         static_cast<std::uint16_t>(image[18] | (static_cast<std::uint16_t>(image[19]) << 8));
     if (machine != 40 /*EM_ARM*/) {
         return LoadResult::NotGuestImage;
+    }
+    // An image the archive shipped goes through the catalog, so a library the
+    // guest loads by path shares its mapped state with System.loadLibrary.
+    {
+        std::size_t archive_index = impl_->archive.size();
+        {
+            const std::lock_guard lock(impl_->archive_mutex);
+            for (std::size_t index = 0; index < impl_->archive.size(); ++index) {
+                if (impl_->archive[index].path == path) {
+                    archive_index = index;
+                    break;
+                }
+            }
+        }
+        if (archive_index < impl_->archive.size()) {
+            const bool loaded = LoadArchiveLibraryAt(archive_index, error);
+            return loaded ? LoadResult::Loaded : LoadResult::Failed;
+        }
     }
     // Loading the same file twice is a no-op on the platform; running the entry
     // again would bind its natives twice.
@@ -2225,17 +2599,9 @@ GuestContainer::LoadResult GuestContainer::LoadGuestLibrary(const std::string& p
         }
     }
     return LoadResult::Loaded;
-#else
-    // The HLE loader maps libraries by name from the archive; a file written at
-    // run time is left to the platform's System.load.
-    (void)path;
-    (void)error;
-    return LoadResult::NotGuestImage;
-#endif
 }
 
 void GuestContainer::RearmOnLoad() {
-#if ARMBAT_GUEST_RUNTIME_BIONIC
     impl_->on_load.clear();
     const std::lock_guard lock(impl_->exports_mutex);
     for (const Impl::LoadedLibrary& library : impl_->loaded_libraries) {
@@ -2244,7 +2610,6 @@ void GuestContainer::RearmOnLoad() {
                 PendingOnLoad{library.path, library.file, library.soname, library.on_load});
         }
     }
-#endif
 }
 
 std::string GuestContainer::LoadApk(const std::string& apk_path, const std::string& cache_dir,
@@ -2274,7 +2639,6 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
 
     impl_->apk = std::move(apk_holder);
 
-#if ARMBAT_GUEST_RUNTIME_BIONIC
     if (!impl_->StartBionic(cache_dir, target_sdk, error)) {
         char line[192];
         std::snprintf(line, sizeof(line), "bionic: syscalls=%llu last=0x%x unimplemented=0x%x\n",
@@ -2330,6 +2694,51 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         ARMBAT_LOG_INFO("Armbat", "platform properties: guest profile loaded and exported");
     }
 
+    // Old bionic stdio statically linked into an application expects its
+    // 32-bit seek callback in the legacy FILE slot, which current libc leaves
+    // empty. The shim fills it for streams the application creates; it goes
+    // into the global symbol group before the application for the same reason
+    // as the resolver and property shims.
+    const std::uint32_t stdio_handle =
+        impl_->bionic->Dlopen("/system/lib/libarmbat_stdio.so", 2 /*RTLD_NOW*/);
+    if (stdio_handle == 0) {
+        ARMBAT_LOG_WARN("Armbat", "stdio compatibility shim not loaded: %s",
+                        impl_->bionic->LastError().c_str());
+    } else if (impl_->bionic->Dlsym(stdio_handle, "fopen") == 0) {
+        ARMBAT_LOG_WARN("Armbat", "stdio shim loaded but fopen is not exported");
+    } else {
+        ARMBAT_LOG_INFO("Armbat", "stdio: legacy stream layout compatibility loaded");
+    }
+
+    // API 26 symbols absent from the API 24 libc bind here before the app loads.
+    const std::uint32_t compat_handle =
+        impl_->bionic->Dlopen("/system/lib/libarmbat_compat.so", 2 /*RTLD_NOW*/);
+    if (compat_handle == 0) {
+        ARMBAT_LOG_WARN("Armbat", "compat shim not loaded: %s",
+                        impl_->bionic->LastError().c_str());
+    } else if (impl_->bionic->Dlsym(compat_handle, "nl_langinfo") == 0) {
+        ARMBAT_LOG_WARN("Armbat", "compat shim loaded but nl_langinfo is not exported");
+    } else {
+        ARMBAT_LOG_INFO("Armbat", "compat: API 26 symbols loaded");
+    }
+
+    // Every archive's libraries go into this one directory. On a device it only
+    // holds the application's own, so what the last archive left has to go: the
+    // linker looks here first and would take its libcrypto.so for the platform's.
+    {
+        const std::vector<std::string> own = apk.NativeLibraries();
+        std::vector<std::filesystem::path> stale;
+        std::error_code code;
+        for (std::filesystem::directory_iterator it(impl_->app_lib_dir, code), end;
+             !code && it != end; it.increment(code)) {
+            if (std::find(own.begin(), own.end(), it->path().filename().string()) == own.end()) {
+                stale.push_back(it->path());
+            }
+        }
+        for (const std::filesystem::path& path : stale) {
+            std::filesystem::remove(path, code);
+        }
+    }
     std::vector<GuestApk::ExtractedNative> extracted;
     std::string extract_error;
     if (!apk.ExtractNativeLibraries(impl_->app_lib_dir, &extracted, &extract_error)) {
@@ -2355,216 +2764,98 @@ std::string GuestContainer::LoadApk(const std::string& apk_path, const std::stri
         by_name.emplace(extracted[index].file, index);
         by_name.emplace(extracted[index].soname, index);
     }
-    // The archive-local dependencies of one library, by index.
-    std::vector<std::vector<std::size_t>> dependencies(extracted.size());
+    // Builds the catalog only. A library is mapped by the guest's linker when
+    // its Java side first asks for it, so its ELF initializers run after the
+    // activity has published the paths and state they read.
+    std::vector<Impl::ArchiveLibrary> archive;
+    archive.reserve(extracted.size());
     for (std::size_t index = 0; index < extracted.size(); ++index) {
-        for (const std::string& needed : extracted[index].needed) {
+        const GuestApk::ExtractedNative& library = extracted[index];
+        Impl::ArchiveLibrary entry;
+        entry.path = impl_->app_lib_dir + "/" + library.file;
+        entry.file = library.file;
+        entry.soname = library.soname;
+        for (const std::string& needed : library.needed) {
             const auto found = by_name.find(needed);
             if (found != by_name.end() && found->second != index) {
-                dependencies[index].push_back(found->second);
+                entry.dependencies.push_back(found->second);
             }
         }
-    }
-
-    // Opens one library: the guest linker maps it, the container collects the
-    // Java_* entry points the JNI bridge has to register.
-    auto open_library = [&](std::size_t index) {
-        const GuestApk::ExtractedNative& library = extracted[index];
-        // The file is what the linker can open; the soname is what the image
-        // calls itself and is only useful in reports. Archives ship both forms
-        // and the two routinely differ.
-        const std::string path = impl_->app_lib_dir + "/" + library.file;
-        const auto library_started = std::chrono::steady_clock::now();
-        const std::uint32_t handle = impl_->bionic->Dlopen(path, 2 /*RTLD_NOW*/);
-        if (handle == 0) {
-            const std::string reason = impl_->bionic->LastError();
-            char line[320];
-            std::snprintf(line, sizeof(line), "  %-28s dlopen failed: %s\n", library.file.c_str(),
-                          reason.c_str());
-            report += line;
-            *error = library.file + ": " + reason;
-            return false;
-        }
-        const std::uint32_t on_load = impl_->bionic->Dlsym(handle, "JNI_OnLoad");
-        if (on_load != 0) {
-            impl_->on_load.push_back(PendingOnLoad{path, library.file, library.soname, on_load});
-        }
-        impl_->bionic_handles.push_back(handle);
-        {
-            const std::lock_guard lock(impl_->exports_mutex);
-            impl_->loaded_libraries.push_back(
-                Impl::LoadedLibrary{handle, path, library.file, library.soname, on_load});
-        }
-        // Java entry points exported by name: the JNI bridge registers them with
-        // the host runtime so the archive's Java side can call its own native
-        // methods. Their names come from the file, their addresses from the
-        // guest's linker.
-        const std::vector<unsigned char> image = ReadWholeFile(path);
-        std::size_t java_symbols = 0;
-        for (const std::string& name : ReadDynamicFunctionNames(image.data(), image.size())) {
-            if (name.rfind("Java_", 0) != 0) {
-                continue;
-            }
-            const std::uint32_t address = impl_->bionic->Dlsym(handle, name);
-            if (address != 0) {
-                const std::lock_guard lock(impl_->exports_mutex);
-                impl_->bionic_exports.push_back(GuestExport{name, address});
-                ++java_symbols;
-            }
-        }
-        char line[192];
+        char line[320];
         const std::string label = library.soname == library.file
                                       ? library.file
                                       : library.file + " (" + library.soname + ")";
-        std::snprintf(line, sizeof(line), "  %-28s handle=0x%08x  %s  natives=%u\n",
-                      label.c_str(), handle, on_load != 0 ? "JNI_OnLoad" : "-",
-                      static_cast<unsigned>(java_symbols));
+        std::snprintf(line, sizeof(line), "  %-28s dependencies=%zu (load on demand)\n",
+                      label.c_str(), entry.dependencies.size());
         report += line;
-        const auto library_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - library_started);
-        ARMBAT_LOG_INFO("Armbat", "startup: %s linked in %lld ms",
-                            label.c_str(), static_cast<long long>(library_ms.count()));
-        return true;
-    };
-
-    // A library that names a sibling in DT_NEEDED leaves the lookup of that
-    // name to the guest linker, and the archive order is not a dependency
-    // order: the entries come out of the package alphabetically, so libFarm2.so
-    // is opened long before the libstlp.so it needs. When the lookup does not
-    // resolve -- it did not on the first launch of that archive, then resolved
-    // on the next one -- the library is skipped, its Java_* entry points never
-    // reach the JNI bridge and the guest dies with UnsatisfiedLinkError the
-    // moment it calls one. Opening the dependencies first, by the path the
-    // container knows, takes the name lookup out of the picture entirely.
-    std::vector<std::size_t> order;
-    std::vector<char> visited(extracted.size(), 0);
-    std::function<void(std::size_t)> visit = [&](std::size_t index) {
-        if (visited[index]) {
-            return;
-        }
-        visited[index] = 1;
-        for (std::size_t dependency : dependencies[index]) {
-            visit(dependency);
-        }
-        order.push_back(index);
-    };
-    for (std::size_t index = 0; index < extracted.size(); ++index) {
-        visit(index);
+        archive.push_back(std::move(entry));
     }
-
-    std::vector<char> opened(extracted.size(), 0);
-    std::vector<char> reported(extracted.size(), 0);
-    // Two passes: the first honours the dependency order, the second retries
-    // whatever is left so a dependency cycle or a name the linker refused the
-    // first time still gets a second chance.
-    for (int pass = 0; pass < 2; ++pass) {
-        bool changed = false;
-        for (std::size_t index : order) {
-            if (opened[index] || reported[index]) {
-                continue;
-            }
-            bool ready = true;
-            for (std::size_t dependency : dependencies[index]) {
-                if (!opened[dependency] && !reported[dependency]) {
-                    ready = false;
-                    break;
-                }
-            }
-            if (!ready && pass == 0) {
-                continue;
-            }
-            if (open_library(index)) {
-                opened[index] = 1;
-            } else {
-                reported[index] = 1;
-            }
-            changed = true;
-        }
-        if (!changed) {
-            break;
+    {
+        const std::lock_guard lock(impl_->archive_mutex);
+        impl_->archive = std::move(archive);
+        impl_->archive_by_name.clear();
+        for (std::size_t index = 0; index < impl_->archive.size(); ++index) {
+            impl_->archive_by_name.emplace(impl_->archive[index].file, index);
+            impl_->archive_by_name.emplace(impl_->archive[index].soname, index);
         }
     }
-    launch_stamp("libraries linked");
-    return report;
-#endif
-
-    impl_->machine->SetTickBudget(kInitializerTicks);
-    std::vector<GuestApk::LoadedNative> loaded;
-    std::string load_error;
-    const bool complete =
-        apk.LoadNativeLibraries(*impl_->dynamic, *impl_->loader, cache_dir, &loaded, &load_error);
-    impl_->machine->SetTickBudget(kUnlimitedTicks);
-
-    report += "mapped: " + std::to_string(loaded.size()) + " of " +
-              std::to_string(libraries.size()) + "\n";
-    impl_->on_load.clear();
-    for (const GuestApk::LoadedNative& item : loaded) {
-        const std::uint32_t on_load = impl_->dynamic->Symbol(item.base, "JNI_OnLoad");
-        // The platform runs JNI_OnLoad as part of System.loadLibrary, not at
-        // map time, and libraries use it to read the Java state their caller
-        // has set up by then. FindClass goes through the archive's class
-        // loader, which only exists once the Java side has handed it over, so
-        // the call waits for the guest to load the library (CallOnLoad).
-        if (on_load != 0) {
-            // No path: this loader takes no System.load (LoadGuestLibrary).
-            impl_->on_load.push_back(PendingOnLoad{{}, item.soname, item.soname, on_load});
-        }
-        char line[192];
-        std::snprintf(line, sizeof(line), "  %-28s 0x%08x  %s\n", item.soname.c_str(), item.base,
-                      on_load != 0 ? "JNI_OnLoad" : "-");
-        report += line;
-    }
-    if (!complete) {
-        report += "error: " + load_error + "\n";
-        char import_line[160];
-        const std::array<std::uint32_t, 4>& args = impl_->hle->LastFunctionArgs();
-        std::snprintf(import_line, sizeof(import_line),
-                      "import: %s(0x%08x, 0x%08x, 0x%08x, 0x%08x)\n",
-                      impl_->hle->LastFunctionName().c_str(), args[0], args[1], args[2], args[3]);
-        report += import_line;
-        char init_line[192];
-        std::snprintf(init_line, sizeof(init_line), "initializer: 0x%08x %s (%u of %u)\n",
-                      impl_->loader->LastInitializer(),
-                      DescribeAddress(impl_->loader->LastInitializer()).c_str(),
-                      impl_->loader->LastInitializerIndex(),
-                      impl_->loader->LastInitializerCount());
-        report += init_line;
-        std::string trail;
-        for (const std::string& name : impl_->hle->RecentFunctions()) {
-            trail += name;
-            trail += ' ';
-        }
-        report += "trail: " + trail + "\n";
-        if (const std::uint32_t abort_at = LastGuestAbort(); abort_at != 0) {
-            report += "abort: " + DescribeAddress(abort_at) + "\n";
-        }
-        report += "halt: " + impl_->machine->LastHaltReasonName() + "\n";
-        *error = load_error;
-    }
+    launch_stamp("libraries indexed");
     return report;
 }
 
-// A thread-directed signal names a guest thread, and a borrowed context's guest
-// identity is the lender: bionic caches that tid in the pthread it returns from
-// pthread_self(), and raise(), pthread_kill() and a collector's stop-the-world
-// all address it. What has to receive the signal is the platform thread running
-// on that context. Suspending the parked lender instead leaves the thread that
-// really holds the heap running, and the collector then collects objects that
-// are still in use.
-std::uint32_t BorrowingThreadForLender(std::uint32_t tid) {
-    if (tid == 0) {
-        return tid;
-    }
+namespace {
+
+// With g_context_routing_mutex held.
+std::uint32_t RoutedThread(std::uint32_t tid) {
     for (std::uint32_t i = 0; i < kWorkerSlotLimit; ++i) {
         if (g_lender_tid[i].load(std::memory_order_acquire) != tid) {
             continue;
         }
         const std::uint32_t borrower = g_borrower_tid[i].load(std::memory_order_acquire);
-        // A lender nobody borrowed is parked in the container's own stub and has
-        // no guest state a signal could mean anything on.
-        return borrower != 0 ? borrower : tid;
+        // Only an actively borrowed context belongs to the platform thread. An
+        // idle borrower sits in host/Java code and will never reach a guest safe
+        // point, so the parked lender has to run the handler instead.
+        if (borrower != 0 && g_borrower_guest_depth[i].load(std::memory_order_acquire) != 0) {
+            return borrower;
+        }
+        break;
     }
     return tid;
+}
+
+}  // namespace
+
+std::uint32_t RouteGuestSignal(std::uint32_t tid, const GuestSignalInfo& signal) {
+    if (tid == 0) {
+        return 0;
+    }
+    const std::lock_guard lock(g_context_routing_mutex);
+    const std::uint32_t target = RoutedThread(tid);
+    if (FindLiveGuestThread(target) == nullptr) {
+        return 0;
+    }
+    RequestSignalForThread(target, signal);
+    return target;
+}
+
+bool GuestSignalBlocked(std::uint32_t tid, int signal) {
+    const std::lock_guard lock(g_context_routing_mutex);
+    return GuestThreadBlocks(RoutedThread(tid), signal);
+}
+
+GuestSignalInfo TakeGuestSignalForDelivery(A32Machine& machine) {
+    const std::lock_guard lock(g_context_routing_mutex);
+    const GuestSignalInfo signal = machine.TakePendingSignal(~machine.BlockedSignals());
+    if (signal.signal != 0) {
+        machine.BeginSignalDelivery();
+    }
+    return signal;
+}
+
+void FinishGuestSignalDelivery(A32Machine& machine) {
+    const std::lock_guard lock(g_context_routing_mutex);
+    machine.EndSignalDelivery();
+    g_context_routing_cv.notify_all();
 }
 
 }  // namespace armbat
